@@ -1,0 +1,53 @@
+# Weekly dependency updates for Python (uv.lock + pyproject.toml) and GitHub Actions.
+# Docs: https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+
+version: 2
+
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Africa/Accra"
+    # Let fresh releases age before we adopt them (security updates bypass this).
+    cooldown:
+      default-days: 3
+      semver-major-days: 14
+    open-pull-requests-limit: 5
+    commit-message:
+      # -> "build(deps): ..." / "build(deps-dev): ..."
+      prefix: "build"
+      prefix-development: "build"
+      include: "scope"
+    groups:
+      # Routine bumps arrive as one PR per group; majors stay separate for review.
+      runtime-minor-patch:
+        dependency-type: "production"
+        update-types: ["minor", "patch"]
+      dev-tooling:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+    ignore:
+      # APScheduler 4.x is an API rewrite (ADR-3); adopt deliberately, not via Dependabot.
+      - dependency-name: "apscheduler"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Africa/Accra"
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 5
+    commit-message:
+      # -> "ci(deps): ..."
+      prefix: "ci"
+      include: "scope"
+    groups:
+      github-actions:
+        patterns: ["*"]

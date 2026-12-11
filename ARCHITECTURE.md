@@ -1,0 +1,1142 @@
+# PulseOps Architecture
+
+> **Status:** v0.1 baseline. This is the source of truth for structure, data model, API
+> contract and runtime rules. Code that disagrees with this document is a bug **in one of
+> them**: fix the code, or change this document in the same PR and say why.
+
+PulseOps is a self-hosted **Service Telemetry, Log Audit & Synthetic Uptime Engine**. It probes
+HTTP endpoints on a schedule, stores every probe result, opens and resolves incidents with
+flap protection, computes uptime and latency telemetry, and audits batches of access logs
+against a set of deterministic rules.
+
+---
+
+## Contents
+
+1. [Goals and non-goals](#1-goals-and-non-goals)
+2. [System context](#2-system-context)
+3. [Runtime processes and deployment](#3-runtime-processes-and-deployment)
+4. [Layering and dependency rules](#4-layering-and-dependency-rules)
+5. [Repository layout](#5-repository-layout)
+6. [Data model](#6-data-model)
+7. [Probe execution semantics](#7-probe-execution-semantics)
+8. [Incident state machine and cooldown rules](#8-incident-state-machine-and-cooldown-rules)
+9. [Error handling](#9-error-handling)
+10. [HTTP API contract](#10-http-api-contract)
+11. [CLI surface](#11-cli-surface)
+12. [Log audit engine](#12-log-audit-engine)
+13. [Configuration](#13-configuration)
+14. [Observability](#14-observability)
+15. [Security](#15-security)
+16. [Testing strategy](#16-testing-strategy)
+17. [Architecture decision log](#17-architecture-decision-log)
+
+---
+
+## 1. Goals and non-goals
+
+**Goals (v0.1)**
+
+- Synthetic HTTP(S) uptime probes with per-monitor interval, timeout, expected status codes and
+  an optional body keyword.
+- Persisted probe history (`ProbeRun`) and derived telemetry: uptime %, p50/p95/p99 latency,
+  incident count and downtime per time window.
+- Incident lifecycle with a failure threshold, a recovery threshold and flap suppression
+  (reopen cooldown).
+- Batch log audit of uploaded access logs (JSON Lines, nginx `combined`) producing an
+  `AuditReport` with aggregates and rule-based findings.
+- A single codebase with three entry points: CLI, HTTP API and background worker. They share
+  one service layer.
+- SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
+
+**Non-goals (v0.1)**: deferred to the backlog icebox
+
+- Outbound notifications (email, Slack, webhooks). Incidents are visible through the API, CLI and
+  structured logs only.
+- Non-HTTP probes (TCP, ICMP, DNS, TLS-expiry), custom request headers and bodies.
+- Multiple worker replicas or distributed locking. There is exactly one scheduler.
+- Continuous log ingestion. The audit engine is batch analysis of a file and stores aggregates
+  only, never raw log lines.
+- A web UI, multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
+
+---
+
+## 2. System context
+
+```text
+  ┌──────────────┐              ┌──────────────────────────┐
+  │   Operator   │              │  API consumers (curl,    │
+  │   (shell)    │              │  scripts, dashboards)    │
+  └──────┬───────┘              └────────────┬─────────────┘
+         │ argv                              │ HTTP/JSON  (Bearer token,
+         │                                   │ RFC 9457 problem+json errors)
+         ▼                                   ▼
+  ┌──────────────┐   ┌──────────────────────────────┐   ┌───────────────────────────────┐
+  │ pulseops CLI │   │ pulseops serve               │   │ pulseops worker               │
+  │ typer + rich │   │ FastAPI + uvicorn            │   │ APScheduler AsyncIOScheduler  │
+  │              │   │ routers ─► services          │   │  ├─ reconcile   (every 15 s)  │
+  │              │   │ (optional embedded worker)   │   │  ├─ probe:<id>  (per monitor) │
+  └──────┬───────┘   └──────────────┬───────────────┘   │  └─ retention   (daily)       │
+         │ in-process               │ in-process        └───────────────┬───────────────┘
+         └──────────────┬───────────┴───────────────────────────────────┘
+                        ▼
+  ┌──────────────────────────────────────────────────────────────────────────────────┐
+  │ Service layer: pulseops.services  (async, framework-free, unit-of-work per call) │
+  │  MonitorService · ProbeService · IncidentService · UptimeService ·               │
+  │  AuditService · RetentionService                                                 │
+  └───────┬──────────────────────┬─────────────────────────┬─────────────────────────┘
+          │                      │                         │
+          ▼                      ▼                         ▼
+  ┌────────────────┐   ┌────────────────────┐   ┌─────────────────────────────────┐
+  │ Repositories   │   │ HttpProber         │   │ Audit engine (sync, pure)       │
+  │ SQLAlchemy 2.x │   │ httpx.AsyncClient  │   │ parser ─► aggregator ─► rules   │
+  │ AsyncSession   │   │ never raises;      │   │ run via asyncio.to_thread       │
+  └───────┬────────┘   │ returns ProbeResult│   └─────────────────────────────────┘
+          │            └─────────┬──────────┘
+          │                      │ GET/HEAD
+          ▼                      ▼                 ┌─────────────────────────────────┐
+  ┌─────────────────────┐  ┌──────────────────┐    │ Domain (pure): incident_policy, │
+  │ SQLite  (aiosqlite) │  │ Monitored HTTP   │    │ stats, enums. Imported by       │
+  │   or                │  │ services         │    │ services, probes and audit.     │
+  │ PostgreSQL (asyncpg)│  └──────────────────┘    └─────────────────────────────────┘
+  │ schema via Alembic  │
+  └─────────────────────┘
+```
+
+**Key flows**
+
+| Flow | Path |
+|---|---|
+| Scheduled probe | worker job `probe:<id>` → `ProbeService.run_scheduled()` → `HttpProber.probe()` → one transaction: insert `ProbeRun` → `incident_policy.evaluate()` → update `Monitor` runtime state → open / extend / reopen / resolve `Incident` |
+| Manual probe | API `POST /monitors/{id}/probe` or CLI `monitor check` → `ProbeService.run_manual()` → cooldown check → prober → insert `ProbeRun(trigger=manual)`. **No state-machine effect** (ADR-5). |
+| Config change | API/CLI → `MonitorService` → DB. Worker's reconcile job notices it (≤ 15 s) and adds, removes or reschedules jobs. |
+| Log audit | API multipart upload or CLI `audit run` → `AuditService` → `asyncio.to_thread(engine.run)` → persist `AuditReport` |
+| Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
+
+---
+
+## 3. Runtime processes and deployment
+
+| Process | Command | Responsibility | Instances |
+|---|---|---|---|
+| CLI | `pulseops <cmd>` | Admin, local checks, audits, migrations | ad hoc |
+| API | `pulseops serve` | HTTP API, health/readiness | 1..N (stateless) |
+| Worker | `pulseops worker` | Scheduling, probing, incident evaluation, retention | **exactly 1** |
+| Migrations | `pulseops db upgrade` | Alembic upgrade to `head` | once per deploy, before API and worker start |
+
+**Topologies**
+
+```text
+ Development (single host, SQLite WAL)        Production (PostgreSQL)
+ ─────────────────────────────────────        ────────────────────────────────────────────
+ pulseops serve --embedded-worker             pulseops db upgrade      (deploy step)
+   └─ FastAPI lifespan starts scheduler       pulseops serve  × N      (behind a proxy)
+ SQLite file ./pulseops.db                    pulseops worker × 1      (singleton)
+                                              PostgreSQL 15+
+```
+
+- The **embedded worker** (`PULSEOPS_EMBEDDED_WORKER=true` or `serve --embedded-worker`) starts the
+  scheduler inside the FastAPI lifespan. It is only valid with a single API process. `serve`
+  refuses to combine it with `--workers > 1`.
+- Running two schedulers against one database causes duplicate probes. v0.1 does not guard
+  against this beyond documenting it (ADR-2). Startup logs a `worker.started` event with host
+  and PID to make duplicates visible.
+- SQLite connections set `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`,
+  `synchronous=NORMAL`, so the API and the worker can share one file on one host.
+
+---
+
+## 4. Layering and dependency rules
+
+```text
+            cli ──────┐        api ──────┐        worker
+             │        │         │        │          │
+             ▼        │         ▼        │          ▼
+        ┌──────────────────────────────────────────────┐
+        │                  services                    │
+        └──┬────────────┬───────────┬───────────┬──────┘
+           ▼            ▼           ▼           ▼
+     repositories     probes      audit      schemas
+           │            │           │           │
+           ▼            └─────┬─────┴───────────┘
+           db                 ▼
+           │               domain   (pure: no I/O, no frameworks)
+           └───────┬──────────┘
+                   ▼
+                  core     (config, errors, logging, clock)
+```
+
+| Package | May import (within `pulseops`) | Must NOT import |
+|---|---|---|
+| `core` | nothing | any other `pulseops` package |
+| `domain` | `core` | `db`, `sqlalchemy`, `httpx`, `fastapi`, `typer`, `rich` |
+| `db` | `core`, `domain` | `services`, `repositories`, `schemas`, `api`, `cli`, `worker` |
+| `repositories` | `core`, `domain`, `db` | `services`, `schemas`, `api`, `cli`, `worker` |
+| `probes` | `core`, `domain` | `db`, `repositories`, `api`, `cli`, `worker` |
+| `audit` | `core`, `domain` | `db`, `repositories`, `httpx`, `api`, `cli`, `worker` |
+| `schemas` | `core`, `domain` | `db`, `services`, `api`, `cli`, `worker` |
+| `services` | `core`, `domain`, `db`, `repositories`, `probes`, `audit`, `schemas` | `fastapi`, `typer`, `rich`, `apscheduler`, `api`, `cli`, `worker` |
+| `worker` | `core`, `db`, `services` | `api`, `cli`, `fastapi`, `typer` |
+| `api` | `core`, `db` (engine/session only), `services`, `schemas`, `worker` (embedded runner only) | `cli`, `repositories` |
+| `cli` | `core`, `db`, `services`, `schemas`, `worker`, `api.app` (for `serve`) | `repositories` |
+
+`tests/test_architecture.py` enforces these rules by parsing imports with `ast`. A violation
+fails CI.
+
+---
+
+## 5. Repository layout
+
+```text
+pulseops/
+├── .github/
+│   ├── workflows/ci.yml              # ruff check, ruff format --check, pytest (SQLite + Postgres)
+│   ├── dependabot.yml                # weekly uv + github-actions updates
+│   └── pull_request_template.md
+├── src/pulseops/
+│   ├── __init__.py                   # __version__ (importlib.metadata)
+│   ├── __main__.py                   # `python -m pulseops` → cli.main:app
+│   ├── py.typed
+│   ├── core/
+│   │   ├── config.py                 # Settings (pydantic-settings), get_settings()
+│   │   ├── errors.py                 # PulseOpsError hierarchy (§9)
+│   │   ├── logging.py                # configure_logging(): RichHandler (dev) / JSON (prod)
+│   │   └── clock.py                  # Clock protocol, SystemClock, utcnow()
+│   ├── domain/
+│   │   ├── enums.py                  # StrEnums shared by every layer (§6.2)
+│   │   ├── incident_policy.py        # pure state machine: evaluate(...) -> Decision (§8)
+│   │   └── stats.py                  # percentile(), uptime_pct(), window overlap math
+│   ├── db/
+│   │   ├── base.py                   # Base, naming convention, UTCDateTime, JSONType, str_enum
+│   │   ├── models.py                 # Monitor, ProbeRun, Incident, AuditReport
+│   │   ├── engine.py                 # create_engine(settings), SQLite pragmas, session factory
+│   │   ├── migrate.py                # upgrade_to_head(), current_revision() (Alembic API)
+│   │   └── migrations/
+│   │       ├── env.py                # async env; URL from Settings; render_as_batch on SQLite
+│   │       ├── script.py.mako        # lint-clean revision template
+│   │       └── versions/
+│   ├── repositories/
+│   │   ├── monitors.py
+│   │   ├── probe_runs.py
+│   │   ├── incidents.py
+│   │   └── audit_reports.py
+│   ├── schemas/                      # Pydantic v2 I/O models shared by API and CLI --json
+│   │   ├── common.py                 # Page[T], ProblemDetail
+│   │   ├── monitors.py               # MonitorCreate, MonitorUpdate, MonitorRead
+│   │   ├── probes.py                 # ProbeRunRead, UptimeRead
+│   │   ├── incidents.py              # IncidentRead
+│   │   └── audits.py                 # AuditReportRead, AuditReportSummary, FindingRead
+│   ├── services/
+│   │   ├── monitors.py               # CRUD, pause/resume, name uniqueness
+│   │   ├── probing.py                # run_scheduled(), run_manual(), reset_streaks()
+│   │   ├── incidents.py              # apply Decision, list, acknowledge
+│   │   ├── uptime.py                 # summarize(monitor_id, window)
+│   │   ├── audits.py                 # run_audit(stream, fmt, ...), list, get
+│   │   └── retention.py              # prune probe_runs older than retention
+│   ├── probes/
+│   │   ├── result.py                 # ProbeSpec, ProbeResult (frozen dataclasses)
+│   │   └── http.py                   # HttpProber: execution, retries, classification
+│   ├── audit/
+│   │   ├── records.py                # LogRecord, ParseRejected
+│   │   ├── parsers/
+│   │   │   ├── jsonl.py
+│   │   │   └── nginx.py
+│   │   ├── aggregate.py              # single-pass bounded-memory Aggregator
+│   │   ├── rules.py                  # AUD001..AUD007 pure rule functions
+│   │   └── engine.py                 # run(lines, fmt) -> AuditOutcome
+│   ├── worker/
+│   │   ├── scheduler.py              # build_scheduler(): job defaults, concurrency semaphore
+│   │   ├── reconciler.py             # sync APScheduler jobs with enabled monitors
+│   │   └── runner.py                 # run_worker(): lifecycle, SIGINT/SIGTERM, shutdown
+│   ├── api/
+│   │   ├── app.py                    # create_app(settings) factory + lifespan
+│   │   ├── deps.py                   # SessionDep, SettingsDep, require_token
+│   │   ├── errors.py                 # exception handlers → application/problem+json
+│   │   ├── middleware.py             # X-Request-ID
+│   │   └── routers/
+│   │       ├── health.py
+│   │       ├── monitors.py
+│   │       ├── incidents.py
+│   │       └── audits.py
+│   └── cli/
+│       ├── main.py                   # `app` (entry point), registers sub-apps
+│       ├── runtime.py                # run_async(), error → exit-code mapping
+│       ├── output.py                 # rich tables, --json rendering
+│       └── commands/
+│           ├── db.py  serve.py  worker.py
+│           ├── monitor.py  incident.py  audit.py
+├── tests/                            # mirrors src/pulseops/ one-to-one
+│   ├── conftest.py                   # settings, engine, session, frozen clock, api_client
+│   ├── fixtures/logs/                # nginx_combined.log, app.jsonl, golden reports
+│   ├── test_architecture.py          # import-layer enforcement (§4)
+│   ├── core/ domain/ db/ repositories/ probes/ audit/
+│   └── services/ worker/ api/ cli/
+├── .env.example
+├── .gitignore
+├── .python-version                   # 3.12
+├── ARCHITECTURE.md  BACKLOG.md  CLAUDE.md  README.md
+├── pyproject.toml                    # deps, scripts, ruff, pytest, coverage, alembic
+└── uv.lock
+```
+
+---
+
+## 6. Data model
+
+### 6.1 Entity relationships
+
+```text
+┌──────────────────────┐ 1      * ┌──────────────────────┐
+│       monitors       │──────────│      probe_runs      │
+│──────────────────────│ CASCADE  │──────────────────────│
+│ id (uuid, pk)        │          │ id (uuid, pk)        │
+│ name (uq)            │          │ monitor_id (fk)      │◄──┐ opening_probe_run_id
+│ url, method, ...     │          │ trigger, outcome     │   │ resolving_probe_run_id
+│ status, streaks      │          │ started_at, ...      │   │ (SET NULL: retention
+└───┬──────────────┬───┘          └──────────────────────┘   │  prunes probe runs)
+    │ 1            │ 0..1                                    │
+    │ CASCADE      │ SET NULL                                │
+    │ *            │ *                                       │
+┌───┴──────────────┴───┐          ┌──────────────────────┐   │
+│      incidents       │          │    audit_reports     │   │
+│──────────────────────│          │──────────────────────│   │
+│ id, monitor_id (fk)  │──────────┼──────────────────────┼───┘
+│ status, opened_at    │          │ id, monitor_id (fk?) │
+│ resolved_at, ...     │          │ source_*, findings   │
+│ ≤ 1 OPEN per monitor │          │ summary (json)       │
+└──────────────────────┘          └──────────────────────┘
+```
+
+### 6.2 Portable type conventions
+
+| Concern | Decision | Why |
+|---|---|---|
+| Primary keys | `uuid.UUID` via `sqlalchemy.Uuid`, generated in Python (`uuid4`) | Native `UUID` on Postgres, `CHAR(32)` on SQLite. No BigInteger-autoincrement quirk on SQLite. IDs are safe to expose. |
+| Timestamps | `UTCDateTime` TypeDecorator over `DateTime(timezone=True)` | Rejects naive datetimes on write and re-tags UTC on read (SQLite drops tzinfo). |
+| Enums | `StrEnum` stored as `VARCHAR(32)` + **named** CHECK constraint, storing the enum *value* | Avoids Postgres `CREATE TYPE` migration pain. Values are lowercase and human-readable in SQL. |
+| JSON | `JSON().with_variant(JSONB(), "postgresql")` | JSONB on Postgres, JSON text on SQLite. |
+| Constraint names | Deterministic naming convention on `MetaData` | Alembic autogenerate and batch mode on SQLite need named constraints. |
+| Relationships | `lazy="raise"` | Implicit lazy loading in async code raises `MissingGreenlet`. Force explicit `selectinload()`. |
+| Deletes | DB-level `ON DELETE` + `passive_deletes=True` | The database is the integrity authority. |
+
+### 6.3 Reference implementation
+
+These modules are normative. Issue #3 implements them verbatim, apart from formatting. They
+were executed against SQLite with aiosqlite, and their DDL was compiled for PostgreSQL, while
+this document was written.
+
+```python
+# src/pulseops/core/clock.py
+"""The only module allowed to read the wall clock."""
+
+from datetime import UTC, datetime
+from typing import Protocol
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+
+
+class SystemClock:
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+
+def utcnow() -> datetime:
+    """Aware UTC now. Used for ORM column defaults; services receive a Clock."""
+    return datetime.now(UTC)
+```
+
+```python
+# src/pulseops/domain/enums.py
+"""Enumerations shared by every layer. Values are persisted: never rename a value."""
+
+import enum
+
+
+class HttpMethod(enum.StrEnum):
+    GET = "GET"
+    HEAD = "HEAD"
+
+
+class MonitorStatus(enum.StrEnum):
+    UNKNOWN = "unknown"  # never probed, or no open incident and no success since reset
+    UP = "up"
+    DOWN = "down"  # invariant: DOWN <=> an OPEN incident exists
+
+
+class ProbeTrigger(enum.StrEnum):
+    SCHEDULED = "scheduled"
+    MANUAL = "manual"
+
+
+class ProbeOutcome(enum.StrEnum):
+    SUCCESS = "success"  # response received and every assertion passed
+    FAILURE = "failure"  # response received, an assertion failed
+    TIMEOUT = "timeout"  # deadline exceeded on the final attempt
+    ERROR = "error"  # transport/TLS/DNS/internal error on the final attempt
+
+
+class IncidentStatus(enum.StrEnum):
+    OPEN = "open"
+    RESOLVED = "resolved"
+
+
+class LogFormat(enum.StrEnum):
+    JSONL = "jsonl"
+    NGINX_COMBINED = "nginx_combined"
+
+
+class AuditStatus(enum.StrEnum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class Severity(enum.StrEnum):
+    NONE = "none"
+    INFO = "info"
+    WARNING = "warning"
+    CRITICAL = "critical"
+```
+
+```python
+# src/pulseops/db/base.py
+"""Declarative base and portable column types."""
+
+import enum
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy import JSON, DateTime, Enum, MetaData, Uuid
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import Dialect
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
+
+from pulseops.core.clock import utcnow
+
+NAMING_CONVENTION: dict[str, str] = {
+    "ix": "ix_%(table_name)s_%(column_0_N_name)s",
+    "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+
+class UTCDateTime(TypeDecorator[datetime]):
+    """Timezone-aware UTC datetimes on every backend."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            msg = "naive datetime rejected; use pulseops.core.clock"
+            raise ValueError(msg)
+        return value.astimezone(UTC)
+
+    def process_result_value(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:  # SQLite
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+
+JSONType = JSON().with_variant(JSONB(), "postgresql")
+
+
+def str_enum[E: enum.StrEnum](enum_cls: type[E], name: str) -> Enum:
+    """Portable enum column: VARCHAR + named CHECK constraint, persisting `.value`."""
+    return Enum(
+        enum_cls,
+        name=name,
+        native_enum=False,
+        create_constraint=True,
+        length=32,
+        validate_strings=True,
+        values_callable=lambda cls: [member.value for member in cls],
+    )
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+    type_annotation_map = {  # noqa: RUF012 - read by SQLAlchemy at class creation
+        datetime: UTCDateTime(),
+        uuid.UUID: Uuid(),
+    }
+
+
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+```
+
+```python
+# src/pulseops/db/models.py
+"""ORM models. Runtime-state columns on Monitor are written only by the probe pipeline."""
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import CheckConstraint, Float, ForeignKey, Index, String, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from pulseops.core.clock import utcnow
+from pulseops.db.base import Base, JSONType, TimestampMixin, str_enum
+from pulseops.domain.enums import (
+    AuditStatus,
+    HttpMethod,
+    IncidentStatus,
+    LogFormat,
+    MonitorStatus,
+    ProbeOutcome,
+    ProbeTrigger,
+    Severity,
+)
+
+
+class Monitor(TimestampMixin, Base):
+    __tablename__ = "monitors"
+    __table_args__ = (
+        CheckConstraint("interval_seconds BETWEEN 10 AND 86400", name="interval_range"),
+        CheckConstraint(
+            "timeout_seconds > 0 AND timeout_seconds < interval_seconds",
+            name="timeout_below_interval",
+        ),
+        CheckConstraint("failure_threshold BETWEEN 1 AND 10", name="failure_threshold_range"),
+        CheckConstraint("recovery_threshold BETWEEN 1 AND 10", name="recovery_threshold_range"),
+        CheckConstraint(
+            "reopen_cooldown_seconds BETWEEN 0 AND 86400", name="reopen_cooldown_range"
+        ),
+        CheckConstraint("consecutive_failures >= 0", name="consecutive_failures_nonneg"),
+        CheckConstraint("consecutive_successes >= 0", name="consecutive_successes_nonneg"),
+    )
+
+    # --- configuration (written by MonitorService) ---------------------------------
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    url: Mapped[str] = mapped_column(String(2048))
+    method: Mapped[HttpMethod] = mapped_column(
+        str_enum(HttpMethod, "http_method"), default=HttpMethod.GET
+    )
+    expected_status_codes: Mapped[list[int]] = mapped_column(JSONType, default=lambda: [200])
+    keyword: Mapped[str | None] = mapped_column(String(256))
+    interval_seconds: Mapped[int] = mapped_column(default=60)
+    timeout_seconds: Mapped[float] = mapped_column(Float, default=10.0)
+    follow_redirects: Mapped[bool] = mapped_column(default=True)
+    verify_tls: Mapped[bool] = mapped_column(default=True)
+    failure_threshold: Mapped[int] = mapped_column(default=3)
+    recovery_threshold: Mapped[int] = mapped_column(default=2)
+    reopen_cooldown_seconds: Mapped[int] = mapped_column(default=300)
+    enabled: Mapped[bool] = mapped_column(default=True, index=True)
+
+    # --- runtime state (written ONLY by ProbeService; single-writer rule) ----------
+    status: Mapped[MonitorStatus] = mapped_column(
+        str_enum(MonitorStatus, "monitor_status"), default=MonitorStatus.UNKNOWN
+    )
+    consecutive_failures: Mapped[int] = mapped_column(default=0)
+    consecutive_successes: Mapped[int] = mapped_column(default=0)
+    last_probe_at: Mapped[datetime | None]
+    last_status_change_at: Mapped[datetime | None]
+
+    probe_runs: Mapped[list["ProbeRun"]] = relationship(
+        back_populates="monitor", lazy="raise", passive_deletes=True
+    )
+    incidents: Mapped[list["Incident"]] = relationship(
+        back_populates="monitor", lazy="raise", passive_deletes=True
+    )
+
+
+class ProbeRun(Base):
+    __tablename__ = "probe_runs"
+    __table_args__ = (
+        Index(None, "monitor_id", "started_at"),
+        CheckConstraint("duration_ms >= 0", name="duration_nonneg"),
+        CheckConstraint("attempts >= 1", name="attempts_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    monitor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("monitors.id", ondelete="CASCADE"))
+    trigger: Mapped[ProbeTrigger] = mapped_column(
+        str_enum(ProbeTrigger, "probe_trigger"), default=ProbeTrigger.SCHEDULED
+    )
+    started_at: Mapped[datetime]
+    finished_at: Mapped[datetime]
+    duration_ms: Mapped[int]  # duration of the FINAL attempt
+    outcome: Mapped[ProbeOutcome] = mapped_column(str_enum(ProbeOutcome, "probe_outcome"))
+    status_code: Mapped[int | None]
+    error_type: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(String(1024))
+    response_bytes: Mapped[int | None]
+    attempts: Mapped[int] = mapped_column(default=1)
+
+    monitor: Mapped[Monitor] = relationship(back_populates="probe_runs", lazy="raise")
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+    __table_args__ = (
+        # At most one OPEN incident per monitor, enforced by the database.
+        Index(
+            "uq_incidents_one_open_per_monitor",
+            "monitor_id",
+            unique=True,
+            sqlite_where=text("status = 'open'"),
+            postgresql_where=text("status = 'open'"),
+        ),
+        Index(None, "status", "opened_at"),
+        CheckConstraint(
+            "(status = 'open' AND resolved_at IS NULL)"
+            " OR (status = 'resolved' AND resolved_at IS NOT NULL)",
+            name="resolved_at_matches_status",
+        ),
+        CheckConstraint("reopen_count >= 0", name="reopen_count_nonneg"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    monitor_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("monitors.id", ondelete="CASCADE"), index=True
+    )
+    status: Mapped[IncidentStatus] = mapped_column(
+        str_enum(IncidentStatus, "incident_status"), default=IncidentStatus.OPEN
+    )
+    title: Mapped[str] = mapped_column(String(256))
+    opened_at: Mapped[datetime]
+    resolved_at: Mapped[datetime | None]
+    acknowledged_at: Mapped[datetime | None]
+    reopen_count: Mapped[int] = mapped_column(default=0)
+    failed_probe_count: Mapped[int] = mapped_column(default=0)
+    last_error: Mapped[str | None] = mapped_column(String(1024))
+    opening_probe_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("probe_runs.id", ondelete="SET NULL")
+    )
+    resolving_probe_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("probe_runs.id", ondelete="SET NULL")
+    )
+
+    monitor: Mapped[Monitor] = relationship(back_populates="incidents", lazy="raise")
+
+
+class AuditReport(Base):
+    __tablename__ = "audit_reports"
+    __table_args__ = (
+        Index(None, "created_at"),
+        CheckConstraint(
+            "lines_parsed + lines_rejected <= lines_total", name="line_counts_consistent"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitors.id", ondelete="SET NULL"), index=True
+    )
+    source_name: Mapped[str] = mapped_column(String(255))  # basename only, never a full path
+    source_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    source_bytes: Mapped[int]
+    log_format: Mapped[LogFormat] = mapped_column(str_enum(LogFormat, "log_format"))
+    status: Mapped[AuditStatus] = mapped_column(
+        str_enum(AuditStatus, "audit_status"), default=AuditStatus.RUNNING
+    )
+    max_severity: Mapped[Severity] = mapped_column(
+        str_enum(Severity, "severity"), default=Severity.NONE, index=True
+    )
+    lines_total: Mapped[int] = mapped_column(default=0)
+    lines_parsed: Mapped[int] = mapped_column(default=0)
+    lines_rejected: Mapped[int] = mapped_column(default=0)
+    window_start: Mapped[datetime | None]
+    window_end: Mapped[datetime | None]
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    findings: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    error_message: Mapped[str | None] = mapped_column(String(1024))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    completed_at: Mapped[datetime | None]
+```
+
+### 6.4 Invariants
+
+| # | Invariant | Enforced by |
+|---|---|---|
+| I1 | At most one `OPEN` incident per monitor | Partial unique index `uq_incidents_one_open_per_monitor` |
+| I2 | `resolved_at IS NULL` ⇔ `status = 'open'` | CHECK `resolved_at_matches_status` |
+| I3 | `monitor.status = DOWN` ⇔ an `OPEN` incident exists for it | `ProbeService` transaction (same commit); property test |
+| I4 | `0 < timeout_seconds < interval_seconds`, `10 ≤ interval ≤ 86400` | CHECK + Pydantic validation (422 before the DB) |
+| I5 | `consecutive_failures > 0` ⇒ `consecutive_successes = 0`, and vice versa | `incident_policy.evaluate()` + unit tests |
+| I6 | All datetimes are timezone-aware UTC | `UTCDateTime`, ruff `DTZ`, `Clock` |
+| I7 | Monitor runtime-state columns are written only by `ProbeService` | Code review + `tests/test_architecture.py` grep rule |
+
+### 6.5 Engine and session rules
+
+- `db/engine.py` builds a single `AsyncEngine` per process from `Settings.database_url`. It
+  normalises `postgresql://` to `postgresql+asyncpg://` and `sqlite:///` to `sqlite+aiosqlite:///`.
+- SQLite: a `connect` event sets the pragmas in §3. Postgres: `pool_pre_ping=True`,
+  `pool_size=5`, `max_overflow=10`.
+- `async_sessionmaker(engine, expire_on_commit=False)`. Each service call is one unit of work:
+  `async with session_factory() as session, session.begin(): ...`.
+- `Base.metadata.create_all()` is used **only in tests**. Every runtime schema change goes through
+  Alembic. Migrations use `render_as_batch=True` when the dialect is SQLite.
+- Migrations live inside the package, so `pulseops db upgrade` works from an installed wheel.
+  `db/migrate.py` builds an Alembic `Config` programmatically with
+  `script_location = "pulseops.db:migrations"`.
+
+---
+
+## 7. Probe execution semantics
+
+### 7.1 Algorithm (`HttpProber.probe(spec) -> ProbeResult`, which never raises except `CancelledError`)
+
+```text
+attempt = 1
+loop:
+    t0 = perf_counter()
+    async with asyncio.timeout(spec.timeout_seconds):              # hard total deadline
+        send request (method, url, follow_redirects, httpx.Timeout(spec.timeout_seconds))
+        if spec.keyword: read body up to PROBE_MAX_BODY_BYTES (streamed), decode errors="replace"
+        else:            do not read the body
+    classify  → SUCCESS | FAILURE | TIMEOUT | ERROR  (table 7.2)
+    duration_ms = round((perf_counter() - t0) * 1000)
+    if outcome in {TIMEOUT, ERROR} and retryable(error_type)
+       and attempt <= PROBE_RETRIES
+       and elapsed_total + backoff + timeout < 0.8 * interval_seconds:
+        await sleep(PROBE_RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)); attempt += 1; continue
+    return ProbeResult(outcome, status_code, error_type, error_message[:1024],
+                       duration_ms, response_bytes, attempts=attempt, started_at, finished_at)
+```
+
+- **HTTP responses are never retried.** A wrong status code is an answer, not a transient
+  failure.
+- The worker shares two `httpx.AsyncClient` instances for its whole lifetime (`verify=True` and
+  `verify=False`), because TLS verification is a client-level setting in httpx. Redirects and
+  timeouts are set per request. Connection limits equal `PULSEOPS_MAX_CONCURRENT_PROBES`.
+- User-Agent: `pulseops/<version> (+synthetic-probe)`.
+- A global `asyncio.Semaphore(PULSEOPS_MAX_CONCURRENT_PROBES)` wraps only the network section,
+  never DB work.
+- `sleep` and the clock are injected, so tests never wait in real time.
+
+### 7.2 Outcome classification
+
+| Condition (final attempt) | `outcome` | `error_type` | Retryable |
+|---|---|---|---|
+| Status in `expected_status_codes` and keyword (if any) found | `success` | `null` | n/a |
+| Status not in `expected_status_codes` | `failure` | `status_mismatch` | no |
+| Keyword not found within the body cap | `failure` | `keyword_missing` | no |
+| `httpx.TooManyRedirects` | `failure` | `too_many_redirects` | no |
+| `httpx.ConnectTimeout` / `ReadTimeout` / `WriteTimeout` / `PoolTimeout` | `timeout` | `connect_timeout` / `read_timeout` / `write_timeout` / `pool_timeout` | yes |
+| `asyncio.timeout` deadline exceeded | `timeout` | `deadline_exceeded` | yes |
+| `httpx.ConnectError` caused by `ssl.SSLError` | `error` | `tls_error` | no |
+| `httpx.ConnectError` (incl. DNS resolution failure) | `error` | `connect_error` | yes |
+| `httpx.RemoteProtocolError` / `LocalProtocolError` | `error` | `protocol_error` | yes |
+| Other `httpx.TransportError` | `error` | `transport_error` | yes |
+| `httpx.InvalidURL` / `UnsupportedProtocol` | `error` | `invalid_url` | no |
+| Any other `Exception` | `error` | `internal` (logged with traceback) | no |
+| `asyncio.CancelledError` | **re-raised**, never recorded | n/a | n/a |
+
+---
+
+## 8. Incident state machine and cooldown rules
+
+### 8.1 States
+
+```text
+                         success
+     ┌──────────────┐ ───────────────────────────────► ┌──────────────┐
+     │   UNKNOWN    │                                  │      UP      │◄─┐ success, or
+     │ (no incident)│                                  │ (no incident)│──┘ failures < F
+     └──────┬───────┘                                  └───┬──────▲───┘
+            │ F consecutive failures                       │      │
+            │ → OPEN (or REOPEN within cooldown)           │      │ R consecutive
+            │                    F consecutive failures    │      │ successes
+            │                    → OPEN / REOPEN           │      │ → RESOLVE
+            ▼                                              ▼      │
+     ┌─────────────────────────────────────────────────────────────┴──┐
+     │  DOWN: exactly one OPEN incident                               │◄─┐ failure → EXTEND
+     │  success with streak < R keeps DOWN                            │──┘
+     └────────────────────────────────────────────────────────────────┘
+```
+
+`F = failure_threshold` (default 3), `R = recovery_threshold` (default 2). Only **scheduled**
+probes drive the state machine (ADR-5).
+
+### 8.2 Pure evaluator contract
+
+```python
+# src/pulseops/domain/incident_policy.py  (signature contract)
+class Action(enum.StrEnum):
+    NONE = "none"
+    OPEN = "open"
+    REOPEN = "reopen"
+    EXTEND = "extend"
+    RESOLVE = "resolve"
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorState:
+    status: MonitorStatus
+    consecutive_failures: int
+    consecutive_successes: int
+    failure_threshold: int
+    recovery_threshold: int
+    reopen_cooldown_seconds: int
+    has_open_incident: bool
+    last_resolved_at: datetime | None  # most recent RESOLVED incident, if any
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    action: Action
+    status: MonitorStatus
+    consecutive_failures: int
+    consecutive_successes: int
+
+
+def evaluate(state: MonitorState, outcome: ProbeOutcome, now: datetime) -> Decision: ...
+```
+
+### 8.3 Decision table (`evaluate`)
+
+| Outcome | Open incident? | Condition | Action | New status | Streaks |
+|---|---|---|---|---|---|
+| success | no | n/a | `NONE` | `UP` | succ+1, fail=0 |
+| success | yes | succ+1 < R | `NONE` | `DOWN` | succ+1, fail=0 |
+| success | yes | succ+1 ≥ R | `RESOLVE` | `UP` | succ+1, fail=0 |
+| non-success | yes | n/a | `EXTEND` | `DOWN` | fail+1, succ=0 |
+| non-success | no | fail+1 < F | `NONE` | unchanged | fail+1, succ=0 |
+| non-success | no | fail+1 ≥ F and `last_resolved_at` within cooldown | `REOPEN` | `DOWN` | fail+1, succ=0 |
+| non-success | no | fail+1 ≥ F otherwise | `OPEN` | `DOWN` | fail+1, succ=0 |
+
+Applying a decision (`IncidentService.apply`, same transaction as the `ProbeRun` insert):
+
+- **OPEN**: insert an incident with `title = "<name> is down: <error_type or status_code>"`,
+  `failed_probe_count = consecutive_failures`, `opening_probe_run_id = run.id` and `last_error`.
+- **REOPEN**: on the most recent resolved incident, set `status=open`, `resolved_at=NULL`,
+  `resolving_probe_run_id=NULL`, `reopen_count += 1`, `failed_probe_count += 1` and
+  `acknowledged_at=NULL`.
+- **EXTEND**: `failed_probe_count += 1`, `last_error = …`.
+- **RESOLVE**: `status=resolved`, `resolved_at=now`, `resolving_probe_run_id=run.id`.
+- `last_status_change_at = now` whenever the status changes. `last_probe_at = now` always.
+- If an `IntegrityError` on I1 occurs (a concurrent writer, which should be impossible with a
+  single worker), roll back, log `incident.conflict`, and re-run evaluation once with a fresh
+  state.
+
+### 8.4 Cooldown and rate rules (summary)
+
+| Rule | Setting (default) | Behaviour |
+|---|---|---|
+| Failure threshold | `monitor.failure_threshold` (3) | An incident opens only after F consecutive non-success scheduled probes. |
+| Recovery threshold | `monitor.recovery_threshold` (2) | An incident resolves only after R consecutive successful scheduled probes. |
+| Reopen cooldown (flap suppression) | `monitor.reopen_cooldown_seconds` (300) | A re-failure within the cooldown of the last resolution **reopens** that incident instead of creating a new one. `0` disables it. |
+| Manual probe cooldown | `PULSEOPS_MANUAL_PROBE_COOLDOWN_SECONDS` (30) | Per monitor, measured from the latest `trigger=manual` run. API → `429` + `Retry-After: <ceil seconds>`. CLI → exit 6, unless `--force`. |
+| Probe retry backoff | `PULSEOPS_PROBE_RETRIES` (1), `PULSEOPS_PROBE_RETRY_BACKOFF_SECONDS` (0.5) | Exponential backoff for retryable errors only, bounded by 80 % of the interval. |
+| Scheduler overlap | n/a | `max_instances=1`, `coalesce=True`, `misfire_grace_time = max(1, interval // 2)`: a slow probe never stacks. |
+| Scheduler jitter | n/a | First run at `now + uniform(0, min(interval, 30))`; `IntervalTrigger(jitter=min(5, interval // 10))`. |
+| Pause / resume | n/a | Pausing removes the job within one reconcile cycle and does **not** touch incidents. When the reconciler re-adds a job it calls `ProbeService.reset_streaks()`: streaks become 0, and status becomes `UNKNOWN` unless an incident is open (then `DOWN`). |
+| Config change | n/a | Interval changes are rescheduled on the next reconcile. Threshold changes apply from the next probe. |
+
+### 8.5 Telemetry definitions (`UptimeService`)
+
+- Windows: `1h`, `24h`, `7d`, `30d`, ending at `clock.now()`. Only `trigger=scheduled` runs count.
+- `uptime_pct = 100 × success / total`, rounded to 3 dp. `null` when `total = 0`.
+- `latency_ms.{p50,p95,p99}` are nearest-rank percentiles over the `duration_ms` of **successful**
+  runs, computed in Python for portability. `null` when there are none.
+- `downtime_seconds` is the sum of incident intervals overlapping the window (open incidents
+  count up to `now`). `incident_count` counts incidents overlapping the window.
+
+---
+
+## 9. Error handling
+
+### 9.1 Exception hierarchy (`pulseops.core.errors`)
+
+Every domain error carries a stable machine `code` (snake_case), an HTTP `status`, a CLI
+`exit_code` and a human `detail`. Services raise **only** these, never `HTTPException` and never
+`typer.Exit`.
+
+| Exception | `code` (default) | HTTP | CLI exit | Raised when |
+|---|---|---|---|---|
+| `PulseOpsError` (base) | `internal_error` | 500 | 1 | Never raised directly. |
+| `ConfigurationError` | `configuration_error` | 500 | 78 | Invalid settings or an unsupported DB URL at startup |
+| `AuthenticationError` | `unauthorized` | 401 | n/a | Missing or invalid bearer token |
+| `NotFoundError` | `<entity>_not_found` | 404 | 3 | Monitor, incident or report does not exist |
+| `ConflictError` | `monitor_name_taken`, `incident_resolved` | 409 | 4 | Uniqueness or state conflict |
+| `DomainValidationError` | `validation_error` | 422 | 5 | A business-rule violation Pydantic cannot express |
+| `RateLimitedError(retry_after)` | `manual_probe_cooldown` | 429 | 6 | Manual probe cooldown |
+| `PayloadTooLargeError` | `payload_too_large` | 413 | 5 | Audit upload > `AUDIT_MAX_UPLOAD_BYTES` |
+| `AuditRejectedError(report_id)` | `audit_rejected` | 422 | 7 | Reject ratio > `AUDIT_MAX_REJECT_RATIO` (report persisted as `failed`) |
+| `DatabaseUnavailableError` | `database_unavailable` | 503 | 8 | `OperationalError` or `InterfaceError` from the driver |
+
+Extra CLI exit codes: `0` success, `2` usage error (Typer), `10` `monitor check` completed but
+the probe outcome was not `success` (for scripting), `130` interrupted.
+
+### 9.2 API error envelope (RFC 9457, `application/problem+json`)
+
+```json
+{
+  "type": "https://pulseops.dev/problems/monitor_name_taken",
+  "title": "Conflict",
+  "status": 409,
+  "detail": "A monitor named 'payments-api' already exists.",
+  "instance": "/api/v1/monitors",
+  "code": "monitor_name_taken",
+  "request_id": "01JF3Z8Q4M6T2C9V7K5R1N0B8D"
+}
+```
+
+- `RequestValidationError` (422) adds `"errors": [{"loc": [...], "msg": "...", "type": "..."}]`.
+- `429` sets a `Retry-After` header. `AuditRejectedError` adds `"report_id"`.
+- An unhandled exception returns a generic 500 with `code="internal_error"` and the
+  `request_id`. The traceback is logged and **never** returned.
+- Every response carries `X-Request-ID`, echoed from the request or generated.
+
+### 9.3 Layer rules
+
+| Layer | Rule |
+|---|---|
+| Repositories | No exception translation, except `IntegrityError` on a **named** constraint → `ConflictError` (match on the constraint name, never on message text). |
+| Services | Raise domain errors. Wrap driver `OperationalError` / `InterfaceError` in `DatabaseUnavailableError`. Never catch bare `Exception`. |
+| Probes | Return a `ProbeResult` for every failure mode in §7.2. Only `CancelledError` propagates. |
+| Worker jobs | Each job body sits in `try/except Exception`: log `worker.job_error` with traceback and `monitor_id`, then return. The scheduler must never die from a job. A failure to persist a probe result is logged and dropped (no retry, no buffering). |
+| API | Handlers map `PulseOpsError` → problem+json. Routers contain no `try/except`. |
+| CLI | `cli/runtime.py` catches `PulseOpsError` → a red one-line `rich` message on stderr and its `exit_code`. Tracebacks only with `--verbose`. |
+| Readiness | `/readyz` returns 503 with `code=database_unavailable` or `code=migrations_pending`. It never raises. |
+
+---
+
+## 10. HTTP API contract
+
+Base path `/api/v1`. JSON only (except the multipart upload). UUIDs in paths. All timestamps
+are ISO-8601 with `Z`. When `PULSEOPS_API_TOKEN` is set, every `/api/v1/*` route requires
+`Authorization: Bearer <token>`, compared with `secrets.compare_digest`. Health routes are always
+open.
+
+**Pagination**: list endpoints take `limit` (1–200, default 50) and `offset` (≥ 0, default 0) and
+return `{"items": [...], "total": int, "limit": int, "offset": int}`. Ordering is fixed per
+endpoint (newest first unless stated).
+
+| # | Method | Path | Purpose | Request | Success | Errors |
+|---|---|---|---|---|---|---|
+| 1 | GET | `/healthz` | Liveness | n/a | `200 {"status":"ok"}` | n/a |
+| 2 | GET | `/readyz` | DB reachable and migrations at head | n/a | `200 {"status":"ready","revision":"…"}` | 503 |
+| 3 | GET | `/api/v1/monitors` | List monitors (by `name`) | `enabled?`, `status?`, `limit`, `offset` | `200 Page[MonitorRead]` | 401, 422 |
+| 4 | POST | `/api/v1/monitors` | Create a monitor | `MonitorCreate` | `201 MonitorRead` + `Location` | 401, 409 `monitor_name_taken`, 422 |
+| 5 | GET | `/api/v1/monitors/{monitor_id}` | Get one | n/a | `200 MonitorRead` | 401, 404 |
+| 6 | PATCH | `/api/v1/monitors/{monitor_id}` | Partial config update (≥ 1 field) | `MonitorUpdate` | `200 MonitorRead` | 401, 404, 409, 422 |
+| 7 | DELETE | `/api/v1/monitors/{monitor_id}` | Delete (cascades runs and incidents) | n/a | `204` | 401, 404 |
+| 8 | POST | `/api/v1/monitors/{monitor_id}/pause` | `enabled=false` (idempotent) | n/a | `200 MonitorRead` | 401, 404 |
+| 9 | POST | `/api/v1/monitors/{monitor_id}/resume` | `enabled=true` (idempotent) | n/a | `200 MonitorRead` | 401, 404 |
+| 10 | POST | `/api/v1/monitors/{monitor_id}/probe` | Manual probe now (also allowed while paused) | n/a | `201 ProbeRunRead` | 401, 404, 429 |
+| 11 | GET | `/api/v1/monitors/{monitor_id}/probe-runs` | Probe history (by `started_at` desc) | `since?`, `until?`, `outcome?`, `trigger?`, `limit`, `offset` | `200 Page[ProbeRunRead]` | 401, 404, 422 |
+| 12 | GET | `/api/v1/monitors/{monitor_id}/uptime` | Telemetry summary | `window=1h\|24h\|7d\|30d` (default `24h`) | `200 UptimeRead` | 401, 404, 422 |
+| 13 | GET | `/api/v1/incidents` | List incidents (open first, then `opened_at` desc) | `status?`, `monitor_id?`, `limit`, `offset` | `200 Page[IncidentRead]` | 401, 422 |
+| 14 | GET | `/api/v1/incidents/{incident_id}` | Get one | n/a | `200 IncidentRead` | 401, 404 |
+| 15 | POST | `/api/v1/incidents/{incident_id}/acknowledge` | Set `acknowledged_at` (idempotent while open) | n/a | `200 IncidentRead` | 401, 404, 409 `incident_resolved` |
+| 16 | POST | `/api/v1/audit-reports` | Upload a log file and run the audit synchronously | multipart: `file`, `log_format`, `monitor_id?` | `201 AuditReportRead` + `Location` | 401, 404 (monitor), 413, 422 (`audit_rejected` or validation) |
+| 17 | GET | `/api/v1/audit-reports` | List reports, without `findings`/`summary` (by `created_at` desc) | `monitor_id?`, `min_severity?`, `limit`, `offset` | `200 Page[AuditReportSummary]` | 401, 422 |
+| 18 | GET | `/api/v1/audit-reports/{report_id}` | Full report | n/a | `200 AuditReportRead` | 401, 404 |
+
+### 10.1 Schema constraints (`schemas/monitors.py`)
+
+| Field | Type | Constraint | Default |
+|---|---|---|---|
+| `name` | `str` | `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` (slug, ≤ 64) | required |
+| `url` | `str` | `http`/`https` only, no userinfo, ≤ 2048 chars | required |
+| `method` | `HttpMethod` | `GET` or `HEAD`. `keyword` requires `GET`. | `GET` |
+| `expected_status_codes` | `list[int]` | 1–20 unique values, each 100–599 | `[200]` |
+| `keyword` | `str \| None` | 1–256 chars | `None` |
+| `interval_seconds` | `int` | 10–86400 | `60` |
+| `timeout_seconds` | `float` | `> 0`, `≤ 60`, `< interval_seconds` | `10.0` |
+| `follow_redirects` / `verify_tls` | `bool` | n/a | `True` / `True` |
+| `failure_threshold` / `recovery_threshold` | `int` | 1–10 | `3` / `2` |
+| `reopen_cooldown_seconds` | `int` | 0–86400 | `300` |
+| `enabled` | `bool` | n/a | `True` |
+
+All request models use `ConfigDict(extra="forbid")`. All response models use
+`ConfigDict(from_attributes=True)`. `MonitorUpdate` has every field optional, re-validates
+cross-field rules against the merged state in the service, and returns 422 when empty.
+`MonitorRead` adds `id`, `status`, `consecutive_failures`, `consecutive_successes`,
+`last_probe_at`, `last_status_change_at`, `created_at` and `updated_at`.
+
+`UptimeRead`: `{monitor_id, window, start, end, total_probes, successful_probes, uptime_pct,
+latency_ms: {p50, p95, p99} | null, incident_count, downtime_seconds}`.
+
+---
+
+## 11. CLI surface
+
+All commands accept `--json` (machine output via the same Pydantic schemas) where they print
+data, and `--verbose/-v`. The CLI calls services in-process through `cli/runtime.run_async()`.
+It never calls the HTTP API.
+
+| Command | Description |
+|---|---|
+| `pulseops version` | Print the version |
+| `pulseops db upgrade [--revision head]` / `db current` | Run Alembic programmatically |
+| `pulseops serve [--host] [--port] [--embedded-worker] [--insecure-no-auth]` | Run the API (uvicorn). Refuses a non-loopback `--host` without `PULSEOPS_API_TOKEN` unless `--insecure-no-auth` is given. |
+| `pulseops worker` | Run the scheduler until SIGINT/SIGTERM, with graceful shutdown (waits ≤ 10 s for running probes) |
+| `pulseops monitor add NAME URL [--interval] [--timeout] [--expect 200 --expect 204] [--keyword] [--method] ...` | Create |
+| `pulseops monitor list [--enabled/--disabled] [--status]` | Rich table |
+| `pulseops monitor show NAME` | Details, latest 10 runs and 24 h uptime |
+| `pulseops monitor update NAME [--field ...]` | Partial update |
+| `pulseops monitor pause NAME` / `resume NAME` / `remove NAME [--yes]` | Lifecycle |
+| `pulseops monitor check NAME [--force]` | Manual probe. Exit 10 if the outcome is not success. |
+| `pulseops incident list [--open] [--monitor NAME]` / `incident show ID` / `incident ack ID` | Incidents |
+| `pulseops audit run PATH --format jsonl\|nginx_combined [--monitor NAME]` | Run an audit and print the findings table. Exit 7 if rejected. |
+| `pulseops audit list [--min-severity]` / `audit show ID` | Reports |
+
+The CLI addresses monitors by **name**. The API addresses them by **UUID**.
+
+---
+
+## 12. Log audit engine
+
+### 12.1 Pipeline
+
+```text
+bytes stream ─► line splitter ─► parser (jsonl | nginx_combined) ─► LogRecord ─► Aggregator ─► rules ─► AuditOutcome
+   │  sha256 + byte count          │ ParseRejected → lines_rejected++     (bounded memory)   (pure)
+   │  computed while streaming     │ blank line → counted in lines_total only
+```
+
+- The engine is **synchronous and pure** (`Iterable[bytes] → AuditOutcome`). `AuditService` runs
+  it through `asyncio.to_thread` and persists the result. The API streams the upload in 64 KiB
+  chunks to a `SpooledTemporaryFile` and aborts with 413 as soon as the size cap is exceeded.
+- Lines decode as UTF-8 with `errors="replace"`. Lines over 16 KiB are rejected.
+- **Determinism**: the same bytes and format produce an identical `summary` and `findings` (golden
+  tests).
+- If `lines_rejected / max(lines_total, 1) > AUDIT_MAX_REJECT_RATIO`, the report is persisted with
+  `status=failed` and `AuditRejectedError` is raised.
+- Raw lines are never persisted. Evidence holds aggregates only (paths, counts, client IPs, at
+  most 10 per finding).
+
+### 12.2 Formats
+
+| Format | Required | Optional |
+|---|---|---|
+| `jsonl` | `ts` \| `timestamp` \| `time` (ISO-8601; naive → UTC), `status` (int) | `method`, `path` \| `url` (query stripped), `latency_ms` \| `duration_ms`, `request_time` (seconds → ms), `client_ip` \| `remote_addr`, `bytes` |
+| `nginx_combined` | `$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"` | trailing `$request_time` (seconds → ms) |
+
+### 12.3 Aggregates (`summary`)
+
+`requests`, `status_classes` (`1xx`…`5xx`), `status_codes`, `error_rate_5xx`, `rate_4xx`,
+`top_paths`, `top_error_paths`, `top_clients` (each top-N, default 10), `latency_ms`
+(`p50`/`p95`/`p99`/`max` or `null`), `peak_rpm`, and `window_start`/`window_end`.
+
+Memory bounds: distinct path and client keys are capped at 10 000 (overflow folds into
+`"__other__"`). Latency percentiles are exact up to 50 000 samples, then use a reservoir sample
+with a fixed seed (deterministic). Per-minute buckets are capped at 10 080 (7 days); larger spans
+are rejected with a `DomainValidationError`.
+
+### 12.4 Rules (`audit/rules.py`, v0.1 thresholds are module constants)
+
+| ID | Name | Fires when | Severity |
+|---|---|---|---|
+| AUD001 | `high_5xx_rate` | ≥ 100 requests and 5xx ratio ≥ 5 % (≥ 20 % is critical) | warning / critical |
+| AUD002 | `error_burst` | Any minute with ≥ 20 5xx responses **and** ≥ 50 % 5xx | critical |
+| AUD003 | `slow_p95` | Latency present and p95 ≥ 1000 ms (≥ 3000 ms is critical) | warning / critical |
+| AUD004 | `sensitive_path_scan` | Requests to `/.env`, `/.git/`, `/wp-admin`, `/wp-login.php`, `/phpmyadmin`, `/.aws/`, `/etc/passwd`, `/server-status` | warning |
+| AUD005 | `noisy_client` | One client ≥ 25 % of ≥ 1000 requests (warning if that client's 4xx ratio ≥ 50 %) | info / warning |
+| AUD006 | `auth_failures` | 401+403 ≥ 10 % of ≥ 100 requests | warning |
+| AUD007 | `parse_quality` | 1 % ≤ rejected ratio ≤ `AUDIT_MAX_REJECT_RATIO` | info |
+
+Finding shape: `{"rule_id", "severity", "title", "detail", "evidence": {...}}`. `max_severity` is
+the highest finding severity, or `none`.
+
+---
+
+## 13. Configuration
+
+`pulseops.core.config.Settings` is a `BaseSettings` with `env_prefix="PULSEOPS_"`,
+`env_file=".env"` and `extra="ignore"`. `get_settings()` is `lru_cache`d. Tests construct
+`Settings(...)` explicitly and inject it. They never mutate `os.environ` without `monkeypatch`.
+
+| Variable | Type | Default | Notes |
+|---|---|---|---|
+| `PULSEOPS_ENV` | `dev\|test\|prod` | `dev` | `prod` → JSON logs by default |
+| `PULSEOPS_DATABASE_URL` | str | `sqlite+aiosqlite:///./pulseops.db` | Normalised to async drivers (§6.5) |
+| `PULSEOPS_DB_ECHO` | bool | `false` | SQL echo |
+| `PULSEOPS_LOG_LEVEL` | str | `INFO` | |
+| `PULSEOPS_LOG_JSON` | bool | `ENV == prod` | |
+| `PULSEOPS_API_HOST` / `PULSEOPS_API_PORT` | str / int | `127.0.0.1` / `8000` | |
+| `PULSEOPS_API_TOKEN` | `SecretStr \| None` | `None` | Required for a non-loopback bind |
+| `PULSEOPS_EMBEDDED_WORKER` | bool | `false` | §3 |
+| `PULSEOPS_MAX_CONCURRENT_PROBES` | int 1–500 | `20` | |
+| `PULSEOPS_PROBE_RETRIES` | int 0–3 | `1` | |
+| `PULSEOPS_PROBE_RETRY_BACKOFF_SECONDS` | float | `0.5` | |
+| `PULSEOPS_PROBE_MAX_BODY_BYTES` | int | `1048576` | Keyword search cap |
+| `PULSEOPS_RECONCILE_INTERVAL_SECONDS` | int 5–300 | `15` | |
+| `PULSEOPS_MANUAL_PROBE_COOLDOWN_SECONDS` | int 0–3600 | `30` | |
+| `PULSEOPS_RETENTION_DAYS` | int 1–3650 | `30` | Daily prune of `probe_runs` |
+| `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | int | `52428800` (50 MiB) | |
+| `PULSEOPS_AUDIT_MAX_REJECT_RATIO` | float 0–1 | `0.2` | |
+| `PULSEOPS_AUDIT_TOP_N` | int 1–100 | `10` | |
+
+---
+
+## 14. Observability
+
+- Logging uses the stdlib `logging` module with `RichHandler` in dev and a one-line-JSON
+  formatter in prod. Every event has a stable `event` name plus fields; logs never interpolate
+  free text.
+- Event catalogue: `monitor.created|updated|deleted|paused|resumed`,
+  `probe.completed` (monitor_id, outcome, status_code, duration_ms, attempts, trigger),
+  `incident.opened|reopened|extended|resolved|acknowledged|conflict`,
+  `audit.completed|failed|rejected`, `worker.started|stopped|reconciled|job_error`,
+  `retention.pruned`, `api.request` (method, path template, status, duration_ms, request_id).
+- Secrets (`api_token`, DB password) are never logged. The DB URL is logged with the password
+  masked.
+
+---
+
+## 15. Security
+
+- **SSRF stance**: PulseOps exists to probe internal services, so private address ranges are
+  allowed by design. Only `http`/`https` schemes are accepted, and URLs with userinfo are rejected.
+  Operators expose the API only behind authentication (bearer token, loopback default).
+- **Auth**: a static bearer token for v0.1, compared in constant time. `serve` refuses to bind a
+  non-loopback address without a token.
+- **Uploads**: size-capped, streamed, processed in a worker thread, never written to a permanent
+  location and never executed. `source_name` stores the basename only.
+- **Data**: audit evidence can contain client IPs, which are personal data in some
+  jurisdictions. It is truncated to the top N and deletable with the report (`DELETE` is in the
+  icebox).
+- **SQL**: SQLAlchemy Core/ORM only. No string-built SQL apart from the static `text()` index
+  predicates.
+- **Supply chain**: `uv.lock` is committed, CI uses `uv sync --locked`, and Dependabot runs weekly
+  for `uv` and GitHub Actions.
+
+---
+
+## 16. Testing strategy
+
+| Level | Location | Tools | Notes |
+|---|---|---|---|
+| Pure domain | `tests/domain/`, `tests/audit/` | pytest | Table-driven. `incident_policy` covers every row of §8.3. |
+| Prober | `tests/probes/` | respx, fake sleep | Every row of §7.2. No real network, ever (`respx.mock(assert_all_mocked=True)`). |
+| Persistence | `tests/db/`, `tests/repositories/` | real SQLite file in `tmp_path`; Postgres when `PULSEOPS_TEST_DATABASE_URL` is set | No mocking of SQLAlchemy. Migration test: upgrade → downgrade → upgrade on an empty DB, plus `alembic check` (no drift). |
+| Services | `tests/services/` | frozen `Clock`, respx | Full transaction semantics, invariants I1–I7 |
+| Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
+| API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
+| CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
+| Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
+
+The coverage gate is 85 % line+branch in CI (`--cov`). `filterwarnings = error` is on: a
+deprecation warning is a failing test.
+
+---
+
+## 17. Architecture decision log
+
+| ADR | Decision | Consequence |
+|---|---|---|
+| ADR-1 | CLI and API share an in-process service layer. The CLI never calls the HTTP API. | The CLI works without a running server. One place for business rules. |
+| ADR-2 | The worker is a separate singleton process that reconciles its jobs from the DB every 15 s. No IPC between API and worker. | Config changes take effect within ≤ 15 s. No message broker. Running two workers duplicates probes (documented). |
+| ADR-3 | APScheduler **3.x** with the in-memory job store. The DB is the source of truth. | No job-store schema to migrate. 4.x is a different API and is pinned out (`<4`). |
+| ADR-4 | UUID keys, VARCHAR+CHECK enums, JSON→JSONB variant, `UTCDateTime` | One model definition works on SQLite and Postgres without dialect branches. |
+| ADR-5 | Manual probes are **observational**: persisted and returned, but they do not move streaks, status or incidents, and they are excluded from uptime. | No cross-process races on runtime state. Uptime is not biased by operators re-checking during an outage. |
+| ADR-6 | RFC 9457 problem details with a stable `code` | Clients branch on `code`, not on prose. |
+| ADR-7 | No `from __future__ import annotations` | FastAPI, Pydantic, Typer and SQLAlchemy evaluate annotations at runtime. Python 3.12 syntax (PEP 604/695) makes it unnecessary. |
+| ADR-8 | The audit engine is synchronous and pure, run through `asyncio.to_thread` | Easy to test deterministically. CPU work never blocks the event loop. |
