@@ -1,170 +1,187 @@
-# PulseOps
+<div align="center">
 
-[![CI](https://github.com/Caleb-Aheto/pulseops/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/Caleb-Aheto/pulseops/actions/workflows/ci.yml)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
-[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+<h1>PulseOps</h1>
 
-**Self-hosted Service Telemetry, Log Audit & Synthetic Uptime Engine.**
+<p><b>Self-hosted service telemetry, synthetic uptime engine and access-log auditor.</b><br/>
+One async service layer, three entry points: CLI, REST API, scheduler worker.</p>
 
-PulseOps probes your HTTP services on a schedule and records every result. It opens and resolves
-incidents with flap protection, reports uptime and latency percentiles, and audits access logs
-against deterministic rules. You drive it from a CLI (`typer` + `rich`), a REST API (FastAPI), or
-a background worker (APScheduler). All three share one async service layer over SQLite or
-PostgreSQL.
+[![CI](https://img.shields.io/github/actions/workflow/status/Caleb-Aheto/pulseops/ci.yml?style=flat-square&labelColor=0d1117&label=CI&logo=githubactions&logoColor=white)](https://github.com/Caleb-Aheto/pulseops/actions/workflows/ci.yml)
+![Status](https://img.shields.io/badge/status-pre--alpha-f59e0b?style=flat-square&labelColor=0d1117)
+![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&labelColor=0d1117&logo=python&logoColor=white)
+[![License](https://img.shields.io/github/license/Caleb-Aheto/pulseops?style=flat-square&labelColor=0d1117&color=22c55e)](LICENSE)
 
-> 🚧 **Status: pre-alpha.** The engineering foundation is in place, and features land issue by
-> issue from [`BACKLOG.md`](BACKLOG.md). Commands below work once the issue noted beside them is
-> merged. See the [roadmap](#roadmap).
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&labelColor=0d1117&logo=fastapi&logoColor=white)
+![Typer](https://img.shields.io/badge/Typer%20%2B%20Rich-CLI-6366f1?style=flat-square&labelColor=0d1117)
+![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.x%20async-D71F00?style=flat-square&labelColor=0d1117&logo=sqlalchemy&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?style=flat-square&labelColor=0d1117&logo=postgresql&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-compose-2496ED?style=flat-square&labelColor=0d1117&logo=docker&logoColor=white)
+![uv](https://img.shields.io/badge/uv-managed-DE5FE9?style=flat-square&labelColor=0d1117&logo=uv&logoColor=white)
+![Ruff](https://img.shields.io/badge/Ruff-lint%20%2B%20format-D7FF64?style=flat-square&labelColor=0d1117&logo=ruff&logoColor=white)
+
+<p>
+<a href="#quickstart-local-uv">Quickstart</a> ·
+<a href="#docker-compose">Docker</a> ·
+<a href="ARCHITECTURE.md">Architecture</a> ·
+<a href="BACKLOG.md">Backlog</a> ·
+<a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+</div>
+
+> [!IMPORTANT]
+> **Pre-alpha.** The engineering foundation (tooling, CI, container stack, architecture and a sequenced backlog) is merged. Application code lands issue by issue from [`BACKLOG.md`](BACKLOG.md). Every command below is tagged with the issue that enables it, e.g. `[#5]`.
+
+---
+
+## Problem
+
+Small teams running a few HTTP services usually choose between a hosted uptime SaaS (data leaves your network, per-monitor pricing) and a full Prometheus/Grafana stack (high operational cost for a handful of endpoints). Neither handles the common follow-up question, *"what was in the access logs when it went down?"*, without a separate tool.
+
+PulseOps is a single self-hosted process group that probes endpoints, stores every result, manages incidents with flap protection, reports uptime/latency telemetry, and audits access-log batches against deterministic rules. It runs on SQLite for development and PostgreSQL for production.
+
+## Core capabilities
+
+| Capability | Detail |
+|---|---|
+| **Synthetic probes** | Per-monitor interval, timeout, expected status codes, optional body keyword. Hard per-probe deadline, retries on transient network errors only. Every outcome is classified as `success` / `failure` / `timeout` / `error` with a precise `error_type`. |
+| **Incident lifecycle** | Opens after *N* consecutive failures and resolves after *M* consecutive successes. A reopen cooldown suppresses flapping. The database enforces at most one open incident per monitor. |
+| **Telemetry** | Uptime %, p50/p95/p99 latency, incident count and downtime over `1h` / `24h` / `7d` / `30d`. |
+| **Log audit** | nginx `combined` or JSON Lines uploads → status/latency aggregates + rule findings (5xx rate, error bursts, slow p95, sensitive-path scans, noisy clients, auth failures). Streaming, memory-bounded, and raw lines are never stored. |
+| **Three entry points** | Typer CLI, FastAPI REST API (bearer auth, RFC 9457 `problem+json` errors), singleton APScheduler worker. All three call the same service layer in-process. |
+| **Portable persistence** | SQLAlchemy 2.x async over `aiosqlite` or `asyncpg`. Alembic migrations ship inside the package. |
 
 ## Architecture
 
-```text
-  ┌──────────────┐              ┌──────────────────────────┐
-  │   Operator   │              │  API consumers (curl,    │
-  │   (shell)    │              │  scripts, dashboards)    │
-  └──────┬───────┘              └────────────┬─────────────┘
-         │ argv                              │ HTTP/JSON  (Bearer token,
-         │                                   │ RFC 9457 problem+json errors)
-         ▼                                   ▼
-  ┌──────────────┐   ┌──────────────────────────────┐   ┌───────────────────────────────┐
-  │ pulseops CLI │   │ pulseops serve               │   │ pulseops worker               │
-  │ typer + rich │   │ FastAPI + uvicorn            │   │ APScheduler AsyncIOScheduler  │
-  │              │   │ routers ─► services          │   │  ├─ reconcile   (every 15 s)  │
-  │              │   │ (optional embedded worker)   │   │  ├─ probe:<id>  (per monitor) │
-  └──────┬───────┘   └──────────────┬───────────────┘   │  └─ retention   (daily)       │
-         │ in-process               │ in-process        └───────────────┬───────────────┘
-         └──────────────┬───────────┴───────────────────────────────────┘
-                        ▼
-  ┌──────────────────────────────────────────────────────────────────────────────────┐
-  │ Service layer: pulseops.services  (async, framework-free, unit-of-work per call) │
-  │  MonitorService · ProbeService · IncidentService · UptimeService ·               │
-  │  AuditService · RetentionService                                                 │
-  └───────┬──────────────────────┬─────────────────────────┬─────────────────────────┘
-          │                      │                         │
-          ▼                      ▼                         ▼
-  ┌────────────────┐   ┌────────────────────┐   ┌─────────────────────────────────┐
-  │ Repositories   │   │ HttpProber         │   │ Audit engine (sync, pure)       │
-  │ SQLAlchemy 2.x │   │ httpx.AsyncClient  │   │ parser ─► aggregator ─► rules   │
-  │ AsyncSession   │   │ never raises;      │   │ run via asyncio.to_thread       │
-  └───────┬────────┘   │ returns ProbeResult│   └─────────────────────────────────┘
-          │            └─────────┬──────────┘
-          │                      │ GET/HEAD
-          ▼                      ▼                 ┌─────────────────────────────────┐
-  ┌─────────────────────┐  ┌──────────────────┐    │ Domain (pure): incident_policy, │
-  │ SQLite  (aiosqlite) │  │ Monitored HTTP   │    │ stats, enums. Imported by       │
-  │   or                │  │ services         │    │ services, probes and audit.     │
-  │ PostgreSQL (asyncpg)│  └──────────────────┘    └─────────────────────────────────┘
-  │ schema via Alembic  │
-  └─────────────────────┘
+```mermaid
+flowchart LR
+    OP["Operator shell"] -->|argv| CLI["pulseops CLI<br/>Typer + Rich"]
+    CON["API consumers<br/>curl, scripts, dashboards"] -->|"HTTP/JSON + Bearer"| API["pulseops serve<br/>FastAPI + uvicorn"]
+    WRK["pulseops worker<br/>APScheduler, singleton"]
+
+    CLI --> SVC
+    API --> SVC
+    WRK --> SVC
+
+    subgraph SVC["Service layer · async, framework-free, unit of work per call"]
+        direction TB
+        MS["MonitorService"]
+        PS["ProbeService"]
+        IS["IncidentService"]
+        US["UptimeService"]
+        AS["AuditService"]
+        RS["RetentionService"]
+    end
+
+    SVC --> REPO["Repositories<br/>SQLAlchemy AsyncSession"]
+    SVC --> PROBER["HttpProber<br/>httpx.AsyncClient, never raises"]
+    SVC --> AUDIT["Audit engine<br/>parse → aggregate → rules"]
+    SVC -.-> DOM["Domain, pure<br/>incident_policy · stats · enums"]
+
+    REPO --> DB[("SQLite via aiosqlite<br/>or PostgreSQL via asyncpg")]
+    PROBER -->|"GET / HEAD"| TGT["Monitored HTTP services"]
 ```
 
-Full design: [`ARCHITECTURE.md`](ARCHITECTURE.md), covering layering rules, the data model, probe
-semantics, the incident state machine, the API contract and the decision log.
+**Scheduled probe path.** Everything after the HTTP call commits in one transaction:
 
-## Features
+```mermaid
+sequenceDiagram
+    autonumber
+    participant J as Worker job (probe-id)
+    participant P as ProbeService
+    participant H as HttpProber
+    participant T as Target service
+    participant D as Database
+    J->>P: run_scheduled(monitor_id)
+    P->>H: probe(spec)
+    H->>T: GET / HEAD with hard deadline
+    T-->>H: status, body, latency
+    H-->>P: ProbeResult (classified, never raises)
+    Note over P,D: single transaction
+    P->>D: INSERT probe_run
+    P->>P: incident_policy.evaluate()
+    P->>D: UPDATE monitor streaks and status
+    P->>D: open / extend / reopen / resolve incident
+```
 
-- **Synthetic uptime probes**: per-monitor interval, timeout, expected status codes and an
-  optional body keyword. A hard per-probe deadline, retries for transient network errors only,
-  and every outcome classified (`success`, `failure`, `timeout`, `error`) with a precise
-  `error_type`.
-- **Incident lifecycle**: opens after *N* consecutive failures and resolves after *M*
-  consecutive successes. A **reopen cooldown** suppresses flapping by reopening the last
-  incident instead of creating a new one. The database guarantees at most one open incident
-  per monitor.
-- **Telemetry**: uptime %, p50/p95/p99 latency, incident count and downtime over `1h`, `24h`,
-  `7d` and `30d` windows.
-- **Log audit**: upload nginx `combined` or JSON Lines access logs and get status and latency
-  aggregates plus rule-based findings (5xx rate, error bursts, slow p95, sensitive-path
-  scanning, noisy clients, auth failures). Streaming and memory-bounded, and raw lines are never
-  stored.
-- **One codebase, three entry points**: CLI, REST API (RFC 9457 problem+json errors, bearer-token
-  auth) and a singleton scheduler worker.
-- **Portable persistence**: SQLite for development, PostgreSQL for production, and Alembic
-  migrations shipped inside the package.
-
-## Roadmap
-
-| Phase | Issues | Delivers |
-|---|---|---|
-| 1. Foundation | #2–#4 | Package skeleton and CLI, settings/errors/clock/logging, database and migrations (`pulseops db`) |
-| 2. Synthetic uptime engine | #5–#8 | Monitors (`pulseops monitor`), HTTP prober, incident pipeline, scheduler worker (`pulseops worker`) |
-| 3. Telemetry and log audit | #9–#11 | Uptime and latency stats, audit engine, `pulseops audit` |
-| 4. HTTP API and release | #12–#14 | API (`pulseops serve`), all endpoints, container image, v0.1.0 |
+Import-layer rules (`core` ← `domain` ← `db`/`probes`/`audit` ← `services` ← `api`/`cli`/`worker`) are enforced by an `ast`-based test, so a violation fails CI. Full design: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Quickstart (local, uv)
 
-Requires [uv](https://docs.astral.sh/uv/) ≥ 0.13. It installs Python 3.12+ for you if needed.
+**Requires:** [uv](https://docs.astral.sh/uv/) ≥ 0.13. uv installs Python 3.12+ if needed.
 
 ```bash
-git clone https://github.com/Caleb-Aheto/pulseops.git && cd pulseops
-uv sync                                         # runtime + dev dependencies in .venv
+git clone https://github.com/Caleb-Aheto/pulseops.git
+cd pulseops
+uv sync                                          # runtime + dev deps into .venv
 
-uv run pulseops db upgrade                      # create ./pulseops.db (SQLite)        [#4]
-uv run pulseops serve --embedded-worker         # API + scheduler on 127.0.0.1:8000   [#12]
+uv run pulseops db upgrade                       # create ./pulseops.db (SQLite)          [#4]
+uv run pulseops serve --embedded-worker          # API + scheduler on 127.0.0.1:8000     [#12]
 ```
 
 In a second terminal:
 
 ```bash
-uv run pulseops monitor add example https://example.com --interval 60 --expect 200   # [#5]
-uv run pulseops monitor list                                                          # [#5]
-uv run pulseops monitor check example        # manual probe; exit code 10 if not up    [#7]
-uv run pulseops audit run access.log --format nginx_combined                          # [#11]
-curl -s http://127.0.0.1:8000/healthz                                                 # [#12]
+uv run pulseops monitor add example https://example.com --interval 60 --expect 200    # [#5]
+uv run pulseops monitor list                                                           # [#5]
+uv run pulseops monitor check example     # manual probe, exit 10 if not up            [#7]
+uv run pulseops audit run access.log --format nginx_combined                           # [#11]
+curl -s http://127.0.0.1:8000/healthz                                                  # [#12]
 ```
 
-Without `PULSEOPS_API_TOKEN` the API is open, which is why it binds to loopback only. `serve`
-refuses a non-loopback `--host` unless a token is set.
+Without `PULSEOPS_API_TOKEN` the API is unauthenticated and binds to loopback only. `serve` refuses a non-loopback `--host` unless a token is set.
 
 ## Docker Compose
 
-`compose.yaml` runs **postgres** (`postgres:17-alpine`), **api** (`pulseops serve --host 0.0.0.0
---port 8000`, published on `127.0.0.1:8000`) and **worker** (`pulseops worker`). The api applies
-migrations before it starts serving. The worker starts once the api reports ready.
+One image runs every role. Startup order: `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then serves; healthy when `/readyz` returns 200) → `worker`.
 
 ```bash
-# 1. Secrets (.env is git-ignored; Compose refuses to start without both values)
+# 1. Secrets (.env is git-ignored; Compose refuses to start without both)
 cat > .env <<ENV
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 PULSEOPS_API_TOKEN=$(openssl rand -hex 32)
 ENV
 
-# 2. Build and start, waiting for health checks
+# 2. Build and start, blocking on health checks                                       [#2+]
 docker compose up -d --build --wait
 
-# 3. Use the API
+# 3. Call the API
 export PULSEOPS_API_TOKEN=$(grep PULSEOPS_API_TOKEN .env | cut -d= -f2)
-curl -s -H "Authorization: Bearer $PULSEOPS_API_TOKEN" http://127.0.0.1:8000/api/v1/monitors
+curl -s -H "Authorization: Bearer $PULSEOPS_API_TOKEN" \
+  http://127.0.0.1:8000/api/v1/monitors                                               # [#12]
 
-# 4. Run CLI commands inside the stack
+# 4. CLI inside the stack
 docker compose exec api pulseops monitor list
 
-# Logs / stop / wipe
+# Operate
 docker compose logs -f api worker
-docker compose down          # keep data
-docker compose down -v       # also delete the Postgres volume
+docker compose down            # keep data
+docker compose down -v         # also drop the Postgres volume
 ```
 
-The containers run as non-root uid 10001 with a read-only root filesystem, all capabilities
-dropped and `no-new-privileges`. Run **one** worker only. The stack becomes CI-verified in #14.
-Until then, treat it as a preview.
+**Container hardening:** multi-stage build (uv builder → `python:3.12-slim`), non-root uid `10001`, read-only root filesystem, `cap_drop: [ALL]`, `no-new-privileges`, API published on `127.0.0.1` only. Run exactly **one** worker (ADR-2). The stack becomes CI-verified in #14.
 
 ## Configuration
 
-All settings are environment variables prefixed `PULSEOPS_` (a `.env` file is also read). The
-full table is in [ARCHITECTURE §13](ARCHITECTURE.md#13-configuration). The most important ones:
+Environment variables prefixed `PULSEOPS_` (a `.env` file is also read). Full table: [ARCHITECTURE §13](ARCHITECTURE.md#13-configuration).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PULSEOPS_DATABASE_URL` | `sqlite+aiosqlite:///./pulseops.db` | `postgresql://…` is accepted and normalised to asyncpg |
-| `PULSEOPS_API_TOKEN` | *(unset)* | Bearer token for `/api/v1/*`. Required to bind a non-loopback host. |
+| `PULSEOPS_DATABASE_URL` | `sqlite+aiosqlite:///./pulseops.db` | `postgresql://…` is normalised to `asyncpg` |
+| `PULSEOPS_API_TOKEN` | *unset* | Bearer token for `/api/v1/*`. Required for a non-loopback bind. |
 | `PULSEOPS_MAX_CONCURRENT_PROBES` | `20` | Global probe concurrency |
-| `PULSEOPS_RETENTION_DAYS` | `30` | Probe history kept |
+| `PULSEOPS_RETENTION_DAYS` | `30` | Probe history retained |
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | `52428800` | Log upload cap (50 MiB) |
 
-## Development
+## Engineering standards
+
+| Gate | Enforcement |
+|---|---|
+| Lint + format | Ruff, the single style authority (35 rule families incl. `ANN`, `ASYNC`, `S`, `DTZ`) |
+| Tests | pytest + pytest-asyncio, warnings are errors, `--strict-markers` |
+| Coverage | `--cov` with branch coverage, fail under **85 %** |
+| Databases | Test matrix on SQLite (Python 3.12 / 3.13 / 3.14) plus a real PostgreSQL job |
+| Architecture | `tests/test_architecture.py` rejects cross-layer imports |
+| Supply chain | Actions pinned to commit SHAs; Dependabot for `uv` and `github-actions`; `uv.lock` enforced in CI |
 
 ```bash
 uv sync
@@ -173,22 +190,70 @@ uv run ruff format . && uv run ruff check .
 uv run pytest --cov
 ```
 
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR. The complete coding and workflow
-rules, which Claude Code follows too, are in [`CLAUDE.md`](CLAUDE.md).
+## Project structure
 
-## Project documents
+```text
+pulseops/
+├── .github/               CI (ruff, pytest on SQLite + PostgreSQL), Dependabot, CODEOWNERS, issue forms
+├── src/pulseops/          ← lands with #2–#13
+│   ├── core/              settings, error hierarchy, clock, logging
+│   ├── domain/            pure: enums, incident_policy state machine, stats
+│   ├── db/                models, async engine, SQLite pragmas, Alembic migrations
+│   ├── repositories/      monitors, probe_runs, incidents, audit_reports
+│   ├── schemas/           Pydantic v2 I/O models shared by API and CLI --json
+│   ├── services/          monitors, probing, incidents, uptime, audits, retention
+│   ├── probes/            HttpProber, ProbeSpec / ProbeResult
+│   ├── audit/             parsers (jsonl, nginx) → aggregator → rules AUD001–AUD007
+│   ├── worker/            scheduler, reconciler, runner (SIGINT/SIGTERM shutdown)
+│   ├── api/               app factory, deps, problem+json handlers, routers
+│   └── cli/               Typer app, command groups, rich output
+├── tests/                 mirrors src/ one-to-one + import-layer enforcement
+├── Dockerfile             multi-stage uv builder → slim non-root runtime
+├── compose.yaml           postgres + api + worker
+├── ARCHITECTURE.md        design, data model, API contract, decision log
+├── BACKLOG.md             sequenced issues #2–#14 to v0.1.0
+├── CLAUDE.md              workflow and coding rules (agents and humans)
+├── CONTRIBUTING.md · SECURITY.md · LICENSE
+├── pyproject.toml         deps, scripts, ruff, pytest, coverage, alembic
+└── uv.lock
+```
 
-| Document | Purpose |
-|---|---|
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | System design, data model, API contract, error and cooldown rules |
-| [`BACKLOG.md`](BACKLOG.md) | The sequenced issues to v0.1.0 |
-| [`CLAUDE.md`](CLAUDE.md) | Mandatory workflow and coding rules (Claude Code and humans) |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to set up, branch, commit and open PRs |
-| [`SECURITY.md`](SECURITY.md) | Vulnerability reporting and security model |
+## Roadmap
+
+**Foundation**
+- [x] #1: Tooling, CI quality gate, governance docs, architecture and backlog
+- [x] #15: Dockerfile, Compose stack and governance files drafted (verified in #14)
+
+**Phase 1: Foundation code**
+- [ ] #2: Package skeleton, CLI entry point, architecture-lint test
+- [ ] #3: Core: settings, error hierarchy, clock, logging
+- [ ] #4: Database layer, Alembic baseline, `pulseops db`
+
+**Phase 2: Synthetic uptime engine**
+- [ ] #5: Monitor management (schemas, repository, service, CLI)
+- [ ] #6: HTTP prober: outcome classification, deadline, retries
+- [ ] #7: Incident policy, probe pipeline, incident service
+- [ ] #8: Scheduler worker: reconciliation, concurrency, retention
+
+**Phase 3: Telemetry and log audit**
+- [ ] #9: Uptime and latency telemetry
+- [ ] #10: Audit engine: parsers, aggregator, rules (pure)
+- [ ] #11: Audit service, persistence, `pulseops audit`
+
+**Phase 4: HTTP API and release**
+- [ ] #12: API foundation and monitor endpoints
+- [ ] #13: Probe, telemetry, incident and audit endpoints → **v0.1.0**
+- [ ] #14: Containerised stack verified in CI
+
+**Post-0.1 (icebox)**
+- [ ] Outbound notifications (email, Slack, webhooks)
+- [ ] TCP / DNS / TLS-expiry probes, custom headers and bodies
+- [ ] Prometheus `/metrics` endpoint
+- [ ] Web UI
 
 ## Security
 
-Please report vulnerabilities privately. See [`SECURITY.md`](SECURITY.md).
+Report vulnerabilities privately per [`SECURITY.md`](SECURITY.md).
 
 ## License
 
