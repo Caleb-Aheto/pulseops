@@ -1,0 +1,98 @@
+# PulseOps: PostgreSQL + API + worker.
+#
+#   1. Create .env next to this file (git-ignored):
+#        POSTGRES_PASSWORD=<random>      e.g. openssl rand -hex 24
+#        PULSEOPS_API_TOKEN=<random>     e.g. openssl rand -hex 32
+#   2. docker compose up -d --build --wait
+#   3. curl -H "Authorization: Bearer $PULSEOPS_API_TOKEN" http://127.0.0.1:8000/api/v1/monitors
+#
+# Startup order: postgres (healthy) → api runs `pulseops db upgrade`, then serves
+# (healthy = /readyz 200, i.e. migrations at head) → worker starts.
+# Run exactly ONE worker (ARCHITECTURE ADR-2). If you scale the api, move the
+# migration step out of the api command first.
+
+name: pulseops
+
+x-pulseops-image: &pulseops-image
+  build:
+    context: .
+    target: runtime
+  image: pulseops:local
+
+x-pulseops-env: &pulseops-env
+  PULSEOPS_ENV: prod
+  PULSEOPS_LOG_JSON: "true"
+  PULSEOPS_DATABASE_URL: postgresql+asyncpg://pulseops:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/pulseops
+  PULSEOPS_API_TOKEN: ${PULSEOPS_API_TOKEN:?set PULSEOPS_API_TOKEN in .env}
+
+x-pulseops-hardening: &pulseops-hardening
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: pulseops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: pulseops
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulseops -d pulseops"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    # Not published to the host. Uncomment for local inspection only:
+    # ports:
+    #   - "127.0.0.1:5432:5432"
+
+  api:
+    <<: [*pulseops-image, *pulseops-hardening]
+    command:
+      - sh
+      - -c
+      - pulseops db upgrade && exec pulseops serve --host 0.0.0.0 --port 8000
+    environment:
+      <<: *pulseops-env
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # Python is the only HTTP client in the slim image. /readyz = DB reachable + migrations at head.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    stop_grace_period: 15s
+
+  worker:
+    <<: [*pulseops-image, *pulseops-hardening]
+    command: ["pulseops", "worker"]
+    environment:
+      <<: *pulseops-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    stop_grace_period: 15s
+
+volumes:
+  pgdata:

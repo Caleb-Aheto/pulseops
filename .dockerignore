@@ -1,0 +1,44 @@
+# Build context = only what the Dockerfile copies: pyproject.toml, uv.lock, README.md, src/.
+# Everything else is excluded, so secrets and local state never reach the image or the daemon.
+
+# VCS and CI
+.git
+.gitignore
+.github
+
+# Local environments, caches and build output
+.venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+.coverage.*
+htmlcov
+coverage.xml
+build
+dist
+*.egg-info
+
+# Secrets and local data
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+
+# Not needed at runtime
+tests
+docs
+*.md
+!README.md
+Dockerfile
+compose.yaml
+.dockerignore
+.pre-commit-config.yaml
+.python-version
+.editorconfig
+.idea
+.vscode

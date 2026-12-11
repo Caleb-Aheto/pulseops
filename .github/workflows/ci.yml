@@ -4,7 +4,7 @@
 # Actions are pinned to commit SHAs (version in the trailing comment);
 # Dependabot keeps both in sync.
 #
-# NOTE: issue #1 adds a `push: branches: [main]` trigger once the package skeleton exists.
+# NOTE: issue #2 adds a `push: branches: [main]` trigger once the package skeleton exists.
 # Until then a push to main would fail at `uv sync` because src/pulseops/ is not there yet.
 
 name: CI
@@ -107,7 +107,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      # tests/conftest.py switches every DB fixture to Postgres when this is set (see #3).
+      # tests/conftest.py switches every DB fixture to Postgres when this is set (see #4).
       PULSEOPS_TEST_DATABASE_URL: postgresql+asyncpg://pulseops:pulseops@localhost:5432/pulseops_test
     steps:
       - name: Check out

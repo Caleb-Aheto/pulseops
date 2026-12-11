@@ -1,17 +1,19 @@
 # PulseOps Backlog (v0.1)
 
-Twelve sequential issues in four phases. Each one is sized for a single
+Thirteen sequential issues (#2–#14) in four phases. Each one is sized for a single
 `feat/<issue-number>-<slug>` branch and a single PR (see `CLAUDE.md` §2). Implement them **in
 numeric order**. An issue may start only after every issue in its "Depends on" line is merged.
 
-> **Create all 12 issues before opening any PR**, in order, on a fresh repository. GitHub
-> numbers issues and PRs from one shared counter, so this keeps issue numbers equal to the
-> numbers below and keeps branch names correct.
+> **Numbering.** #1 is the merged foundation PR, and the issue numbers below match GitHub.
+> GitHub numbers issues and PRs from one shared counter, so create a new issue **before**
+> opening any PR that would take its number. #14 was added after the first twelve were filed.
+> If GitHub ever assigns a different number, update this file in the same PR.
 
 ## Labels
 
 ```bash
-# one-time label setup (GitHub CLI)
+# one-time label setup (GitHub CLI). Already created the original set? Run only the
+# type:bug, needs-triage and area:docker lines (the issue forms in .github/ISSUE_TEMPLATE use them).
 gh label create "phase:1-foundation"      --color 0E8A16 --description "Phase 1: foundation"
 gh label create "phase:2-uptime"          --color 1D76DB --description "Phase 2: synthetic uptime engine"
 gh label create "phase:3-telemetry-audit" --color 5319E7 --description "Phase 3: telemetry and log audit"
@@ -19,9 +21,11 @@ gh label create "phase:4-api"             --color B60205 --description "Phase 4:
 gh label create "type:feature"  --color A2EEEF
 gh label create "type:chore"    --color FEF2C0
 gh label create "type:infra"    --color D4C5F9
+gh label create "type:bug"      --color D73A4A --description "Something is broken"
+gh label create "needs-triage"  --color EDEDED --description "Awaiting maintainer triage"
 gh label create "priority:p0"   --color D93F0B --description "Blocks later work"
 gh label create "priority:p1"   --color FBCA04
-for a in core db cli api worker probes incidents audit telemetry ci; do
+for a in core db cli api worker probes incidents audit telemetry ci docker; do
   gh label create "area:$a" --color C5DEF5
 done
 ```
@@ -29,13 +33,13 @@ done
 ## Dependency graph
 
 ```text
-#1 ─► #2 ─┬─► #3 ─► #4 ─┬────────────► #6 ─┬─► #7 ─► #11 ─► #12
-          │      │      │              ▲   │                 ▲ ▲
-          ├─► #5 ┼──────┼──────────────┘   └─► #8 ───────────┘ │
-          │      ▼      ▼                                      │
-          └────► #9 ─► #10 ────────────────────────────────────┘
+#2 ─► #3 ─┬──────────► #4 ─► #5 ─┬──────────► #7 ─┬─► #8 ─► #12 ─► #13 ─► #14
+          │             │        │            ▲   │                 ▲
+          ├─► #6 ───────┼────────┼────────────┘   └─► #9 ───────────┤
+          │             ▼        ▼                                  │
+          └───────────► #10 ─► #11 ─────────────────────────────────┘
 
-Phase 1: #1–#3 · Phase 2: #4–#7 · Phase 3: #8–#10 · Phase 4: #11–#12
+Phase 1: #2–#4 · Phase 2: #5–#8 · Phase 3: #9–#11 · Phase 4: #12–#14
 Numeric order is always a valid build order.
 ```
 
@@ -52,11 +56,11 @@ Numeric order is always a valid build order.
 
 ## Phase 1: Foundation
 
-### #1: Bootstrap package skeleton, CLI entry point and repo hygiene
+### #2: Bootstrap package skeleton, CLI entry point and repo hygiene
 
 **Labels:** `phase:1-foundation` `type:chore` `area:cli` `area:ci` `priority:p0`
 **Depends on:** none
-**Branch:** `feat/1-project-skeleton`
+**Branch:** `feat/2-project-skeleton`
 **Refs:** ARCHITECTURE §5, §11. CLAUDE §1–§3.
 
 **Scope**
@@ -66,12 +70,13 @@ Numeric order is always a valid build order.
   `--verbose/-v` callback, an eager `--version` option and a `version` command.
 - `tests/test_smoke.py`. `tests/test_architecture.py`: an `ast`-based checker for the ARCHITECTURE
   §4 table, with a self-test that feeds it a synthetic violation.
-- Repo hygiene: `.gitignore` (`.venv/`, `__pycache__/`, `*.db*`, `.env`, `.coverage*`, `htmlcov/`,
-  `dist/`), `.python-version` (`3.12`), `.env.example` (every variable from ARCHITECTURE §13,
-  commented), `LICENSE` (MIT), `.github/pull_request_template.md` (Summary / Closes / AC checklist
-  / Verification / Follow-ups).
-- `README.md`: description, feature list, quickstart (`uv sync`, `uv run pulseops --help`) and
-  links to ARCHITECTURE, BACKLOG and CLAUDE.
+- Repo hygiene: `.python-version` (`3.12`), `.env.example` (every variable from ARCHITECTURE §13,
+  commented, plus the `POSTGRES_PASSWORD` that `compose.yaml` needs), and
+  `.github/pull_request_template.md` (Summary / Closes / AC checklist / Verification /
+  Follow-ups). `.gitignore` (GitHub Python template) and `LICENSE` already exist: only append
+  `*.db`, `*.db-shm` and `*.db-wal` to `.gitignore` if they are missing.
+- `README.md` already exists (repo-polish PR). Keep its quickstart accurate for what this issue
+  ships.
 - `.github/workflows/ci.yml`: add the `push: branches: [main]` trigger and delete the NOTE comment.
 
 **Out of scope:** settings, logging, DB and any business command.
@@ -86,15 +91,16 @@ Numeric order is always a valid build order.
 - [ ] `test_architecture.py` passes on the tree and fails on its synthetic violation (asserted).
 - [ ] `uv build` produces a wheel that contains `pulseops/py.typed` (asserted in a test that
       inspects the wheel built into `tmp_path`, marked `slow`).
+- [ ] `uvx pre-commit run --all-files` passes.
 - [ ] CI is green on Python 3.12/3.13/3.14 and on `test-postgres`. `ci-ok` passes.
 
 ---
 
-### #2: Core: settings, error hierarchy, clock and logging
+### #3: Core: settings, error hierarchy, clock and logging
 
 **Labels:** `phase:1-foundation` `type:feature` `area:core` `priority:p0`
-**Depends on:** #1
-**Branch:** `feat/2-core-foundation`
+**Depends on:** #2
+**Branch:** `feat/3-core-foundation`
 **Refs:** ARCHITECTURE §6.3 (`core/clock.py`), §9.1, §13, §14.
 
 **Scope**
@@ -111,7 +117,7 @@ Numeric order is always a valid build order.
 - `cli/runtime.py`: `run_async(coro)` plus `handle_errors()`, which maps `PulseOpsError` → a red
   stderr line and its exit code. `--verbose` sets DEBUG and shows tracebacks.
 
-**Out of scope:** the DB engine (in #3).
+**Out of scope:** the DB engine (in #4).
 
 **Acceptance criteria**
 - [ ] Precedence test: an env var beats `.env`, which beats the default (`monkeypatch` +
@@ -128,11 +134,11 @@ Numeric order is always a valid build order.
 
 ---
 
-### #3: Database layer: models, engine, Alembic baseline and `pulseops db`
+### #4: Database layer: models, engine, Alembic baseline and `pulseops db`
 
 **Labels:** `phase:1-foundation` `type:feature` `area:db` `priority:p0`
-**Depends on:** #2
-**Branch:** `feat/3-database-layer`
+**Depends on:** #3
+**Branch:** `feat/4-database-layer`
 **Refs:** ARCHITECTURE §6 (all), §3 (SQLite pragmas), §16.
 
 **Scope**
@@ -169,11 +175,11 @@ Numeric order is always a valid build order.
 
 ## Phase 2: Synthetic Uptime Engine
 
-### #4: Monitor management: schemas, repository, service and CLI
+### #5: Monitor management: schemas, repository, service and CLI
 
 **Labels:** `phase:2-uptime` `type:feature` `area:core` `area:cli` `priority:p0`
-**Depends on:** #3
-**Branch:** `feat/4-monitor-management`
+**Depends on:** #4
+**Branch:** `feat/5-monitor-management`
 **Refs:** ARCHITECTURE §10.1, §11, §9.
 
 **Scope**
@@ -204,11 +210,11 @@ Numeric order is always a valid build order.
 
 ---
 
-### #5: HTTP prober with outcome classification, deadline and retries
+### #6: HTTP prober with outcome classification, deadline and retries
 
 **Labels:** `phase:2-uptime` `type:feature` `area:probes` `priority:p0`
-**Depends on:** #2
-**Branch:** `feat/5-http-prober`
+**Depends on:** #3
+**Branch:** `feat/6-http-prober`
 **Refs:** ARCHITECTURE §7.1, §7.2.
 
 **Scope**
@@ -238,11 +244,11 @@ Numeric order is always a valid build order.
 
 ---
 
-### #6: Incident policy, probe pipeline and incident service
+### #7: Incident policy, probe pipeline and incident service
 
 **Labels:** `phase:2-uptime` `type:feature` `area:incidents` `area:probes` `area:cli` `priority:p0`
-**Depends on:** #4, #5
-**Branch:** `feat/6-incident-pipeline`
+**Depends on:** #5, #6
+**Branch:** `feat/7-incident-pipeline`
 **Refs:** ARCHITECTURE §8 (all), §6.4, §9, ADR-5.
 
 **Scope**
@@ -260,7 +266,7 @@ Numeric order is always a valid build order.
   `incident ack ID`.
 - Structured log events `probe.completed` and `incident.*` per §14.
 
-**Out of scope:** the scheduler (in #7) and uptime statistics (in #8).
+**Out of scope:** the scheduler (in #8) and uptime statistics (in #9).
 
 **Acceptance criteria**
 - [ ] A table-driven unit test covers **all 7 rows** of §8.3.
@@ -281,11 +287,11 @@ Numeric order is always a valid build order.
 
 ---
 
-### #7: Scheduler worker: reconciliation, concurrency, shutdown and retention
+### #8: Scheduler worker: reconciliation, concurrency, shutdown and retention
 
 **Labels:** `phase:2-uptime` `type:feature` `area:worker` `priority:p0`
-**Depends on:** #6
-**Branch:** `feat/7-scheduler-worker`
+**Depends on:** #7
+**Branch:** `feat/8-scheduler-worker`
 **Refs:** ARCHITECTURE §3, §8.4, §9.3 (worker row), ADR-2, ADR-3.
 
 **Scope**
@@ -301,7 +307,7 @@ Numeric order is always a valid build order.
   `RETENTION_DAYS` (logs `retention.pruned`).
 - `worker/runner.py`: `run_worker(settings)` owns the engine, the HTTP clients and the
   scheduler, handles SIGINT/SIGTERM, and waits ≤ 10 s for in-flight probes.
-  `start_embedded(app_state)` and `stop_embedded()` are for #11.
+  `start_embedded(app_state)` and `stop_embedded()` are for #12.
 - CLI: `pulseops worker`.
 
 **Out of scope:** the API and distributed locking.
@@ -325,11 +331,11 @@ Numeric order is always a valid build order.
 
 ## Phase 3: Telemetry and Log Audit
 
-### #8: Uptime and latency telemetry
+### #9: Uptime and latency telemetry
 
 **Labels:** `phase:3-telemetry-audit` `type:feature` `area:telemetry` `area:cli` `priority:p1`
-**Depends on:** #6
-**Branch:** `feat/8-uptime-telemetry`
+**Depends on:** #7
+**Branch:** `feat/9-uptime-telemetry`
 **Refs:** ARCHITECTURE §8.5, §10 (row 12), §11 (`monitor show`).
 
 **Scope**
@@ -341,7 +347,7 @@ Numeric order is always a valid build order.
 - CLI `monitor show NAME` gains "Latest 10 probe runs" and "24 h uptime" panels. `--json` includes
   them.
 
-**Out of scope:** API routes (in #12).
+**Out of scope:** API routes (in #13).
 
 **Acceptance criteria**
 - [ ] `percentile` has property-style tests (monotonic in p, bounded by min/max) and fixed
@@ -356,11 +362,11 @@ Numeric order is always a valid build order.
 
 ---
 
-### #9: Log audit engine: parsers, aggregator and rules (pure)
+### #10: Log audit engine: parsers, aggregator and rules (pure)
 
 **Labels:** `phase:3-telemetry-audit` `type:feature` `area:audit` `priority:p1`
-**Depends on:** #3 (uses `domain/enums.py`)
-**Branch:** `feat/9-audit-engine`
+**Depends on:** #4 (uses `domain/enums.py`)
+**Branch:** `feat/10-audit-engine`
 **Refs:** ARCHITECTURE §12 (all), ADR-8.
 
 **Scope**
@@ -392,11 +398,11 @@ Numeric order is always a valid build order.
 
 ---
 
-### #10: Audit service, persistence and `pulseops audit` CLI
+### #11: Audit service, persistence and `pulseops audit` CLI
 
 **Labels:** `phase:3-telemetry-audit` `type:feature` `area:audit` `area:cli` `priority:p1`
-**Depends on:** #4, #9
-**Branch:** `feat/10-audit-service`
+**Depends on:** #5, #10
+**Branch:** `feat/11-audit-service`
 **Refs:** ARCHITECTURE §12.1, §9.1 (`AuditRejectedError`, `PayloadTooLargeError`).
 
 **Scope**
@@ -411,7 +417,7 @@ Numeric order is always a valid build order.
   severity; exit 7 when rejected), `audit list [--min-severity]` and `audit show ID`, all with
   `--json`.
 
-**Out of scope:** the upload endpoint (in #12).
+**Out of scope:** the upload endpoint (in #13).
 
 **Acceptance criteria**
 - [ ] A successful run persists `COMPLETED`, the counts, the window, `max_severity` and findings
@@ -430,11 +436,11 @@ Numeric order is always a valid build order.
 
 ## Phase 4: HTTP API and Release
 
-### #11: API foundation and monitor endpoints
+### #12: API foundation and monitor endpoints
 
 **Labels:** `phase:4-api` `type:feature` `area:api` `priority:p0`
-**Depends on:** #4, #7
-**Branch:** `feat/11-api-foundation`
+**Depends on:** #5, #8
+**Branch:** `feat/12-api-foundation`
 **Refs:** ARCHITECTURE §9.2, §9.3, §10 (rows 1–9), §15, §3 (embedded worker).
 
 **Scope**
@@ -449,7 +455,7 @@ Numeric order is always a valid build order.
 - CLI `pulseops serve [--host] [--port] [--embedded-worker] [--insecure-no-auth]`, with the
   non-loopback-without-token refusal and the `--embedded-worker` + `--workers > 1` refusal.
 
-**Out of scope:** probe, uptime, incident and audit routes (in #12).
+**Out of scope:** probe, uptime, incident and audit routes (in #13).
 
 **Acceptance criteria**
 - [ ] Every row 1–9 of §10 has tests for the success status and each listed error status, and
@@ -469,11 +475,11 @@ Numeric order is always a valid build order.
 
 ---
 
-### #12: Probe, telemetry, incident and audit endpoints; v0.1.0 release
+### #13: Probe, telemetry, incident and audit endpoints; v0.1.0 release
 
 **Labels:** `phase:4-api` `type:feature` `area:api` `area:ci` `priority:p1`
-**Depends on:** #6, #8, #10, #11
-**Branch:** `feat/12-api-resources-release`
+**Depends on:** #7, #9, #11, #12
+**Branch:** `feat/13-api-resources-release`
 **Refs:** ARCHITECTURE §10 (rows 10–18), §8.4 (manual cooldown), §12.1 (upload streaming).
 
 **Scope**
@@ -484,8 +490,8 @@ Numeric order is always a valid build order.
 - `tests/api/test_openapi_contract.py` asserts that the set of `(method, path)` pairs in the
   generated OpenAPI equals the 18 rows of §10 exactly.
 - Release: `version = "0.1.0"` in `pyproject.toml`, `CHANGELOG.md` (Keep a Changelog), and a README
-  section "API quickstart" with `curl` examples. After merge, the maintainer tags `v0.1.0`
-  (document the command in the PR).
+  section "API quickstart" with `curl` examples. The `v0.1.0` tag is **not** pushed here. It
+  follows #14, so the release also publishes a container image.
 
 **Out of scope:** everything in the Icebox.
 
@@ -506,13 +512,66 @@ Numeric order is always a valid build order.
 
 ---
 
+### #14: Containerize PulseOps with Dockerfile and Docker Compose
+
+**Labels:** `phase:4-api` `type:infra` `area:docker` `area:ci` `priority:p1`
+**Depends on:** #4, #8, #12, #13
+**Branch:** `feat/14-containerize`
+**Refs:** ARCHITECTURE §3, §15. `SECURITY.md`. `Dockerfile`, `compose.yaml`, `.dockerignore`.
+
+**Context:** `Dockerfile`, `compose.yaml` and `.dockerignore` were committed (repo-polish PR) before
+`pulseops serve`, `worker` and `db upgrade` existed, so they have never been run against the real
+commands. This issue makes them work end to end and keeps them working in CI.
+
+**Scope**
+- Run the baseline files against the real commands and fix whatever breaks. Any behaviour change
+  is reflected in `README.md` and ARCHITECTURE §3.
+- A test asserts that the built wheel contains `pulseops/db/migrations/env.py`, `script.py.mako`
+  and every revision, so `pulseops db upgrade` works from the non-editable install in the image.
+- `ci.yml` gets a `docker` job (pull requests): a Buildx build with the GitHub Actions cache, then the smoke
+  test below against `docker compose up -d --wait`, then `docker compose down -v`. The job is added
+  to `ci-ok`'s `needs`.
+- `.github/dependabot.yml` adds weekly `docker` (Dockerfile) and `docker-compose` (compose.yaml)
+  ecosystems with the same cooldown.
+- `.github/workflows/release.yml`: on `v*` tags, build and push
+  `ghcr.io/caleb-aheto/pulseops:<version>` and `:latest` with `permissions: packages: write`, OCI
+  labels and provenance + SBOM attestations. Actions are pinned to SHAs.
+
+**Out of scope:** Kubernetes or Helm, multi-arch images (linux/amd64 only for v0.1), and
+image signing.
+
+**Acceptance criteria**
+- [ ] `docker build .` succeeds from a clean checkout. The CI job fails if the runtime image
+      exceeds 300 MB. (The locked runtime venv alone is about 140 MB. `fastapi[standard]` brings
+      in `fastapi-cloud-cli`, `sentry-sdk` and `opentelemetry`. If the image is over budget,
+      propose `fastapi` + `uvicorn[standard]` + `python-multipart` in the PR. Do not change it
+      silently.)
+- [ ] The container runs as `pulseops` (uid/gid 10001). `/app/.venv` is not writable by that
+      user. The runtime image has no `uv` binary, `tests/`, `.git` or `.env`.
+- [ ] With only `.env` (`POSTGRES_PASSWORD`, `PULSEOPS_API_TOKEN`) and an empty volume,
+      `docker compose up -d --wait` brings postgres and api to `healthy` and worker to
+      `running`. Migrations run once (api) and the worker starts only after `/readyz` is 200.
+- [ ] Smoke test: `/healthz` gives 200; `/api/v1/monitors` gives 401 without the token and 200
+      with it. A monitor targeting `http://api:8000/healthz` records at least one `success`
+      probe run within 90 s.
+- [ ] `docker compose stop worker` and `docker compose stop api` each exit 0 within 10 s
+      (graceful shutdown).
+- [ ] `docker compose config` fails with the explanatory message when `PULSEOPS_API_TOKEN` is
+      unset. `docker run <image>` without a token refuses to bind `0.0.0.0` (the §15 guard) and
+      exits non-zero.
+- [ ] `actionlint` is clean. The Dependabot config validates.
+- [ ] `release.yml` runs successfully through `workflow_dispatch` with `push: false` (build-only
+      dry run). After merge, the maintainer pushes `v0.1.0` and the image appears in GHCR.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
-- Dockerfile (multi-stage, non-root, `uv sync --locked --no-dev`) and `compose.yaml` with Postgres.
 - Notifications: webhook and Slack channels with a per-monitor alert cooldown and delivery log.
 - Prometheus `/metrics` (probe latency histogram, incident gauges) and OpenTelemetry traces.
 - Custom request headers and bodies (with secret masking), TCP/DNS/TLS-certificate-expiry probes.
 - A Postgres advisory-lock leader election so several worker replicas can run safely.
 - A `pulseops status` live dashboard (`rich.live`) and `DELETE /api/v1/audit-reports/{id}`.
 - Configurable audit rule thresholds per monitor, and additional formats (Apache, Caddy JSON).
+- Multi-arch (arm64) images and a Helm chart.
 - A read-only web UI.

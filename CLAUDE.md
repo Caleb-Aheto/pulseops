@@ -30,7 +30,7 @@ stop and ask. Do not work around it.
 | Test (fast, local) | `uv run pytest -q` |
 | Test one area | `uv run pytest tests/services -q -k incident` |
 | Test with coverage (as CI) | `uv run pytest --cov --cov-report=term-missing` |
-| Apply migrations | `uv run pulseops db upgrade` (after #3) or `uv run alembic upgrade head` |
+| Apply migrations | `uv run pulseops db upgrade` (after #4) or `uv run alembic upgrade head` |
 | New migration | `uv run alembic revision --autogenerate -m "<imperative summary>"` |
 | Check models vs migrations drift | `uv run alembic check` |
 | Run API (dev) | `uv run pulseops serve --embedded-worker` |
@@ -44,13 +44,13 @@ pinned lower bound to make something pass.
 
 ```bash
 git switch main && git pull --ff-only
-git switch -c feat/<issue-number>-<short-kebab-slug>     # e.g. feat/5-http-prober
+git switch -c feat/<issue-number>-<short-kebab-slug>     # e.g. feat/6-http-prober
 # ... implement + tests ...
 # run the Verification Gate (§3), then:
-git add -A && git commit -m "feat(probes): add HttpProber with outcome classification (#5)"
+git add -A && git commit -m "feat(probes): add HttpProber with outcome classification (#6)"
 git push -u origin HEAD
 # write the PR body (template below) to a temp file OUTSIDE the repo, then:
-gh pr create --base main --title "feat(probes): add HttpProber (#5)" --body-file /tmp/pr-5.md
+gh pr create --base main --title "feat(probes): add HttpProber (#6)" --body-file /tmp/pr-6.md
 ```
 
 - Branch name: **exactly** `feat/<issue-number>-<slug>`. The slug is 2–5 lowercase words joined
@@ -197,7 +197,7 @@ uv run pytest --cov --cov-report=term-missing
 12. Changing public contracts (API paths, schemas, error `code`s, CLI flags, exit codes, enum
     values) without updating `ARCHITECTURE.md` in the same PR **and** flagging it in the PR
     summary.
-13. Leaving `TODO`/`FIXME` without an issue reference (`# TODO(#12): ...`).
+13. Leaving `TODO`/`FIXME` without an issue reference (`# TODO(#13): ...`).
 14. Using `git commit --no-verify`, `git push --force` to shared branches, or committing directly
     to `main`.
 

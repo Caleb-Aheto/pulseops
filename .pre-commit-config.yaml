@@ -1,0 +1,44 @@
+# Local guard rails. CI (.github/workflows/ci.yml) remains the authority.
+#
+#   uv tool install pre-commit      # or: uvx pre-commit ...
+#   pre-commit install
+#   pre-commit run --all-files
+#
+# Keep the ruff `rev` equal to the ruff version in uv.lock so local and CI agree:
+#   uv tree --only-group dev --depth 1 | grep ruff
+
+minimum_pre_commit_version: "3.5.0"
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+        args: [--maxkb=1024] # uv.lock is ~430 KB
+      - id: detect-private-key
+      - id: no-commit-to-branch # CLAUDE.md §2: never commit to main
+        args: [--branch, main]
+
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 0.13.14
+    hooks:
+      - id: uv-lock # keeps uv.lock in sync with pyproject.toml
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+        # CI also formats the ```python blocks inside *.md (ARCHITECTURE.md snippets).
+        types_or: [python, pyi, markdown]
