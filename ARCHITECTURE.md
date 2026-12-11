@@ -141,6 +141,12 @@ against a set of deterministic rules.
 - Running two schedulers against one database causes duplicate probes. v0.1 does not guard
   against this beyond documenting it (ADR-2). Startup logs a `worker.started` event with host
   and PID to make duplicates visible.
+- **Containers** (`Dockerfile`, `compose.yaml`; verified in CI by #14): one image runs every
+  role. Compose starts `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then `serve`;
+  healthy when `/readyz` is 200) → `worker`. The api is published on `127.0.0.1:8000` only.
+  Containers run as uid 10001 with a read-only root filesystem, `cap_drop: [ALL]` and
+  `no-new-privileges`. Before scaling the api beyond one replica, move the migration step into
+  a separate one-shot job.
 - SQLite connections set `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`,
   `synchronous=NORMAL`, so the API and the worker can share one file on one host.
 
@@ -192,6 +198,8 @@ pulseops/
 ├── .github/
 │   ├── workflows/ci.yml              # ruff check, ruff format --check, pytest (SQLite + Postgres)
 │   ├── dependabot.yml                # weekly uv + github-actions updates
+│   ├── CODEOWNERS
+│   ├── ISSUE_TEMPLATE/               # bug_report.yml, feature_request.yml, config.yml
 │   └── pull_request_template.md
 ├── src/pulseops/
 │   ├── __init__.py                   # __version__ (importlib.metadata)
@@ -271,10 +279,14 @@ pulseops/
 │   ├── test_architecture.py          # import-layer enforcement (§4)
 │   ├── core/ domain/ db/ repositories/ probes/ audit/
 │   └── services/ worker/ api/ cli/
+├── .dockerignore
 ├── .env.example
 ├── .gitignore
+├── .pre-commit-config.yaml           # ruff-check --fix, ruff-format, uv-lock, hygiene hooks
 ├── .python-version                   # 3.12
-├── ARCHITECTURE.md  BACKLOG.md  CLAUDE.md  README.md
+├── Dockerfile                        # multi-stage: uv builder → slim runtime, non-root
+├── compose.yaml                      # postgres + api + worker
+├── ARCHITECTURE.md  BACKLOG.md  CLAUDE.md  CONTRIBUTING.md  README.md  SECURITY.md  LICENSE
 ├── pyproject.toml                    # deps, scripts, ruff, pytest, coverage, alembic
 └── uv.lock
 ```
@@ -321,7 +333,7 @@ pulseops/
 
 ### 6.3 Reference implementation
 
-These modules are normative. Issue #3 implements them verbatim, apart from formatting. They
+These modules are normative. Issue #4 implements them verbatim, apart from formatting. They
 were executed against SQLite with aiosqlite, and their DDL was compiled for PostgreSQL, while
 this document was written.
 

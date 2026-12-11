@@ -1,0 +1,115 @@
+name: Bug report
+description: Something in PulseOps does not behave as documented.
+title: "bug: "
+labels: ["type:bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this.
+        **Security vulnerabilities must not be reported here.** Use
+        [private vulnerability reporting](https://github.com/Caleb-Aheto/pulseops/security/advisories/new) instead (see SECURITY.md).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+      description: Link the relevant ARCHITECTURE.md section if the behaviour is documented there.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, requests or config that trigger the bug.
+      placeholder: |
+        1. uv run pulseops monitor add api https://example.com/health
+        2. uv run pulseops monitor check api
+        3. See exit code 1 and the error below
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - CLI
+        - HTTP API
+        - Worker / scheduler
+        - Probes
+        - Incidents
+        - Telemetry / uptime
+        - Log audit
+        - Database / migrations
+        - Docker / Compose
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: PulseOps version
+      description: Output of `pulseops version`, or the commit SHA you are running.
+      placeholder: 0.1.0.dev0 (9e77a0c)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: How are you running PulseOps?
+      options:
+        - uv (local checkout)
+        - Docker Compose
+        - Docker (single container)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      options:
+        - SQLite
+        - PostgreSQL
+        - Not applicable
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Python version and OS
+      placeholder: Python 3.12.8 on Ubuntu 24.04
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Remove tokens, passwords and client IP addresses before pasting.
+      render: shell
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: This is not a security vulnerability.
+          required: true
+        - label: I removed secrets and personal data from everything above.
+          required: true

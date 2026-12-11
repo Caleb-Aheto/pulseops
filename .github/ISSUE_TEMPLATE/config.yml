@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Caleb-Aheto/pulseops/security/advisories/new
+    about: Please report vulnerabilities privately. Never open a public issue for them.
+  - name: Architecture and design
+    url: https://github.com/Caleb-Aheto/pulseops/blob/main/ARCHITECTURE.md
+    about: Check the documented contracts and decisions before proposing a change.

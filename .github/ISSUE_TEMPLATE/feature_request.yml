@@ -1,0 +1,80 @@
+name: Feature request
+description: Propose a new capability or a change to existing behaviour.
+title: "feat: "
+labels: ["type:feature", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before proposing, check [BACKLOG.md](https://github.com/Caleb-Aheto/pulseops/blob/main/BACKLOG.md)
+        (including the Icebox) and the non-goals in
+        [ARCHITECTURE.md §1](https://github.com/Caleb-Aheto/pulseops/blob/main/ARCHITECTURE.md#1-goals-and-non-goals).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and why is it hard or impossible today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should it work? Include example CLI commands, API requests or config.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds, and why they fall short.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - CLI
+        - HTTP API
+        - Worker / scheduler
+        - Probes
+        - Incidents
+        - Telemetry / uptime
+        - Log audit
+        - Database / migrations
+        - Docker / Compose
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: contracts
+    attributes:
+      label: Public contracts affected
+      description: Tick any that would change. These need an ARCHITECTURE.md update in the same PR.
+      options:
+        - label: HTTP API (paths, schemas, error codes)
+        - label: CLI (commands, flags, exit codes)
+        - label: Database schema (migration needed)
+        - label: Configuration (environment variables)
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Testable statements that define "done". Each one becomes at least one named test.
+      placeholder: |
+        - [ ] `pulseops monitor add --header "X-Token: ..."` stores the header with the value masked in API responses
+        - [ ] Probes send configured headers (respx test)
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
