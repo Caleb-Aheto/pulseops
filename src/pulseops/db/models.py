@@ -1,0 +1,186 @@
+"""ORM models. Runtime-state columns on Monitor are written only by the probe pipeline."""
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import CheckConstraint, Float, ForeignKey, Index, String, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from pulseops.core.clock import utcnow
+from pulseops.db.base import Base, JSONType, TimestampMixin, str_enum
+from pulseops.domain.enums import (
+    AuditStatus,
+    HttpMethod,
+    IncidentStatus,
+    LogFormat,
+    MonitorStatus,
+    ProbeOutcome,
+    ProbeTrigger,
+    Severity,
+)
+
+
+class Monitor(TimestampMixin, Base):
+    """A synthetic HTTP check: its configuration plus its runtime state (ARCHITECTURE §6.4)."""
+
+    __tablename__ = "monitors"
+    __table_args__ = (
+        CheckConstraint("interval_seconds BETWEEN 10 AND 86400", name="interval_range"),
+        CheckConstraint(
+            "timeout_seconds > 0 AND timeout_seconds < interval_seconds",
+            name="timeout_below_interval",
+        ),
+        CheckConstraint("failure_threshold BETWEEN 1 AND 10", name="failure_threshold_range"),
+        CheckConstraint("recovery_threshold BETWEEN 1 AND 10", name="recovery_threshold_range"),
+        CheckConstraint(
+            "reopen_cooldown_seconds BETWEEN 0 AND 86400", name="reopen_cooldown_range"
+        ),
+        CheckConstraint("consecutive_failures >= 0", name="consecutive_failures_nonneg"),
+        CheckConstraint("consecutive_successes >= 0", name="consecutive_successes_nonneg"),
+    )
+
+    # --- configuration (written by MonitorService) ---------------------------------
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    url: Mapped[str] = mapped_column(String(2048))
+    method: Mapped[HttpMethod] = mapped_column(
+        str_enum(HttpMethod, "http_method"), default=HttpMethod.GET
+    )
+    expected_status_codes: Mapped[list[int]] = mapped_column(JSONType, default=lambda: [200])
+    keyword: Mapped[str | None] = mapped_column(String(256))
+    interval_seconds: Mapped[int] = mapped_column(default=60)
+    timeout_seconds: Mapped[float] = mapped_column(Float, default=10.0)
+    follow_redirects: Mapped[bool] = mapped_column(default=True)
+    verify_tls: Mapped[bool] = mapped_column(default=True)
+    failure_threshold: Mapped[int] = mapped_column(default=3)
+    recovery_threshold: Mapped[int] = mapped_column(default=2)
+    reopen_cooldown_seconds: Mapped[int] = mapped_column(default=300)
+    enabled: Mapped[bool] = mapped_column(default=True, index=True)
+
+    # --- runtime state (written ONLY by ProbeService; single-writer rule) ----------
+    status: Mapped[MonitorStatus] = mapped_column(
+        str_enum(MonitorStatus, "monitor_status"), default=MonitorStatus.UNKNOWN
+    )
+    consecutive_failures: Mapped[int] = mapped_column(default=0)
+    consecutive_successes: Mapped[int] = mapped_column(default=0)
+    last_probe_at: Mapped[datetime | None]
+    last_status_change_at: Mapped[datetime | None]
+
+    probe_runs: Mapped[list["ProbeRun"]] = relationship(
+        back_populates="monitor", lazy="raise", passive_deletes=True
+    )
+    incidents: Mapped[list["Incident"]] = relationship(
+        back_populates="monitor", lazy="raise", passive_deletes=True
+    )
+
+
+class ProbeRun(Base):
+    """One executed probe of a monitor and its classified outcome."""
+
+    __tablename__ = "probe_runs"
+    __table_args__ = (
+        Index(None, "monitor_id", "started_at"),
+        CheckConstraint("duration_ms >= 0", name="duration_nonneg"),
+        CheckConstraint("attempts >= 1", name="attempts_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    monitor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("monitors.id", ondelete="CASCADE"))
+    trigger: Mapped[ProbeTrigger] = mapped_column(
+        str_enum(ProbeTrigger, "probe_trigger"), default=ProbeTrigger.SCHEDULED
+    )
+    started_at: Mapped[datetime]
+    finished_at: Mapped[datetime]
+    duration_ms: Mapped[int]  # duration of the FINAL attempt
+    outcome: Mapped[ProbeOutcome] = mapped_column(str_enum(ProbeOutcome, "probe_outcome"))
+    status_code: Mapped[int | None]
+    error_type: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(String(1024))
+    response_bytes: Mapped[int | None]
+    attempts: Mapped[int] = mapped_column(default=1)
+
+    monitor: Mapped[Monitor] = relationship(back_populates="probe_runs", lazy="raise")
+
+
+class Incident(Base):
+    """A period of downtime for a monitor; at most one is OPEN per monitor (I1)."""
+
+    __tablename__ = "incidents"
+    __table_args__ = (
+        # At most one OPEN incident per monitor, enforced by the database.
+        Index(
+            "uq_incidents_one_open_per_monitor",
+            "monitor_id",
+            unique=True,
+            sqlite_where=text("status = 'open'"),
+            postgresql_where=text("status = 'open'"),
+        ),
+        Index(None, "status", "opened_at"),
+        CheckConstraint(
+            "(status = 'open' AND resolved_at IS NULL)"
+            " OR (status = 'resolved' AND resolved_at IS NOT NULL)",
+            name="resolved_at_matches_status",
+        ),
+        CheckConstraint("reopen_count >= 0", name="reopen_count_nonneg"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    monitor_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("monitors.id", ondelete="CASCADE"), index=True
+    )
+    status: Mapped[IncidentStatus] = mapped_column(
+        str_enum(IncidentStatus, "incident_status"), default=IncidentStatus.OPEN
+    )
+    title: Mapped[str] = mapped_column(String(256))
+    opened_at: Mapped[datetime]
+    resolved_at: Mapped[datetime | None]
+    acknowledged_at: Mapped[datetime | None]
+    reopen_count: Mapped[int] = mapped_column(default=0)
+    failed_probe_count: Mapped[int] = mapped_column(default=0)
+    last_error: Mapped[str | None] = mapped_column(String(1024))
+    opening_probe_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("probe_runs.id", ondelete="SET NULL")
+    )
+    resolving_probe_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("probe_runs.id", ondelete="SET NULL")
+    )
+
+    monitor: Mapped[Monitor] = relationship(back_populates="incidents", lazy="raise")
+
+
+class AuditReport(Base):
+    """The persisted result of one log audit run (ARCHITECTURE §12)."""
+
+    __tablename__ = "audit_reports"
+    __table_args__ = (
+        Index(None, "created_at"),
+        CheckConstraint(
+            "lines_parsed + lines_rejected <= lines_total", name="line_counts_consistent"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitors.id", ondelete="SET NULL"), index=True
+    )
+    source_name: Mapped[str] = mapped_column(String(255))  # basename only, never a full path
+    source_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    source_bytes: Mapped[int]
+    log_format: Mapped[LogFormat] = mapped_column(str_enum(LogFormat, "log_format"))
+    status: Mapped[AuditStatus] = mapped_column(
+        str_enum(AuditStatus, "audit_status"), default=AuditStatus.RUNNING
+    )
+    max_severity: Mapped[Severity] = mapped_column(
+        str_enum(Severity, "severity"), default=Severity.NONE, index=True
+    )
+    lines_total: Mapped[int] = mapped_column(default=0)
+    lines_parsed: Mapped[int] = mapped_column(default=0)
+    lines_rejected: Mapped[int] = mapped_column(default=0)
+    window_start: Mapped[datetime | None]
+    window_end: Mapped[datetime | None]
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    findings: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    error_message: Mapped[str | None] = mapped_column(String(1024))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    completed_at: Mapped[datetime | None]
