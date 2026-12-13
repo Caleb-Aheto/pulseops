@@ -94,3 +94,56 @@ async def test_delete_started_before_with_nothing_to_delete_returns_zero(session
     await repository.add(_run(monitor, ProbeTrigger.SCHEDULED, NOW))
 
     assert await repository.delete_started_before(NOW) == 0
+
+
+async def test_latest_returns_the_monitors_runs_newest_first_up_to_the_limit(
+    session: AsyncSession,
+):
+    monitor, other = await _monitor(session), await _monitor(session, "other")
+    repository = ProbeRunRepository(session)
+    runs = [
+        await repository.add(_run(monitor, trigger, NOW - timedelta(minutes=minutes)))
+        for minutes, trigger in [
+            (3, ProbeTrigger.SCHEDULED),
+            (1, ProbeTrigger.MANUAL),
+            (2, ProbeTrigger.SCHEDULED),
+        ]
+    ]
+    other_run = await repository.add(_run(other, ProbeTrigger.SCHEDULED, NOW))
+
+    latest = await repository.latest(monitor.id, 2)
+
+    assert list(latest) == [runs[1], runs[2]]
+    assert list(await repository.latest(other.id, 10)) == [other_run]
+    assert list(await repository.latest(monitor.id, 10)) == [runs[1], runs[2], runs[0]]
+
+
+async def test_outcomes_between_is_half_open_and_filters_monitor_and_trigger(
+    session: AsyncSession,
+):
+    monitor, other = await _monitor(session), await _monitor(session, "other")
+    repository = ProbeRunRepository(session)
+    start, end = NOW - timedelta(hours=1), NOW
+    failed = _run(monitor, ProbeTrigger.SCHEDULED, NOW - timedelta(minutes=30))
+    failed.outcome, failed.duration_ms = ProbeOutcome.TIMEOUT, 10_000
+    for run in (
+        _run(monitor, ProbeTrigger.SCHEDULED, start),  # on the open lower bound: excluded
+        _run(monitor, ProbeTrigger.SCHEDULED, start + timedelta(microseconds=1)),
+        failed,
+        _run(monitor, ProbeTrigger.SCHEDULED, end),  # on the closed upper bound: included
+        _run(monitor, ProbeTrigger.SCHEDULED, end + timedelta(microseconds=1)),
+        _run(monitor, ProbeTrigger.MANUAL, NOW - timedelta(minutes=10)),
+        _run(other, ProbeTrigger.SCHEDULED, NOW - timedelta(minutes=10)),
+    ):
+        await repository.add(run)
+
+    rows = await repository.outcomes_between(monitor.id, start, end, ProbeTrigger.SCHEDULED)
+
+    assert sorted(rows) == sorted(
+        [
+            (ProbeOutcome.SUCCESS, 20),
+            (ProbeOutcome.TIMEOUT, 10_000),
+            (ProbeOutcome.SUCCESS, 20),
+        ]
+    )
+    assert all(isinstance(outcome, ProbeOutcome) for outcome, _ in rows)

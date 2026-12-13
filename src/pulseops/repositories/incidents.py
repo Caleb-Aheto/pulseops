@@ -2,9 +2,10 @@
 
 import uuid
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Final
 
-from sqlalchemy import ColumnElement, case, func, select
+from sqlalchemy import ColumnElement, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,6 +51,23 @@ class IncidentRepository:
             .limit(1)
         )
         return result.scalar_one_or_none()
+
+    async def intervals_overlapping(
+        self, monitor_id: uuid.UUID, start: datetime, end: datetime
+    ) -> list[tuple[datetime, datetime | None]]:
+        """Return ``(opened_at, resolved_at)`` of the monitor's incidents overlapping the window.
+
+        An incident overlaps ``(start, end]`` when it opened at or before ``end`` and is still
+        open or resolved after ``start``. ``resolved_at`` is ``None`` for an open incident.
+        """
+        result = await self._session.execute(
+            select(Incident.opened_at, Incident.resolved_at).where(
+                Incident.monitor_id == monitor_id,
+                Incident.opened_at <= end,
+                or_(Incident.resolved_at.is_(None), Incident.resolved_at > start),
+            )
+        )
+        return [(opened_at, resolved_at) for opened_at, resolved_at in result]
 
     async def add(self, incident: Incident) -> Incident:
         """Insert ``incident``; a clash with I1 raises ``IntegrityError`` on flush."""

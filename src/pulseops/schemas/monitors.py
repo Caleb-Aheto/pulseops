@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from pulseops.domain.enums import HttpMethod, MonitorStatus
+from pulseops.schemas.probes import ProbeRunRead, UptimeRead
 
 NAME_PATTERN = r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
 MAX_URL_LENGTH = 2048
@@ -167,3 +168,10 @@ class MonitorRead(BaseModel):
     last_status_change_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+class MonitorDetail(MonitorRead):
+    """``monitor show``: the monitor plus its latest probe runs and 24 h telemetry (§11)."""
+
+    latest_probe_runs: list[ProbeRunRead]
+    uptime: UptimeRead

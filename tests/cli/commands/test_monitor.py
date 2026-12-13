@@ -1,8 +1,10 @@
 """Tests for ``pulseops monitor`` (ARCHITECTURE §11): output, ``--json`` and exit codes (§9.1)."""
 
+import asyncio
 import json
 import re
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 
 import httpx
@@ -11,9 +13,19 @@ import respx
 from typer.testing import CliRunner, Result
 
 from pulseops.cli.main import app
-from pulseops.domain.enums import HttpMethod, MonitorStatus, ProbeOutcome, ProbeTrigger
+from pulseops.core.clock import utcnow
+from pulseops.core.config import get_settings
+from pulseops.db.engine import create_engine, create_session_factory
+from pulseops.db.models import Incident, ProbeRun
+from pulseops.domain.enums import (
+    HttpMethod,
+    MonitorStatus,
+    ProbeOutcome,
+    ProbeTrigger,
+    UptimeWindow,
+)
 from pulseops.schemas.common import Page
-from pulseops.schemas.monitors import MonitorRead
+from pulseops.schemas.monitors import MonitorDetail, MonitorRead
 from pulseops.schemas.probes import ProbeRunRead
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -499,3 +511,154 @@ def test_check_unknown_monitor_exits_3(runner: CliRunner, target: respx.Route):
     assert result.exit_code == 3
     assert "(monitor_not_found)" in _plain(result.stderr)
     assert target.call_count == 0
+
+
+# --- show: latest probe runs and 24 h uptime ------------------------------------------------
+
+
+def _seed(*rows: ProbeRun | Incident) -> None:
+    """Insert ``rows`` into the runner's database (``PULSEOPS_DATABASE_URL``)."""
+
+    async def _insert() -> None:
+        engine = create_engine(get_settings())
+        try:
+            async with create_session_factory(engine)() as session, session.begin():
+                session.add_all(rows)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_insert())
+
+
+def _history_run(
+    monitor: MonitorRead,
+    ago: timedelta,
+    *,
+    duration_ms: int = 100,
+    outcome: ProbeOutcome = ProbeOutcome.SUCCESS,
+    trigger: ProbeTrigger = ProbeTrigger.SCHEDULED,
+) -> ProbeRun:
+    started_at = utcnow() - ago
+    failed = outcome is not ProbeOutcome.SUCCESS
+    return ProbeRun(
+        monitor_id=monitor.id,
+        trigger=trigger,
+        started_at=started_at,
+        finished_at=started_at + timedelta(milliseconds=duration_ms),
+        duration_ms=duration_ms,
+        outcome=outcome,
+        status_code=503 if failed else 200,
+        error_type="status_mismatch" if failed else None,
+    )
+
+
+def _seed_history(monitor: MonitorRead) -> None:
+    """11 scheduled runs (one failure), 1 manual run and one open incident, all within 24 h."""
+    _seed(
+        *(
+            _history_run(monitor, timedelta(minutes=minutes), duration_ms=minutes * 10)
+            for minutes in range(2, 12)
+        ),
+        _history_run(monitor, timedelta(minutes=1), outcome=ProbeOutcome.FAILURE),
+        _history_run(
+            monitor, timedelta(seconds=30), duration_ms=9_999, trigger=ProbeTrigger.MANUAL
+        ),
+        Incident(
+            monitor_id=monitor.id,
+            title="payments-api is down: status_mismatch",
+            opened_at=utcnow() - timedelta(hours=1),
+        ),
+    )
+
+
+def test_show_prints_latest_probe_runs_and_24h_uptime_panels(runner: CliRunner):
+    monitor = _add(runner, "payments-api")
+    _seed_history(monitor)
+
+    result = _invoke(runner, "show", "payments-api")
+
+    assert result.exit_code == 0, result.output
+    output = _plain(result.stdout)
+    assert "Latest 10 probe runs" in output
+    assert "24 h uptime" in output
+    assert re.search(r"Uptime\s+[|│]\s+90\.909 %", output)
+    assert re.search(r"Scheduled probes\s+[|│]\s+10 successful of 11", output)
+    assert re.search(r"p50 / p95 / p99\s+[|│]\s+60 / 110 / 110 ms", output)
+    assert re.search(r"Incidents\s+[|│]\s+1\s", output)
+    assert "manual" in output
+    assert "503 status_mismatch" in output
+    assert "9999 ms" in output  # the manual run is listed, but not in the latency figures
+    assert max(len(line) for line in output.splitlines()) <= 80
+    assert "\u2026" not in output  # nothing truncated
+
+
+def test_show_without_history_prints_empty_panels(runner: CliRunner):
+    _add(runner, "payments-api")
+
+    result = _invoke(runner, "show", "payments-api")
+
+    assert result.exit_code == 0, result.output
+    output = _plain(result.stdout)
+    assert "Latest 10 probe runs: none yet." in output
+    assert re.search(r"Uptime\s+[|│]\s+-\s", output)
+    assert re.search(r"p50 / p95 / p99\s+[|│]\s+-\s", output)
+    assert re.search(r"Downtime\s+[|│]\s+0s", output)
+
+
+def test_show_json_includes_latest_probe_runs_and_24h_uptime(runner: CliRunner):
+    monitor = _add(runner, "payments-api")
+    _seed_history(monitor)
+
+    result = _invoke(runner, "show", "payments-api", "--json")
+
+    assert result.exit_code == 0, result.output
+    detail = MonitorDetail.model_validate_json(result.stdout)
+    assert MonitorRead.model_validate(detail.model_dump()) == monitor
+    assert len(detail.latest_probe_runs) == 10
+    assert detail.latest_probe_runs[0].trigger is ProbeTrigger.MANUAL
+    assert detail.latest_probe_runs[1].outcome is ProbeOutcome.FAILURE
+    uptime = detail.uptime
+    assert uptime.monitor_id == monitor.id
+    assert uptime.window is UptimeWindow.ONE_DAY
+    assert uptime.end - uptime.start == timedelta(hours=24)
+    assert (uptime.total_probes, uptime.successful_probes) == (11, 10)
+    assert uptime.uptime_pct == 90.909
+    assert uptime.latency_ms is not None
+    assert (uptime.latency_ms.p50, uptime.latency_ms.p99) == (60, 110)
+    assert uptime.incident_count == 1
+    assert 3_600 <= uptime.downtime_seconds < 3_700
+    raw = json.loads(result.stdout)
+    assert raw["uptime"]["window"] == "24h"
+    assert set(raw["uptime"]["latency_ms"]) == {"p50", "p95", "p99"}
+
+
+def test_show_json_without_history_has_null_uptime_and_latency(runner: CliRunner):
+    _add(runner, "payments-api")
+
+    raw = json.loads(_invoke(runner, "show", "payments-api", "--json").stdout)
+
+    assert raw["latest_probe_runs"] == []
+    assert raw["uptime"]["uptime_pct"] is None
+    assert raw["uptime"]["latency_ms"] is None
+    assert raw["uptime"]["total_probes"] == 0
+
+
+def test_show_fits_the_longest_probe_result_in_80_columns(runner: CliRunner):
+    monitor = _add(runner, "payments-api")
+    redirected = _history_run(
+        monitor, timedelta(minutes=1), duration_ms=60_000, outcome=ProbeOutcome.FAILURE
+    )
+    redirected.status_code, redirected.error_type = 301, "too_many_redirects"
+    unreachable = _history_run(monitor, timedelta(minutes=2), outcome=ProbeOutcome.ERROR)
+    unreachable.status_code, unreachable.error_type = None, "connect_error"
+    _seed(redirected, unreachable)
+
+    result = _invoke(runner, "show", "payments-api")
+
+    assert result.exit_code == 0, result.output
+    output = _plain(result.stdout)
+    assert "60000 ms" in output
+    assert "301 too_many_redirects" in output
+    assert re.search(r"[|│] connect_error\s", output)
+    assert max(len(line) for line in output.splitlines()) <= 80
+    assert "\u2026" not in output  # nothing truncated
