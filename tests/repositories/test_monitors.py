@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -124,3 +124,25 @@ async def test_delete_cascades_to_probe_runs_and_incidents(session: AsyncSession
     for model in (ProbeRun, Incident):
         count = await session.execute(select(func.count()).select_from(model))
         assert count.scalar_one() == 0
+
+
+async def test_get_for_update_rereads_the_row_and_returns_none_when_missing(
+    session: AsyncSession,
+):
+    repository = await _seed(session, _monitor("payments-api"))
+    monitor = await repository.get_by_name("payments-api")
+    assert monitor is not None
+    # Change the row behind the identity map's back: the in-memory object is now stale.
+    await session.execute(
+        update(Monitor)
+        .where(Monitor.id == monitor.id)
+        .values(consecutive_failures=9)
+        .execution_options(synchronize_session=False)
+    )
+    assert monitor.consecutive_failures == 0
+
+    locked = await repository.get_for_update(monitor.id)
+
+    assert locked is monitor
+    assert locked.consecutive_failures == 9
+    assert await repository.get_for_update(uuid.uuid4()) is None

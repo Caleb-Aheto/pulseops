@@ -2,15 +2,19 @@
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
+import respx
 from typer.testing import CliRunner, Result
 
 from pulseops.cli.main import app
-from pulseops.domain.enums import HttpMethod, MonitorStatus
+from pulseops.domain.enums import HttpMethod, MonitorStatus, ProbeOutcome, ProbeTrigger
 from pulseops.schemas.common import Page
 from pulseops.schemas.monitors import MonitorRead
+from pulseops.schemas.probes import ProbeRunRead
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -424,3 +428,74 @@ def test_monitor_commands_exit_8_on_a_database_operational_error(
     assert "(database_unavailable)" in _plain(result.stderr)
     assert "no such table" in _plain(result.stderr)
     assert result.stdout == ""
+
+
+# --- check (manual probe) ------------------------------------------------------------------
+
+CHECK_URL = "https://payments-api.example.test/health"
+
+
+@pytest.fixture
+def target() -> Iterator[respx.Route]:
+    """The probed URL, mocked; no request ever reaches the network."""
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        yield router.get(CHECK_URL).mock(return_value=httpx.Response(200))
+
+
+def test_check_runs_a_manual_probe_and_prints_json(runner: CliRunner, target: respx.Route):
+    monitor = _add(runner, "payments-api")
+
+    result = _invoke(runner, "check", "payments-api", "--json")
+
+    assert result.exit_code == 0, result.output
+    run = ProbeRunRead.model_validate_json(result.stdout)
+    assert run.monitor_id == monitor.id
+    assert run.trigger is ProbeTrigger.MANUAL
+    assert run.outcome is ProbeOutcome.SUCCESS
+    assert run.status_code == 200
+    assert target.call_count == 1
+    # Manual probes never move the runtime state (ADR-5).
+    assert _show(runner, "payments-api").last_probe_at is None
+
+
+def test_check_prints_a_summary_line(runner: CliRunner, target: respx.Route):
+    _add(runner, "payments-api")
+
+    result = _invoke(runner, "check", "payments-api")
+
+    assert result.exit_code == 0, result.output
+    assert _plain(result.stdout).startswith("Probe of 'payments-api': success (HTTP 200) in ")
+
+
+def test_check_exits_10_when_the_outcome_is_not_success(runner: CliRunner, target: respx.Route):
+    _add(runner, "payments-api")
+    target.mock(return_value=httpx.Response(503))
+
+    result = _invoke(runner, "check", "payments-api")
+
+    assert result.exit_code == 10
+    stdout = _plain(result.stdout)
+    assert "failure (HTTP 503, status_mismatch)" in stdout
+    assert "Unexpected status 503; expected 200" in stdout
+
+
+def test_check_within_the_cooldown_exits_6_unless_forced(runner: CliRunner, target: respx.Route):
+    _add(runner, "payments-api")
+    assert _invoke(runner, "check", "payments-api").exit_code == 0
+
+    limited = _invoke(runner, "check", "payments-api")
+    forced = _invoke(runner, "check", "payments-api", "--force", "--json")
+
+    assert limited.exit_code == 6
+    assert "(manual_probe_cooldown)" in _plain(limited.stderr)
+    assert forced.exit_code == 0, forced.output
+    assert ProbeRunRead.model_validate_json(forced.stdout).trigger is ProbeTrigger.MANUAL
+    assert target.call_count == 2
+
+
+def test_check_unknown_monitor_exits_3(runner: CliRunner, target: respx.Route):
+    result = _invoke(runner, "check", "nope")
+
+    assert result.exit_code == 3
+    assert "(monitor_not_found)" in _plain(result.stderr)
+    assert target.call_count == 0

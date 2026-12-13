@@ -31,6 +31,20 @@ class MonitorRepository:
         """Return the monitor with ``monitor_id``, or ``None``."""
         return await self._session.get(Monitor, monitor_id)
 
+    async def get_for_update(self, monitor_id: uuid.UUID) -> Monitor | None:
+        """Return the monitor, locking its row until the transaction ends (a no-op on SQLite).
+
+        The row is re-read even if the session already holds it, so the caller sees the
+        state it locked.
+        """
+        result = await self._session.execute(
+            select(Monitor)
+            .where(Monitor.id == monitor_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
     async def get_by_name(self, name: str) -> Monitor | None:
         """Return the monitor called ``name``, or ``None``."""
         result = await self._session.execute(select(Monitor).where(Monitor.name == name))

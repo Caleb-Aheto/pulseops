@@ -1,0 +1,228 @@
+"""The probe pipeline: probe, persist, evaluate and apply (ARCHITECTURE §7, §8, ADR-5).
+
+``ProbeService`` is the only writer of a monitor's runtime-state columns (invariant I7).
+
+A scheduled probe runs the network request **outside** any transaction (the concurrency
+semaphore bounds network work only, §7.1). Then one transaction locks the monitor row, inserts
+the ``ProbeRun``, evaluates the incident policy, applies the decision and writes the monitor's
+new status and streaks, so I3 holds at every commit (§6.4).
+
+Manual probes are observational (ADR-5): they are persisted with ``trigger=manual`` and never
+move streaks, status or incidents. They are rate limited per monitor (§8.4).
+"""
+
+import logging
+import math
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from pulseops.core.clock import Clock
+from pulseops.core.config import Settings
+from pulseops.core.errors import NotFoundError, RateLimitedError
+from pulseops.core.logging import log_event
+from pulseops.db.models import Monitor, ProbeRun
+from pulseops.domain.enums import MonitorStatus, ProbeTrigger
+from pulseops.domain.incident_policy import Decision, evaluate
+from pulseops.probes.http import HttpProber, ProbeHttpClients
+from pulseops.probes.result import ProbeResult, ProbeSpec
+from pulseops.repositories.incidents import IncidentRepository
+from pulseops.repositories.monitors import MonitorRepository
+from pulseops.repositories.probe_runs import ProbeRunRepository
+from pulseops.schemas.monitors import MonitorRead
+from pulseops.schemas.probes import ProbeRunRead
+from pulseops.services.incidents import IncidentService, log_applied
+from pulseops.services.unit_of_work import unit_of_work
+
+logger = logging.getLogger(__name__)
+
+
+def _not_found(monitor_id: uuid.UUID) -> NotFoundError:
+    return NotFoundError("monitor", f"Monitor {monitor_id} not found.")
+
+
+def _require(monitor: Monitor | None, monitor_id: uuid.UUID) -> Monitor:
+    if monitor is None:
+        raise _not_found(monitor_id)
+    return monitor
+
+
+def probe_spec(monitor: Monitor) -> ProbeSpec:
+    """The probe-relevant part of ``monitor``'s configuration."""
+    return ProbeSpec(
+        url=monitor.url,
+        method=monitor.method,
+        expected_status_codes=frozenset(monitor.expected_status_codes),
+        keyword=monitor.keyword,
+        timeout_seconds=monitor.timeout_seconds,
+        interval_seconds=monitor.interval_seconds,
+        follow_redirects=monitor.follow_redirects,
+        verify_tls=monitor.verify_tls,
+    )
+
+
+def _probe_run(monitor_id: uuid.UUID, result: ProbeResult, trigger: ProbeTrigger) -> ProbeRun:
+    return ProbeRun(
+        monitor_id=monitor_id,
+        trigger=trigger,
+        started_at=result.started_at,
+        finished_at=result.finished_at,
+        duration_ms=result.duration_ms,
+        outcome=result.outcome,
+        status_code=result.status_code,
+        error_type=result.error_type,
+        error_message=result.error_message,
+        response_bytes=result.response_bytes,
+        attempts=result.attempts,
+    )
+
+
+def _write_runtime_state(monitor: Monitor, decision: Decision, now: datetime) -> None:
+    """Write the decision's status and streaks; ``last_probe_at`` always moves (§8.3)."""
+    if decision.status != monitor.status:
+        monitor.last_status_change_at = now
+    monitor.status = decision.status
+    monitor.consecutive_failures = decision.consecutive_failures
+    monitor.consecutive_successes = decision.consecutive_successes
+    monitor.last_probe_at = now
+
+
+def _log_completed(run: ProbeRunRead) -> None:
+    log_event(
+        logger,
+        "probe.completed",
+        monitor_id=str(run.monitor_id),
+        outcome=run.outcome.value,
+        status_code=run.status_code,
+        duration_ms=run.duration_ms,
+        attempts=run.attempts,
+        trigger=run.trigger.value,
+    )
+
+
+class ProbeService:
+    """Run scheduled and manual probes and reset streaks. One transaction per write."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        prober: HttpProber,
+        clock: Clock,
+        settings: Settings,
+    ) -> None:
+        self._session_factory = session_factory
+        self._prober = prober
+        self._clock = clock
+        self._settings = settings
+        self._incidents = IncidentService(session_factory, clock)
+
+    async def run_scheduled(self, monitor_id: uuid.UUID) -> ProbeRunRead:
+        """Probe the monitor and apply the outcome to its streaks, status and incidents (§8)."""
+        async with unit_of_work(self._session_factory) as session:
+            spec = probe_spec(
+                _require(await MonitorRepository(session).get(monitor_id), monitor_id)
+            )
+        result = await self._prober.probe(spec)
+
+        async with unit_of_work(self._session_factory) as session:
+            monitor = _require(
+                await MonitorRepository(session).get_for_update(monitor_id), monitor_id
+            )
+            now = self._clock.now()
+            run = await ProbeRunRepository(session).add(
+                _probe_run(monitor_id, result, ProbeTrigger.SCHEDULED)
+            )
+            context = await IncidentService.load(session, monitor)
+            applied = await self._incidents.apply(
+                session,
+                monitor=monitor,
+                run=run,
+                context=context,
+                decision=evaluate(context.state, result.outcome, now),
+                now=now,
+            )
+            _write_runtime_state(monitor, applied.decision, now)
+            read = ProbeRunRead.model_validate(run)
+        _log_completed(read)
+        log_applied(applied, monitor_id)
+        return read
+
+    async def run_manual(self, monitor_id: uuid.UUID, *, force: bool = False) -> ProbeRunRead:
+        """Probe the monitor and persist the run with ``trigger=manual``; no state effects.
+
+        Within ``manual_probe_cooldown_seconds`` of the latest manual run this raises
+        ``RateLimitedError`` with ``retry_after`` = the remaining seconds, rounded up, unless
+        ``force`` is set (§8.4). Paused monitors may be probed manually.
+        """
+        async with unit_of_work(self._session_factory) as session:
+            monitor = _require(await MonitorRepository(session).get(monitor_id), monitor_id)
+            if not force:
+                await self._check_manual_cooldown(ProbeRunRepository(session), monitor_id)
+            spec = probe_spec(monitor)
+        result = await self._prober.probe(spec)
+
+        async with unit_of_work(self._session_factory) as session:
+            # The monitor may have been deleted while the probe ran.
+            _require(await MonitorRepository(session).get(monitor_id), monitor_id)
+            run = await ProbeRunRepository(session).add(
+                _probe_run(monitor_id, result, ProbeTrigger.MANUAL)
+            )
+            read = ProbeRunRead.model_validate(run)
+        _log_completed(read)
+        return read
+
+    async def _check_manual_cooldown(
+        self, repository: ProbeRunRepository, monitor_id: uuid.UUID
+    ) -> None:
+        cooldown = self._settings.manual_probe_cooldown_seconds
+        latest = await repository.latest_started_at(monitor_id, ProbeTrigger.MANUAL)
+        if latest is None:
+            return
+        remaining = cooldown - (self._clock.now() - latest).total_seconds()
+        if remaining > 0:
+            retry_after = math.ceil(remaining)
+            raise RateLimitedError(
+                retry_after,
+                f"A manual probe of this monitor ran less than {cooldown}s ago; "
+                f"retry after {retry_after} seconds.",
+            )
+
+    async def reset_streaks(self, monitor_id: uuid.UUID) -> MonitorRead:
+        """Zero both streaks; status becomes ``DOWN`` if an incident is open, else ``UNKNOWN``.
+
+        The scheduler calls this when it re-adds a resumed monitor's job (§8.4).
+        """
+        async with unit_of_work(self._session_factory) as session:
+            monitor = _require(
+                await MonitorRepository(session).get_for_update(monitor_id), monitor_id
+            )
+            has_open_incident = await IncidentRepository(session).get_open(monitor_id) is not None
+            status = MonitorStatus.DOWN if has_open_incident else MonitorStatus.UNKNOWN
+            if status != monitor.status:
+                monitor.last_status_change_at = self._clock.now()
+            monitor.status = status
+            monitor.consecutive_failures = 0
+            monitor.consecutive_successes = 0
+            return MonitorRead.model_validate(monitor)
+
+
+@asynccontextmanager
+async def open_probe_service(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings, clock: Clock
+) -> AsyncIterator[ProbeService]:
+    """Yield a ``ProbeService`` backed by the shared probe HTTP clients; close them afterwards.
+
+    The CLI and the worker build the service here because they may not import ``probes``
+    (§4).
+    """
+    async with ProbeHttpClients(settings) as clients:
+        prober = HttpProber(
+            verified_client=clients.verified,
+            unverified_client=clients.unverified,
+            settings=settings,
+            clock=clock,
+        )
+        yield ProbeService(session_factory, prober, clock, settings)
