@@ -56,6 +56,15 @@ class AuditStatus(enum.StrEnum):
     FAILED = "failed"
 
 
+class UptimeWindow(enum.StrEnum):
+    """Telemetry window ending now (ARCHITECTURE §8.5, §10 row 12)."""
+
+    ONE_HOUR = "1h"
+    ONE_DAY = "24h"
+    SEVEN_DAYS = "7d"
+    THIRTY_DAYS = "30d"
+
+
 class Severity(enum.StrEnum):
     """Severity of an audit finding, ordered from least to most severe."""
 
