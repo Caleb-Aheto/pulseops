@@ -68,3 +68,51 @@ async def test_other_integrity_errors_are_not_i1_conflicts(session: AsyncSession
         await repository.add(Incident(monitor_id=uuid.uuid4(), title="orphan", opened_at=NOW))
 
     assert not is_open_incident_conflict(exc.value)
+
+
+async def test_intervals_overlapping_selects_incidents_touching_the_half_open_window(
+    session: AsyncSession,
+):
+    monitor = await _monitor(session)
+    other = Monitor(name="other", url="https://other.example.test/health")
+    session.add(other)
+    await session.flush()
+    repository = IncidentRepository(session)
+    start, end = NOW - timedelta(hours=24), NOW
+
+    def resolved(opened: timedelta, resolved: timedelta, owner: Monitor = monitor) -> Incident:
+        return Incident(
+            monitor_id=owner.id,
+            title="down",
+            opened_at=NOW - opened,
+            status=IncidentStatus.RESOLVED,
+            resolved_at=NOW - resolved,
+        )
+
+    for incident in (
+        resolved(timedelta(hours=30), timedelta(hours=25)),  # resolved before the window
+        resolved(timedelta(hours=30), timedelta(hours=24)),  # resolved exactly at start
+        resolved(timedelta(hours=30), timedelta(hours=23)),  # straddles start
+        resolved(timedelta(hours=5), timedelta(hours=4)),  # fully inside
+        resolved(timedelta(hours=5), timedelta(hours=4), other),  # another monitor
+        _open(monitor, NOW),  # opened exactly at end, still open
+    ):
+        await repository.add(incident)
+
+    rows = await repository.intervals_overlapping(monitor.id, start, end)
+
+    assert sorted(rows, key=lambda row: row[0]) == [
+        (NOW - timedelta(hours=30), NOW - timedelta(hours=23)),
+        (NOW - timedelta(hours=5), NOW - timedelta(hours=4)),
+        (NOW, None),
+    ]
+
+
+async def test_intervals_overlapping_excludes_an_incident_opened_after_the_window(
+    session: AsyncSession,
+):
+    monitor = await _monitor(session)
+    repository = IncidentRepository(session)
+    await repository.add(_open(monitor, NOW + timedelta(seconds=1)))
+
+    assert await repository.intervals_overlapping(monitor.id, NOW - timedelta(hours=1), NOW) == []
