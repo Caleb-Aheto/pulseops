@@ -1,12 +1,12 @@
 """Root Typer application: the ``pulseops`` console entry point (ARCHITECTURE §11)."""
 
-from dataclasses import dataclass
 from typing import Annotated
 
 import typer
 from rich.console import Console
 
 from pulseops import __version__
+from pulseops.cli.runtime import CliState, configure_cli_logging, handle_errors
 
 app = typer.Typer(
     name="pulseops",
@@ -15,13 +15,6 @@ app = typer.Typer(
 )
 
 console = Console()
-
-
-@dataclass(frozen=True, slots=True)
-class CliState:
-    """Global options shared with every sub-command through ``typer.Context.obj``."""
-
-    verbose: bool = False
 
 
 def _print_version() -> None:
@@ -56,6 +49,8 @@ def main(
 ) -> None:
     """Service telemetry, log audit and synthetic uptime engine."""
     ctx.obj = CliState(verbose=verbose)
+    with handle_errors(ctx):
+        configure_cli_logging(verbose=verbose)
 
 
 @app.command("version")
