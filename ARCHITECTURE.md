@@ -235,6 +235,7 @@ pulseops/
 │   │   ├── incidents.py              # IncidentRead
 │   │   └── audits.py                 # AuditReportRead, AuditReportSummary, FindingRead
 │   ├── services/
+│   │   ├── unit_of_work.py           # one session + transaction per call; driver errors → 503
 │   │   ├── monitors.py               # CRUD, pause/resume, name uniqueness
 │   │   ├── probing.py                # run_scheduled(), run_manual(), reset_streaks()
 │   │   ├── incidents.py              # apply Decision, list, acknowledge
