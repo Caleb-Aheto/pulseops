@@ -9,8 +9,8 @@ from rich.text import Text
 
 from pulseops.schemas.common import Page
 from pulseops.schemas.incidents import IncidentRead
-from pulseops.schemas.monitors import MonitorRead
-from pulseops.schemas.probes import ProbeRunRead
+from pulseops.schemas.monitors import MonitorDetail, MonitorRead
+from pulseops.schemas.probes import ProbeRunRead, UptimeRead
 
 console = Console()
 
@@ -75,6 +75,72 @@ def print_monitor(monitor: MonitorRead) -> None:
         ("Last status change", _timestamp(monitor.last_status_change_at)),
         ("Created", _timestamp(monitor.created_at)),
         ("Updated", _timestamp(monitor.updated_at)),
+    ]
+    for field, value in rows:
+        table.add_row(Text(field), Text(value))
+    console.print(table)
+
+
+def _seconds(moment: datetime) -> str:
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def print_monitor_detail(detail: MonitorDetail) -> None:
+    """Print a monitor, then its "Latest 10 probe runs" and "24 h uptime" panels (§11)."""
+    print_monitor(detail)
+    print_probe_runs(detail.latest_probe_runs)
+    print_uptime(detail.uptime, title="24 h uptime")
+
+
+def print_probe_runs(runs: list[ProbeRunRead]) -> None:
+    """Print recent probe runs, newest first, as a titled table."""
+    if not runs:
+        print_message("Latest 10 probe runs: none yet.")
+        return
+    # Fits 79 columns (Rich on Windows) for the widest row: "60000 ms", "301 too_many_redirects".
+    # Narrower terminals fold the result rather than truncate it.
+    table = Table(
+        "Started (UTC)",
+        "Trigger",
+        "Outcome",
+        "Latency",
+        "Result",
+        title="Latest 10 probe runs",
+        pad_edge=False,
+    )
+    table.columns[0].no_wrap = True
+    table.columns[4].overflow = "fold"
+    for run in runs:
+        table.add_row(
+            Text(run.started_at.strftime("%Y-%m-%d %H:%M:%S")),
+            Text(run.trigger.value),
+            Text(run.outcome.value),
+            Text(f"{run.duration_ms} ms"),
+            Text(_result(run)),
+        )
+    console.print(table)
+
+
+def _result(run: ProbeRunRead) -> str:
+    """``"<status> <error_type>"``, either part omitted when absent; ``"-"`` when both are."""
+    parts = [str(run.status_code) if run.status_code is not None else "", run.error_type or ""]
+    return " ".join(part for part in parts if part) or "-"
+
+
+def print_uptime(uptime: UptimeRead, *, title: str) -> None:
+    """Print a telemetry summary as a titled two-column table (§8.5)."""
+    table = Table("Field", "Value", show_header=False, title=title)
+    latency = uptime.latency_ms
+    rows: list[tuple[str, str]] = [
+        ("Window", f"{_seconds(uptime.start)} to {_seconds(uptime.end)}"),
+        ("Uptime", f"{uptime.uptime_pct:.3f} %" if uptime.uptime_pct is not None else "-"),
+        ("Scheduled probes", f"{uptime.successful_probes} successful of {uptime.total_probes}"),
+        (
+            "Latency p50 / p95 / p99",
+            f"{latency.p50} / {latency.p95} / {latency.p99} ms" if latency is not None else "-",
+        ),
+        ("Incidents", str(uptime.incident_count)),
+        ("Downtime", f"{uptime.downtime_seconds:g}s"),
     ]
     for field, value in rows:
         table.add_row(Text(field), Text(value))

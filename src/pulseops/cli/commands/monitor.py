@@ -8,19 +8,20 @@ import typer
 from pulseops.cli.output import (
     print_json,
     print_message,
-    print_monitor,
+    print_monitor_detail,
     print_monitor_page,
     print_probe_run,
 )
 from pulseops.cli.runtime import build_model, handle_errors, run_async, session_factory_scope
 from pulseops.core.clock import SystemClock
 from pulseops.core.config import get_settings
-from pulseops.domain.enums import HttpMethod, MonitorStatus, ProbeOutcome
+from pulseops.domain.enums import HttpMethod, MonitorStatus, ProbeOutcome, UptimeWindow
 from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
-from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
+from pulseops.schemas.monitors import MonitorCreate, MonitorDetail, MonitorRead, MonitorUpdate
 from pulseops.schemas.probes import ProbeRunRead
 from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import open_probe_service
+from pulseops.services.uptime import UptimeService
 
 app = typer.Typer(name="monitor", help="Manage uptime monitors.", no_args_is_help=True)
 
@@ -181,15 +182,26 @@ def list_command(
         print_monitor_page(page)
 
 
+async def _detail(name: str) -> MonitorDetail:
+    """The monitor called ``name`` with its latest probe runs and 24 h telemetry."""
+    clock = SystemClock()
+    async with session_factory_scope() as session_factory:
+        monitor = await MonitorService(session_factory, clock).get_by_name(name)
+        uptime_service = UptimeService(session_factory, clock)
+        runs = await uptime_service.latest_runs(monitor.id)
+        uptime = await uptime_service.summarize(monitor.id, UptimeWindow.ONE_DAY)
+    return MonitorDetail(**monitor.model_dump(), latest_probe_runs=runs, uptime=uptime)
+
+
 @app.command("show")
 def show_command(ctx: typer.Context, name: NameArg, as_json: JsonOpt = False) -> None:
-    """Show a monitor's configuration and state."""
+    """Show a monitor's configuration, state, latest 10 probe runs and 24 h uptime."""
     with handle_errors(ctx):
-        monitor = _service_call(lambda service: service.get_by_name(name))
+        detail = run_async(_detail(name))
     if as_json:
-        print_json(monitor)
+        print_json(detail)
     else:
-        print_monitor(monitor)
+        print_monitor_detail(detail)
 
 
 @app.command("update")
