@@ -6,18 +6,21 @@ which turns a ``PulseOpsError`` into a red one-line message on stderr and its ex
 
 import asyncio
 import logging
-from collections.abc import Coroutine, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import typer
+from pydantic import BaseModel, ValidationError
 from rich.console import Console
 from rich.text import Text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pulseops.core.config import get_settings
-from pulseops.core.errors import PulseOpsError
+from pulseops.core.errors import DomainValidationError, PulseOpsError
 from pulseops.core.logging import configure_logging
+from pulseops.db.engine import create_engine, create_session_factory
 
 err_console = Console(stderr=True)
 
@@ -53,6 +56,32 @@ def handle_errors(ctx: typer.Context) -> Iterator[None]:
             err_console.print_exception()
         err_console.print(Text(f"Error: {exc.detail} ({exc.code})", style="red"), soft_wrap=True)
         raise typer.Exit(code=exc.exit_code) from exc
+
+
+@asynccontextmanager
+async def session_factory_scope() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Yield a session factory on a fresh engine for one command; dispose it afterwards."""
+    engine = create_engine(get_settings())
+    try:
+        yield create_session_factory(engine)
+    finally:
+        await engine.dispose()
+
+
+def build_model[M: BaseModel](model: type[M], values: dict[str, object]) -> M:
+    """Validate command-line ``values`` as ``model``; failures exit 5 (``validation_error``).
+
+    Error messages never echo the input: a rejected URL may carry credentials.
+    """
+    try:
+        return model.model_validate(values)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc']) or 'input'}: "
+            f"{error['msg'].removeprefix('Value error, ')}"
+            for error in exc.errors(include_input=False, include_url=False)
+        )
+        raise DomainValidationError(f"Invalid input: {problems}") from None
 
 
 def configure_cli_logging(*, verbose: bool) -> None:
