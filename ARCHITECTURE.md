@@ -230,8 +230,8 @@ pulseops/
 │   │   └── audit_reports.py
 │   ├── schemas/                      # Pydantic v2 I/O models shared by API and CLI --json
 │   │   ├── common.py                 # Page[T], ProblemDetail
-│   │   ├── monitors.py               # MonitorCreate, MonitorUpdate, MonitorRead
-│   │   ├── probes.py                 # ProbeRunRead, UptimeRead
+│   │   ├── monitors.py               # MonitorCreate, MonitorUpdate, MonitorRead, MonitorDetail
+│   │   ├── probes.py                 # ProbeRunRead, LatencyPercentiles, UptimeRead
 │   │   ├── incidents.py              # IncidentRead
 │   │   └── audits.py                 # AuditReportRead, AuditReportSummary, FindingRead
 │   ├── services/
@@ -404,6 +404,13 @@ class AuditStatus(enum.StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+class UptimeWindow(enum.StrEnum):  # not persisted; the `window` of §8.5 / §10 row 12
+    ONE_HOUR = "1h"
+    ONE_DAY = "24h"
+    SEVEN_DAYS = "7d"
+    THIRTY_DAYS = "30d"
 
 
 class Severity(enum.StrEnum):
@@ -855,12 +862,19 @@ Applying a decision (`IncidentService.apply`, same transaction as the `ProbeRun`
 
 ### 8.5 Telemetry definitions (`UptimeService`)
 
-- Windows: `1h`, `24h`, `7d`, `30d`, ending at `clock.now()`. Only `trigger=scheduled` runs count.
+- Windows (`UptimeWindow`): `1h`, `24h`, `7d`, `30d`, ending at `clock.now()`. The window is
+  half-open, `(start, end]`: a run counts when `start < started_at ≤ end`. Only
+  `trigger=scheduled` runs count.
 - `uptime_pct = 100 × success / total`, rounded to 3 dp. `null` when `total = 0`.
-- `latency_ms.{p50,p95,p99}` are nearest-rank percentiles over the `duration_ms` of **successful**
-  runs, computed in Python for portability. `null` when there are none.
-- `downtime_seconds` is the sum of incident intervals overlapping the window (open incidents
-  count up to `now`). `incident_count` counts incidents overlapping the window.
+- `latency_ms.{p50,p95,p99}` are nearest-rank percentiles (rank `⌈p/100 × n⌉`, `p = 0` → the
+  minimum) over the `duration_ms` of **successful** runs, computed in Python for portability.
+  `null` when there are none.
+- An incident overlaps the window when `opened_at ≤ end` and it is open or `resolved_at > start`.
+  `downtime_seconds` (float, 3 dp) is the sum of each overlapping incident's
+  `[opened_at, resolved_at or now]` clipped to the window. `incident_count` counts the overlapping
+  incidents.
+- `summarize` issues at most 3 SQL statements, whatever the history size: the monitor lookup,
+  the window's scheduled runs and the overlapping incidents.
 
 ---
 
@@ -995,7 +1009,7 @@ It never calls the HTTP API.
 | `pulseops worker` | Run the scheduler until SIGINT/SIGTERM, with graceful shutdown (waits ≤ 10 s for running probes) |
 | `pulseops monitor add NAME URL [--interval] [--timeout] [--expect 200 --expect 204] [--keyword] [--method] ...` | Create |
 | `pulseops monitor list [--enabled/--disabled] [--status] [--limit 50] [--offset 0]` | Rich table, ordered by name (paging as in §10) |
-| `pulseops monitor show NAME` | Details, latest 10 runs and 24 h uptime |
+| `pulseops monitor show NAME` | Details, latest 10 runs (any trigger, newest first) and 24 h uptime. `--json` prints `MonitorDetail`: the `MonitorRead` fields plus `latest_probe_runs: [ProbeRunRead]` and `uptime: UptimeRead`. |
 | `pulseops monitor update NAME [--rename NEW] [--clear-keyword] [--field ...]` | Partial update (the `add` options, all optional) |
 | `pulseops monitor pause NAME` / `resume NAME` / `remove NAME [--yes/-y]` | Lifecycle. `remove` asks for confirmation unless `--yes`. |
 | `pulseops monitor check NAME [--force]` | Manual probe. Exit 10 if the outcome is not success. |
