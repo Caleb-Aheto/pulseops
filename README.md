@@ -113,6 +113,8 @@ Import-layer rules (`core` ← `domain` ← `db`/`probes`/`audit` ← `services`
 git clone https://github.com/Caleb-Aheto/pulseops.git
 cd pulseops
 uv sync                                          # runtime + dev deps into .venv
+uv run pulseops --help                           # list commands                         [#2]
+uv run pulseops --version                        # same as `pulseops version`            [#2]
 
 uv run pulseops db upgrade                       # create ./pulseops.db (SQLite)          [#4]
 uv run pulseops serve --embedded-worker          # API + scheduler on 127.0.0.1:8000     [#12]
@@ -225,7 +227,7 @@ pulseops/
 - [x] #15: Dockerfile, Compose stack and governance files drafted (verified in #14)
 
 **Phase 1: Foundation code**
-- [ ] #2: Package skeleton, CLI entry point, architecture-lint test
+- [x] #2: Package skeleton, CLI entry point, architecture-lint test
 - [ ] #3: Core: settings, error hierarchy, clock, logging
 - [ ] #4: Database layer, Alembic baseline, `pulseops db`
 
