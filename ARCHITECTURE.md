@@ -218,7 +218,7 @@ pulseops/
 │   │   ├── base.py                   # Base, naming convention, UTCDateTime, JSONType, str_enum
 │   │   ├── models.py                 # Monitor, ProbeRun, Incident, AuditReport
 │   │   ├── engine.py                 # create_engine(settings), SQLite pragmas, session factory
-│   │   ├── migrate.py                # upgrade_to_head(), current_revision() (Alembic API)
+│   │   ├── migrate.py                # upgrade(), current_revision(), is_at_head() (Alembic API)
 │   │   └── migrations/
 │   │       ├── env.py                # async env; URL from Settings; render_as_batch on SQLite
 │   │       ├── script.py.mako        # lint-clean revision template
