@@ -43,8 +43,10 @@ LAYER_RULES: dict[str, LayerRule] = {
         {"fastapi", "typer", "rich", "apscheduler"},
     ),
     "worker": _rule({"core", "db", "services"}, {"fastapi", "typer"}),
-    "api": _rule({"core", "db.engine", "services", "schemas", "worker.runner"}),
-    "cli": _rule({"core", "db", "services", "schemas", "worker", "api.app"}),
+    # `domain` is allowed for its shared enums (`domain/enums.py`, §6.2), e.g. CLI options and
+    # API query parameters.
+    "api": _rule({"core", "domain", "db.engine", "services", "schemas", "worker.runner"}),
+    "cli": _rule({"core", "domain", "db", "services", "schemas", "worker", "api.app"}),
 }
 
 
@@ -214,6 +216,8 @@ def test_checker_flags_a_package_missing_from_the_table(tmp_path: Path):
         ("api", "from pulseops.worker.runner import run_worker\n", []),
         ("api", "from pulseops.worker import reconciler\n", ["pulseops.worker.reconciler"]),
         ("cli", "from pulseops.api.app import create_app\n", []),
+        ("cli", "from pulseops.domain.enums import HttpMethod\n", []),
+        ("api", "from pulseops.domain.enums import MonitorStatus\n", []),
         ("cli", "from pulseops.api.routers import health\n", ["pulseops.api.routers.health"]),
         (
             "cli",

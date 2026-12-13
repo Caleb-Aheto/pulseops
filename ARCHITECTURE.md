@@ -183,8 +183,8 @@ against a set of deterministic rules.
 | `schemas` | `core`, `domain` | `db`, `services`, `api`, `cli`, `worker` |
 | `services` | `core`, `domain`, `db`, `repositories`, `probes`, `audit`, `schemas` | `fastapi`, `typer`, `rich`, `apscheduler`, `api`, `cli`, `worker` |
 | `worker` | `core`, `db`, `services` | `api`, `cli`, `fastapi`, `typer` |
-| `api` | `core`, `db` (engine/session only), `services`, `schemas`, `worker` (embedded runner only) | `cli`, `repositories` |
-| `cli` | `core`, `db`, `services`, `schemas`, `worker`, `api.app` (for `serve`) | `repositories` |
+| `api` | `core`, `domain`, `db` (engine/session only), `services`, `schemas`, `worker` (embedded runner only) | `cli`, `repositories` |
+| `cli` | `core`, `domain`, `db`, `services`, `schemas`, `worker`, `api.app` (for `serve`) | `repositories` |
 
 `tests/test_architecture.py` enforces these rules by parsing imports with `ast`. A violation
 fails CI.
@@ -908,7 +908,7 @@ the probe outcome was not `success` (for scripting), `130` interrupted.
 
 | Layer | Rule |
 |---|---|
-| Repositories | No exception translation, except `IntegrityError` on a **named** constraint → `ConflictError` (match on the constraint name, never on message text). |
+| Repositories | No exception translation, except `IntegrityError` on a **named** constraint → `ConflictError` (match on the constraint name, never on message text). PostgreSQL reports the name; SQLite reports only the `table.column` list of a UNIQUE violation, which `repositories/integrity.py` maps back to the named constraint in the model metadata. |
 | Services | Raise domain errors. Wrap driver `OperationalError` / `InterfaceError` in `DatabaseUnavailableError`. Never catch bare `Exception`. |
 | Probes | Return a `ProbeResult` for every failure mode in §7.2. Only `CancelledError` propagates. |
 | Worker jobs | Each job body sits in `try/except Exception`: log `worker.job_error` with traceback and `monitor_id`, then return. The scheduler must never die from a job. A failure to persist a probe result is logged and dropped (no retry, no buffering). |
@@ -990,10 +990,10 @@ It never calls the HTTP API.
 | `pulseops serve [--host] [--port] [--embedded-worker] [--insecure-no-auth]` | Run the API (uvicorn). Refuses a non-loopback `--host` without `PULSEOPS_API_TOKEN` unless `--insecure-no-auth` is given. |
 | `pulseops worker` | Run the scheduler until SIGINT/SIGTERM, with graceful shutdown (waits ≤ 10 s for running probes) |
 | `pulseops monitor add NAME URL [--interval] [--timeout] [--expect 200 --expect 204] [--keyword] [--method] ...` | Create |
-| `pulseops monitor list [--enabled/--disabled] [--status]` | Rich table |
+| `pulseops monitor list [--enabled/--disabled] [--status] [--limit 50] [--offset 0]` | Rich table, ordered by name (paging as in §10) |
 | `pulseops monitor show NAME` | Details, latest 10 runs and 24 h uptime |
-| `pulseops monitor update NAME [--field ...]` | Partial update |
-| `pulseops monitor pause NAME` / `resume NAME` / `remove NAME [--yes]` | Lifecycle |
+| `pulseops monitor update NAME [--rename NEW] [--clear-keyword] [--field ...]` | Partial update (the `add` options, all optional) |
+| `pulseops monitor pause NAME` / `resume NAME` / `remove NAME [--yes/-y]` | Lifecycle. `remove` asks for confirmation unless `--yes`. |
 | `pulseops monitor check NAME [--force]` | Manual probe. Exit 10 if the outcome is not success. |
 | `pulseops incident list [--open] [--monitor NAME]` / `incident show ID` / `incident ack ID` | Incidents |
 | `pulseops audit run PATH --format jsonl\|nginx_combined [--monitor NAME]` | Run an audit and print the findings table. Exit 7 if rejected. |
