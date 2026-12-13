@@ -146,3 +146,25 @@ async def test_get_for_update_rereads_the_row_and_returns_none_when_missing(
     assert locked is monitor
     assert locked.consecutive_failures == 9
     assert await repository.get_for_update(uuid.uuid4()) is None
+
+
+async def test_enabled_schedules_lists_enabled_monitors_with_their_interval_ordered_by_id(
+    session: AsyncSession,
+):
+    repository = await _seed(
+        session,
+        _monitor("a", interval_seconds=60),
+        _monitor("b", interval_seconds=10, timeout_seconds=5.0),
+        _monitor("paused", enabled=False),
+    )
+    by_name = {name: (await repository.get_by_name(name)) for name in ("a", "b", "paused")}
+
+    schedules = await repository.enabled_schedules()
+
+    assert schedules == sorted([(by_name["a"].id, 60), (by_name["b"].id, 10)])
+
+
+async def test_enabled_schedules_is_empty_without_enabled_monitors(session: AsyncSession):
+    repository = await _seed(session, _monitor("paused", enabled=False))
+
+    assert await repository.enabled_schedules() == []

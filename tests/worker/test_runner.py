@@ -1,0 +1,380 @@
+"""Worker lifecycle: start, error isolation, end to end, graceful shutdown, signals, embedded.
+
+No test waits for wall-clock time: jobs are fired by hand on a paused scheduler, or made due
+"now" and awaited through scheduler events.
+"""
+
+import asyncio
+import logging
+import random
+import signal
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Self
+
+import httpx
+import pytest
+import respx
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, JobExecutionEvent
+from apscheduler.schedulers.base import STATE_RUNNING
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from tests.conftest import FROZEN_START, FrozenClock, sqlite_url
+from tests.worker.conftest import create_monitor, fire_due, log_records
+
+from pulseops.core.clock import SystemClock, utcnow
+from pulseops.core.config import Settings
+from pulseops.core.errors import DatabaseUnavailableError
+from pulseops.db.models import ProbeRun
+from pulseops.domain.enums import ProbeOutcome, ProbeTrigger
+from pulseops.probes.http import ProbeHttpClients
+from pulseops.services import probing
+from pulseops.services.monitors import MonitorService
+from pulseops.worker.runner import (
+    EMBEDDED_WORKER_ATTR,
+    RECONCILE_JOB_ID,
+    RETENTION_JOB_ID,
+    STOP_SIGNALS,
+    run_worker,
+    start_embedded,
+    stop_embedded,
+    stop_on_signals,
+    worker_scope,
+)
+from pulseops.worker.scheduler import probe_job_id
+
+RUNNER_LOGGER = "pulseops.worker.runner"
+
+type SessionFactory = async_sessionmaker[AsyncSession]
+
+
+@pytest.fixture
+def opened_clients(monkeypatch: pytest.MonkeyPatch) -> list[httpx.AsyncClient]:
+    """Record the HTTP clients each ``ProbeHttpClients`` opens (the real class does the work)."""
+    clients: list[httpx.AsyncClient] = []
+
+    class RecordingClients(ProbeHttpClients):
+        async def __aenter__(self) -> Self:
+            opened = await super().__aenter__()
+            clients.extend([opened.verified, opened.unverified])
+            return opened
+
+    monkeypatch.setattr(probing, "ProbeHttpClients", RecordingClients)
+    return clients
+
+
+class _OnEvent(logging.Handler):
+    """Call ``action`` when a record with the ``event`` name is logged."""
+
+    def __init__(self, event: str, action: Callable[[], None]) -> None:
+        super().__init__()
+        self._event = event
+        self._action = action
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if getattr(record, "event", None) == self._event:
+            self._action()
+
+
+@pytest.fixture
+def on_started(
+    caplog: pytest.LogCaptureFixture,
+) -> Iterator[Callable[[Callable[[], None]], None]]:
+    """Register an action to run when the worker logs ``worker.started``."""
+    caplog.set_level(logging.INFO, logger=RUNNER_LOGGER)
+    logger = logging.getLogger(RUNNER_LOGGER)
+    handlers: list[logging.Handler] = []
+
+    def register(action: Callable[[], None]) -> None:
+        handler = _OnEvent("worker.started", action)
+        handlers.append(handler)
+        logger.addHandler(handler)
+
+    yield register
+    for handler in handlers:
+        logger.removeHandler(handler)
+
+
+async def _runs_per_monitor(session_factory: SessionFactory) -> dict[uuid.UUID, int]:
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(ProbeRun.monitor_id, func.count().label("runs")).group_by(ProbeRun.monitor_id)
+        )
+        return {row.monitor_id: row.runs for row in rows}
+
+
+# --- start ---------------------------------------------------------------------------------
+
+
+async def test_start_reconciles_and_adds_the_reconcile_and_retention_jobs(
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO, logger=RUNNER_LOGGER)
+    monitor = await create_monitor(monitors, "payments-api")
+
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        jobs = {job.id: job for job in worker.scheduler.get_jobs()}
+
+        assert set(jobs) == {probe_job_id(monitor.id), RECONCILE_JOB_ID, RETENTION_JOB_ID}
+        reconcile, retention = jobs[RECONCILE_JOB_ID], jobs[RETENTION_JOB_ID]
+        every = timedelta(seconds=settings.reconcile_interval_seconds)
+        assert reconcile.trigger.interval == every
+        assert reconcile.next_run_time == FROZEN_START + every
+        assert retention.trigger.interval == timedelta(days=1)
+        assert retention.next_run_time == FROZEN_START  # prunes at startup, then daily
+        assert worker.scheduler.running
+
+    [started] = log_records(caplog, "worker.started")
+    assert started["jobs"] == 3
+    assert isinstance(started["host"], str)
+    assert isinstance(started["pid"], int)
+    assert log_records(caplog, "worker.stopped") == [{"cancelled": 0}]
+
+
+async def test_a_failed_startup_reconcile_stops_the_worker_and_closes_its_clients(
+    tmp_path: Path, opened_clients: list[httpx.AsyncClient], caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.INFO, logger=RUNNER_LOGGER)
+    unmigrated = Settings(
+        _env_file=None, env="test", database_url=sqlite_url(tmp_path / "unmigrated.db")
+    )
+
+    with pytest.raises(DatabaseUnavailableError):
+        await run_worker(unmigrated, stop=asyncio.Event(), handle_signals=False)
+
+    assert len(opened_clients) == 2
+    assert all(client.is_closed for client in opened_clients)
+    assert log_records(caplog, "worker.started") == []
+    assert log_records(caplog, "worker.stopped") == [{"cancelled": 0}]
+
+
+# --- running jobs --------------------------------------------------------------------------
+
+
+async def test_a_failing_job_is_logged_and_the_scheduler_keeps_running_other_jobs(
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    router: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+):
+    healthy = await create_monitor(monitors, "healthy")
+    doomed = await create_monitor(monitors, "doomed")
+    probe_jobs = {probe_job_id(healthy.id), probe_job_id(doomed.id)}
+    events: list[JobExecutionEvent] = []
+    both_ran = asyncio.Event()
+
+    def record(event: JobExecutionEvent) -> None:
+        if event.job_id in probe_jobs:
+            events.append(event)
+            if {e.job_id for e in events} == probe_jobs:
+                both_ran.set()
+
+    async with worker_scope(settings, session_factory, SystemClock(), paused=True) as worker:
+        # Deleted after the reconcile: its job remains, so its service call raises.
+        await monitors.delete(doomed.id)
+        worker.scheduler.add_listener(record, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
+        due_now = utcnow()
+        for job_id in probe_jobs:
+            worker.scheduler.modify_job(job_id, next_run_time=due_now)
+
+        worker.scheduler.resume()
+        async with asyncio.timeout(5):  # a safety bound; the events normally arrive in ms
+            await both_ran.wait()
+
+        assert worker.scheduler.running
+        assert worker.scheduler.state == STATE_RUNNING
+        assert all(event.code == EVENT_JOB_EXECUTED for event in events)
+
+    assert log_records(caplog, "worker.job_error") == [
+        {"job": "probe", "monitor_id": str(doomed.id)}
+    ]
+    assert await _runs_per_monitor(session_factory) == {healthy.id: 1}
+
+
+async def test_two_reconcile_cycles_and_fired_jobs_produce_probe_runs(
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    rng: random.Random,
+    router: respx.MockRouter,
+):
+    alpha = await create_monitor(monitors, "alpha")
+    bravo = await create_monitor(monitors, "bravo")
+
+    # Cycle 1: the startup reconcile schedules alpha and bravo.
+    async with worker_scope(
+        settings, session_factory, frozen_clock, paused=True, rng=rng
+    ) as worker:
+        first = await fire_due(worker.scheduler, frozen_clock.advance(30))
+        assert set(first) == {
+            probe_job_id(alpha.id),
+            probe_job_id(bravo.id),
+            RECONCILE_JOB_ID,
+            RETENTION_JOB_ID,
+        }
+
+        await monitors.pause(bravo.id)
+        charlie = await create_monitor(monitors, "charlie")
+        # Cycle 2: the reconcile job drops bravo and schedules charlie.
+        await worker.scheduler.get_job(RECONCILE_JOB_ID).func()
+        assert {job.id for job in worker.scheduler.get_jobs()} == {
+            probe_job_id(alpha.id),
+            probe_job_id(charlie.id),
+            RECONCILE_JOB_ID,
+            RETENTION_JOB_ID,
+        }
+
+        second = await fire_due(worker.scheduler, frozen_clock.advance(65))
+        assert set(second) == {probe_job_id(alpha.id), probe_job_id(charlie.id), RECONCILE_JOB_ID}
+
+    assert await _runs_per_monitor(session_factory) == {alpha.id: 2, bravo.id: 1, charlie.id: 1}
+    assert router.calls.call_count == 4
+    async with session_factory() as session:
+        runs = (await session.execute(select(ProbeRun))).scalars().all()
+    assert {(run.trigger, run.outcome) for run in runs} == {
+        (ProbeTrigger.SCHEDULED, ProbeOutcome.SUCCESS)
+    }
+
+
+# --- shutdown ------------------------------------------------------------------------------
+
+
+async def test_run_worker_returns_cleanly_when_its_stop_event_is_set_and_closes_both_clients(
+    settings: Settings,
+    engine: AsyncEngine,
+    opened_clients: list[httpx.AsyncClient],
+    on_started: Callable[[Callable[[], None]], None],
+    caplog: pytest.LogCaptureFixture,
+):
+    stop = asyncio.Event()
+    on_started(stop.set)
+
+    await run_worker(settings, stop=stop, handle_signals=False)
+
+    assert len(opened_clients) == 2
+    assert all(client.is_closed for client in opened_clients)
+    assert [r.event for r in caplog.records if getattr(r, "event", "").startswith("worker.")][
+        -1
+    ] == "worker.stopped"
+    assert log_records(caplog, "worker.stopped") == [{"cancelled": 0}]
+
+
+async def test_stop_waits_for_a_running_job_to_finish(
+    settings: Settings, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    started, release = asyncio.Event(), asyncio.Event()
+    finished: list[str] = []
+
+    async def slow_probe() -> None:
+        started.set()
+        await release.wait()
+        finished.append("probe")
+
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        job = asyncio.create_task(worker.guard.wrap("probe", slow_probe)())
+        await started.wait()
+        stopping = asyncio.create_task(worker.stop())
+        await asyncio.sleep(0)  # a yield, not a delay: stop() is now draining
+
+        assert not stopping.done()
+        release.set()
+        await stopping
+
+        assert finished == ["probe"]
+        assert job.done()
+        assert not job.cancelled()
+        assert not worker.scheduler.running
+
+
+async def test_stop_cancels_jobs_still_running_after_the_grace_period(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO, logger=RUNNER_LOGGER)
+    started = asyncio.Event()
+
+    async def stuck_probe() -> None:
+        started.set()
+        await asyncio.Event().wait()  # never set
+
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        job = asyncio.create_task(worker.guard.wrap("probe", stuck_probe)())
+        await started.wait()
+
+        await worker.stop(grace_seconds=0)
+
+        assert job.cancelled()
+        assert worker.guard.running == 0
+    assert log_records(caplog, "worker.stopped") == [{"cancelled": 1}]
+    assert log_records(caplog, "worker.job_error") == []
+
+
+# --- signals -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("signum", STOP_SIGNALS)
+async def test_stop_on_signals_sets_the_stop_event_and_restores_the_handler(
+    signum: signal.Signals,
+):
+    before = signal.getsignal(signum)
+    stop = asyncio.Event()
+
+    with stop_on_signals(stop):
+        assert signal.getsignal(signum) != before
+        signal.raise_signal(signum)
+        async with asyncio.timeout(5):  # a safety bound; the handler runs immediately
+            await stop.wait()
+
+    assert signal.getsignal(signum) == before
+
+
+@pytest.mark.parametrize("signum", STOP_SIGNALS)
+async def test_run_worker_stops_gracefully_on_a_stop_signal(
+    settings: Settings,
+    engine: AsyncEngine,
+    opened_clients: list[httpx.AsyncClient],
+    on_started: Callable[[Callable[[], None]], None],
+    caplog: pytest.LogCaptureFixture,
+    signum: signal.Signals,
+):
+    before = {sig: signal.getsignal(sig) for sig in STOP_SIGNALS}
+    on_started(lambda: signal.raise_signal(signum))
+
+    await run_worker(settings)
+
+    assert {sig: signal.getsignal(sig) for sig in STOP_SIGNALS} == before
+    assert all(client.is_closed for client in opened_clients)
+    assert log_records(caplog, "worker.stopped") == [{"cancelled": 0}]
+
+
+# --- embedded ------------------------------------------------------------------------------
+
+
+async def test_the_embedded_worker_starts_and_stops_on_the_app_state(
+    settings: Settings, session_factory: SessionFactory, router: respx.MockRouter
+):
+    app_state = SimpleNamespace(settings=settings, session_factory=session_factory)
+
+    worker = await start_embedded(app_state)
+    try:
+        assert worker.scheduler.running
+        assert getattr(app_state, EMBEDDED_WORKER_ATTR).worker is worker
+        with pytest.raises(RuntimeError, match="already running"):
+            await start_embedded(app_state)
+    finally:
+        await stop_embedded(app_state)
+
+    assert not worker.scheduler.running
+    assert getattr(app_state, EMBEDDED_WORKER_ATTR) is None
+    await stop_embedded(app_state)  # stopping twice is a no-op

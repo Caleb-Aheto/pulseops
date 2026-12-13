@@ -254,7 +254,7 @@ pulseops/
 │   │   ├── rules.py                  # AUD001..AUD007 pure rule functions
 │   │   └── engine.py                 # run(lines, fmt) -> AuditOutcome
 │   ├── worker/
-│   │   ├── scheduler.py              # build_scheduler(): job defaults, concurrency semaphore
+│   │   ├── scheduler.py              # build_scheduler(): job defaults, §8.4 job options, JobGuard
 │   │   ├── reconciler.py             # sync APScheduler jobs with enabled monitors
 │   │   └── runner.py                 # run_worker(): lifecycle, SIGINT/SIGTERM, shutdown
 │   ├── api/
@@ -1085,7 +1085,7 @@ the highest finding severity, or `none`.
 | `PULSEOPS_PROBE_MAX_BODY_BYTES` | int | `1048576` | Keyword search cap |
 | `PULSEOPS_RECONCILE_INTERVAL_SECONDS` | int 5–300 | `15` | |
 | `PULSEOPS_MANUAL_PROBE_COOLDOWN_SECONDS` | int 0–3600 | `30` | |
-| `PULSEOPS_RETENTION_DAYS` | int 1–3650 | `30` | Daily prune of `probe_runs` |
+| `PULSEOPS_RETENTION_DAYS` | int 1–3650 | `30` | Prune of `probe_runs` at worker startup, then daily |
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | int | `52428800` (50 MiB) | |
 | `PULSEOPS_AUDIT_MAX_REJECT_RATIO` | float 0–1 | `0.2` | |
 | `PULSEOPS_AUDIT_TOP_N` | int 1–100 | `10` | |

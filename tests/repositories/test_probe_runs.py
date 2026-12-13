@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pulseops.db.models import Monitor, ProbeRun
@@ -64,3 +65,32 @@ async def test_latest_started_at_returns_the_newest_run_of_the_trigger_for_the_m
 
     assert latest == NOW - timedelta(minutes=1)
     assert latest.tzinfo is not None
+
+
+async def test_delete_started_before_deletes_only_runs_older_than_the_cutoff(
+    session: AsyncSession,
+):
+    monitor, other = await _monitor(session), await _monitor(session, "other")
+    repository = ProbeRunRepository(session)
+    old = await repository.add(_run(monitor, ProbeTrigger.SCHEDULED, NOW - timedelta(seconds=1)))
+    other_old = await repository.add(_run(other, ProbeTrigger.MANUAL, NOW - timedelta(days=9)))
+    at_cutoff = await repository.add(_run(monitor, ProbeTrigger.SCHEDULED, NOW))
+    newer = await repository.add(_run(monitor, ProbeTrigger.SCHEDULED, NOW + timedelta(hours=1)))
+    old_id, other_old_id = old.id, other_old.id
+    session.expunge_all()
+
+    deleted = await repository.delete_started_before(NOW)
+
+    assert deleted == 2
+    remaining = (await session.execute(select(ProbeRun.id))).scalars().all()
+    assert set(remaining) == {at_cutoff.id, newer.id}
+    assert old_id not in remaining
+    assert other_old_id not in remaining
+
+
+async def test_delete_started_before_with_nothing_to_delete_returns_zero(session: AsyncSession):
+    monitor = await _monitor(session)
+    repository = ProbeRunRepository(session)
+    await repository.add(_run(monitor, ProbeTrigger.SCHEDULED, NOW))
+
+    assert await repository.delete_started_before(NOW) == 0
