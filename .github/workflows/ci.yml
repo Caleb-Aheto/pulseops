@@ -1,15 +1,14 @@
-# Quality gate for every pull request into main.
+# Quality gate for every pull request into main, and for every push to main.
 # Mirrors the local Verification Gate in CLAUDE.md §3.
 #
 # Actions are pinned to commit SHAs (version in the trailing comment);
 # Dependabot keeps both in sync.
-#
-# NOTE: issue #2 adds a `push: branches: [main]` trigger once the package skeleton exists.
-# Until then a push to main would fail at `uv sync` because src/pulseops/ is not there yet.
 
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   merge_group:

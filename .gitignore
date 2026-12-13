@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# PulseOps: local SQLite databases and their WAL/shared-memory sidecars
+*.db
+*.db-shm
+*.db-wal
