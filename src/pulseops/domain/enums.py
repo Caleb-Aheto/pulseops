@@ -1,0 +1,65 @@
+"""Enumerations shared by every layer. Values are persisted: never rename a value."""
+
+import enum
+
+
+class HttpMethod(enum.StrEnum):
+    """HTTP method a monitor probes with."""
+
+    GET = "GET"
+    HEAD = "HEAD"
+
+
+class MonitorStatus(enum.StrEnum):
+    """Observed health of a monitor."""
+
+    UNKNOWN = "unknown"  # never probed, or no open incident and no success since reset
+    UP = "up"
+    DOWN = "down"  # invariant: DOWN <=> an OPEN incident exists
+
+
+class ProbeTrigger(enum.StrEnum):
+    """What started a probe run."""
+
+    SCHEDULED = "scheduled"
+    MANUAL = "manual"
+
+
+class ProbeOutcome(enum.StrEnum):
+    """Classified result of a probe run (ARCHITECTURE §7.2)."""
+
+    SUCCESS = "success"  # response received and every assertion passed
+    FAILURE = "failure"  # response received, an assertion failed
+    TIMEOUT = "timeout"  # deadline exceeded on the final attempt
+    ERROR = "error"  # transport/TLS/DNS/internal error on the final attempt
+
+
+class IncidentStatus(enum.StrEnum):
+    """Lifecycle state of an incident (ARCHITECTURE §8.1)."""
+
+    OPEN = "open"
+    RESOLVED = "resolved"
+
+
+class LogFormat(enum.StrEnum):
+    """Supported log formats for the audit engine (ARCHITECTURE §12.2)."""
+
+    JSONL = "jsonl"
+    NGINX_COMBINED = "nginx_combined"
+
+
+class AuditStatus(enum.StrEnum):
+    """Lifecycle state of an audit report."""
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class Severity(enum.StrEnum):
+    """Severity of an audit finding, ordered from least to most severe."""
+
+    NONE = "none"
+    INFO = "info"
+    WARNING = "warning"
+    CRITICAL = "critical"
