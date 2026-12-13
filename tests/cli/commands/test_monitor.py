@@ -408,14 +408,19 @@ def test_remove_an_unknown_name_exits_3_without_asking(runner: CliRunner):
 # --- database errors ----------------------------------------------------------------------
 
 
-def test_monitor_commands_exit_8_when_the_database_is_unavailable(
+def test_monitor_commands_exit_8_on_a_database_operational_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    # Not migrated, so the query raises OperationalError ("no such table") on a working
+    # connection. A failed connect is avoided: aiosqlite 0.22 then stops its worker thread
+    # without awaiting it, racing `asyncio.run`'s loop close (see the service test).
     monkeypatch.chdir(tmp_path)
-    missing = tmp_path / "missing" / "pulseops.db"
-    monkeypatch.setenv("PULSEOPS_DATABASE_URL", f"sqlite:///{missing.as_posix()}")
+    unmigrated = tmp_path / "unmigrated.db"
+    monkeypatch.setenv("PULSEOPS_DATABASE_URL", f"sqlite:///{unmigrated.as_posix()}")
 
     result = CliRunner().invoke(app, ["monitor", "list"])
 
     assert result.exit_code == 8
     assert "(database_unavailable)" in _plain(result.stderr)
+    assert "no such table" in _plain(result.stderr)
+    assert result.stdout == ""

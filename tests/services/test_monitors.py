@@ -374,11 +374,17 @@ async def test_delete_an_unknown_monitor_raises_not_found(service: MonitorServic
 # --- database errors ----------------------------------------------------------------------
 
 
-async def test_an_unreachable_database_raises_database_unavailable(
+async def test_a_driver_operational_error_raises_database_unavailable(
     tmp_path: Path, frozen_clock: FrozenClock
 ):
-    missing = tmp_path / "missing" / "pulseops.db"
-    engine = create_engine(Settings(_env_file=None, database_url=f"sqlite:///{missing.as_posix()}"))
+    # A fresh SQLite file with no tables: the query fails with OperationalError ("no such
+    # table") on a connection that opened fine. A *failed connect* is avoided on purpose:
+    # aiosqlite 0.22 then queues a thread shutdown without awaiting it, which races the
+    # event loop's close and can surface as an unhandled thread exception in a later test.
+    unmigrated = tmp_path / "unmigrated.db"
+    engine = create_engine(
+        Settings(_env_file=None, database_url=f"sqlite:///{unmigrated.as_posix()}")
+    )
     try:
         service = MonitorService(create_session_factory(engine), frozen_clock)
 
