@@ -8,7 +8,9 @@ from rich.table import Table
 from rich.text import Text
 
 from pulseops.schemas.common import Page
+from pulseops.schemas.incidents import IncidentRead
 from pulseops.schemas.monitors import MonitorRead
+from pulseops.schemas.probes import ProbeRunRead
 
 console = Console()
 
@@ -73,6 +75,63 @@ def print_monitor(monitor: MonitorRead) -> None:
         ("Last status change", _timestamp(monitor.last_status_change_at)),
         ("Created", _timestamp(monitor.created_at)),
         ("Updated", _timestamp(monitor.updated_at)),
+    ]
+    for field, value in rows:
+        table.add_row(Text(field), Text(value))
+    console.print(table)
+
+
+def print_probe_run(name: str, run: ProbeRunRead) -> None:
+    """Print a one-line summary of a probe run of the monitor called ``name``."""
+    detail = f"HTTP {run.status_code}" if run.status_code is not None else "no response"
+    if run.error_type is not None:
+        detail = f"{detail}, {run.error_type}"
+    attempts = "attempt" if run.attempts == 1 else "attempts"
+    print_message(
+        f"Probe of '{name}': {run.outcome.value} ({detail}) in {run.duration_ms} ms, "
+        f"{run.attempts} {attempts}."
+    )
+    if run.error_message is not None:
+        print_message(run.error_message)
+
+
+def print_incident_page(page: Page[IncidentRead]) -> None:
+    """Print a page of incidents as a table, followed by the paging position.
+
+    The full ID stays on one line, since ``incident show`` / ``ack`` take it; details such as
+    resolution and acknowledgement are in ``incident show``.
+    """
+    table = Table("ID", "Status", "Opened", "Title")
+    table.columns[0].no_wrap = True
+    table.columns[2].no_wrap = True
+    for incident in page.items:
+        # `Text` cells: titles embed monitor names and must not be parsed as markup.
+        table.add_row(
+            Text(str(incident.id)),
+            Text(incident.status.value),
+            Text(_timestamp(incident.opened_at)),
+            Text(incident.title),
+        )
+    console.print(table)
+    shown = len(page.items)
+    first = page.offset + 1 if shown else page.offset
+    print_message(f"Showing {first}-{page.offset + shown} of {page.total} incidents.")
+
+
+def print_incident(incident: IncidentRead) -> None:
+    """Print one incident as a two-column table."""
+    table = Table("Field", "Value", show_header=False)
+    rows: list[tuple[str, str]] = [
+        ("ID", str(incident.id)),
+        ("Monitor ID", str(incident.monitor_id)),
+        ("Status", incident.status.value),
+        ("Title", incident.title),
+        ("Opened", _timestamp(incident.opened_at)),
+        ("Resolved", _timestamp(incident.resolved_at)),
+        ("Acknowledged", _timestamp(incident.acknowledged_at)),
+        ("Reopen count", str(incident.reopen_count)),
+        ("Failed probes", str(incident.failed_probe_count)),
+        ("Last error", incident.last_error if incident.last_error is not None else "-"),
     ]
     for field, value in rows:
         table.add_row(Text(field), Text(value))

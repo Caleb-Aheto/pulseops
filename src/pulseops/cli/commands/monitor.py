@@ -5,15 +5,27 @@ from typing import Annotated
 
 import typer
 
-from pulseops.cli.output import print_json, print_message, print_monitor, print_monitor_page
+from pulseops.cli.output import (
+    print_json,
+    print_message,
+    print_monitor,
+    print_monitor_page,
+    print_probe_run,
+)
 from pulseops.cli.runtime import build_model, handle_errors, run_async, session_factory_scope
 from pulseops.core.clock import SystemClock
-from pulseops.domain.enums import HttpMethod, MonitorStatus
+from pulseops.core.config import get_settings
+from pulseops.domain.enums import HttpMethod, MonitorStatus, ProbeOutcome
 from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
+from pulseops.schemas.probes import ProbeRunRead
 from pulseops.services.monitors import MonitorService
+from pulseops.services.probing import open_probe_service
 
 app = typer.Typer(name="monitor", help="Manage uptime monitors.", no_args_is_help=True)
+
+# `monitor check` completed, but the probe outcome was not `success` (§9.1, for scripting).
+PROBE_NOT_SUCCESS_EXIT_CODE = 10
 
 NameArg = Annotated[str, typer.Argument(help="Monitor name (slug).", show_default=False)]
 JsonOpt = Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")]
@@ -279,3 +291,34 @@ def remove_command(
             )
         _service_call(lambda service: service.delete(monitor.id))
     print_message(f"Removed monitor '{monitor.name}'.")
+
+
+async def _check(name: str, *, force: bool) -> ProbeRunRead:
+    """Run a manual probe of the monitor called ``name``."""
+    clock = SystemClock()
+    async with (
+        session_factory_scope() as session_factory,
+        open_probe_service(session_factory, get_settings(), clock) as probe_service,
+    ):
+        monitor = await MonitorService(session_factory, clock).get_by_name(name)
+        return await probe_service.run_manual(monitor.id, force=force)
+
+
+@app.command("check")
+def check_command(
+    ctx: typer.Context,
+    name: NameArg,
+    force: Annotated[
+        bool, typer.Option("--force", help="Ignore the manual probe cooldown.")
+    ] = False,
+    as_json: JsonOpt = False,
+) -> None:
+    """Probe a monitor now. Exits 10 if the outcome is not success."""
+    with handle_errors(ctx):
+        run = run_async(_check(name, force=force))
+    if as_json:
+        print_json(run)
+    else:
+        print_probe_run(name, run)
+    if run.outcome is not ProbeOutcome.SUCCESS:
+        raise typer.Exit(code=PROBE_NOT_SUCCESS_EXIT_CODE)
