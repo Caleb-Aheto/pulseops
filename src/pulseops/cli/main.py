@@ -6,6 +6,7 @@ import typer
 from rich.console import Console
 
 from pulseops import __version__
+from pulseops.cli.commands import db
 from pulseops.cli.runtime import CliState, configure_cli_logging, handle_errors
 
 app = typer.Typer(
@@ -13,6 +14,7 @@ app = typer.Typer(
     help="Self-hosted service telemetry, log audit and synthetic uptime engine.",
     no_args_is_help=True,
 )
+app.add_typer(db.app, name="db")
 
 console = Console()
 
