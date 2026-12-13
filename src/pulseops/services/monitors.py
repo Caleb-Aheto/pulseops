@@ -9,6 +9,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -34,6 +35,14 @@ def _not_found(reference: uuid.UUID | str) -> NotFoundError:
     """The ``monitor_not_found`` error for an id or a name."""
     label = f"{reference!r}" if isinstance(reference, str) else str(reference)
     return NotFoundError("monitor", f"Monitor {label} not found.")
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorSchedule:
+    """What the scheduler needs to know about an enabled monitor."""
+
+    monitor_id: uuid.UUID
+    interval_seconds: int
 
 
 class MonitorService:
@@ -105,6 +114,12 @@ class MonitorService:
             )
             items = [MonitorRead.model_validate(monitor) for monitor in monitors]
         return Page[MonitorRead](items=items, total=total, limit=limit, offset=offset)
+
+    async def enabled_schedules(self) -> tuple[MonitorSchedule, ...]:
+        """Return the id and interval of every enabled monitor, ordered by id (§8.4)."""
+        async with self._unit_of_work() as repository:
+            rows = await repository.enabled_schedules()
+        return tuple(MonitorSchedule(monitor_id, interval) for monitor_id, interval in rows)
 
     async def update(self, monitor_id: uuid.UUID, data: MonitorUpdate) -> MonitorRead:
         """Apply a partial update, re-validating cross-field rules on the merged state."""

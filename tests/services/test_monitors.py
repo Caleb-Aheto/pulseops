@@ -21,7 +21,7 @@ from pulseops.db.models import Monitor
 from pulseops.domain.enums import HttpMethod, MonitorStatus
 from pulseops.repositories.monitors import MonitorRepository
 from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
-from pulseops.services.monitors import MonitorService
+from pulseops.services.monitors import MonitorSchedule, MonitorService
 
 RUNTIME_STATE = (
     "status",
@@ -395,3 +395,21 @@ async def test_a_driver_operational_error_raises_database_unavailable(
 
     assert exc.value.code == "database_unavailable"
     assert exc.value.exit_code == 8
+
+
+async def test_enabled_schedules_returns_id_and_interval_of_enabled_monitors_only(
+    service: MonitorService,
+):
+    hourly = await service.create(_create("hourly", interval_seconds=3600))
+    fast = await service.create(_create("fast", interval_seconds=10, timeout_seconds=5.0))
+    paused = await service.create(_create("paused"))
+    await service.pause(paused.id)
+
+    schedules = await service.enabled_schedules()
+
+    assert schedules == tuple(
+        sorted(
+            [MonitorSchedule(hourly.id, 3600), MonitorSchedule(fast.id, 10)],
+            key=lambda schedule: schedule.monitor_id,
+        )
+    )

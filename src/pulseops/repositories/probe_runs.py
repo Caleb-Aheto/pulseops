@@ -2,8 +2,9 @@
 
 import uuid
 from datetime import datetime
+from typing import Any, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import CursorResult, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pulseops.db.models import ProbeRun
@@ -32,3 +33,17 @@ class ProbeRunRepository:
             )
         )
         return result.scalar_one()
+
+    async def delete_started_before(self, cutoff: datetime) -> int:
+        """Delete every run that started before ``cutoff`` and return how many there were.
+
+        The database sets incidents' ``opening_probe_run_id`` and ``resolving_probe_run_id``
+        to ``NULL`` for the deleted runs (``ON DELETE SET NULL``).
+        """
+        result = await self._session.execute(
+            delete(ProbeRun)
+            .where(ProbeRun.started_at < cutoff)
+            .execution_options(synchronize_session=False)
+        )
+        # A bulk DELETE always returns a cursor result, which carries the row count.
+        return cast(CursorResult[Any], result).rowcount

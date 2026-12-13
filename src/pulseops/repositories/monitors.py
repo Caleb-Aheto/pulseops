@@ -45,6 +45,15 @@ class MonitorRepository:
         )
         return result.scalar_one_or_none()
 
+    async def enabled_schedules(self) -> list[tuple[uuid.UUID, int]]:
+        """Return ``(id, interval_seconds)`` for every enabled monitor, ordered by id."""
+        result = await self._session.execute(
+            select(Monitor.id, Monitor.interval_seconds)
+            .where(Monitor.enabled.is_(True))
+            .order_by(Monitor.id)
+        )
+        return [(monitor_id, interval) for monitor_id, interval in result]
+
     async def get_by_name(self, name: str) -> Monitor | None:
         """Return the monitor called ``name``, or ``None``."""
         result = await self._session.execute(select(Monitor).where(Monitor.name == name))
