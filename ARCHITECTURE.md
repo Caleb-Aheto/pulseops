@@ -1098,6 +1098,7 @@ the highest finding severity, or `none`.
   free text.
 - Event catalogue: `monitor.created|updated|deleted|paused|resumed`,
   `probe.completed` (monitor_id, outcome, status_code, duration_ms, attempts, trigger),
+  `probe.internal_error` (error_class, with traceback; §7.2 last row),
   `incident.opened|reopened|extended|resolved|acknowledged|conflict`,
   `audit.completed|failed|rejected`, `worker.started|stopped|reconciled|job_error`,
   `retention.pruned`, `api.request` (method, path template, status, duration_ms, request_id).
