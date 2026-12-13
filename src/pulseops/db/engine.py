@@ -1,5 +1,10 @@
 """Async engine and session factory construction (ARCHITECTURE §3, §6.5)."""
 
+import asyncio
+import sqlite3
+from typing import Any
+
+import aiosqlite
 from sqlalchemy import event
 from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.ext.asyncio import (
@@ -36,6 +41,29 @@ def _set_sqlite_pragmas(
         cursor.close()
 
 
+async def _connect_sqlite(
+    *args: Any,  # noqa: ANN401 - forwarded unchanged from SQLAlchemy to aiosqlite.connect()
+    **kwargs: Any,  # noqa: ANN401 - forwarded unchanged from SQLAlchemy to aiosqlite.connect()
+) -> aiosqlite.Connection:
+    """Open an aiosqlite connection; after a failed open, wait for its worker thread to stop.
+
+    aiosqlite 0.22 stops the worker after a failed connect without awaiting it. If the event
+    loop then closes first (``asyncio.run`` in the CLI), the worker's last callback raises
+    ``RuntimeError: Event loop is closed`` in its thread (omnilib/aiosqlite#394, §6.5).
+    """
+    # TODO(#21): drop this creator once an aiosqlite release includes omnilib/aiosqlite#397.
+    connection = aiosqlite.connect(*args, **kwargs)
+    # SQLAlchemy marks the worker as a daemon for its default creator; keep that behaviour.
+    worker = connection._thread  # private: aiosqlite exposes no public handle to the worker
+    worker.daemon = True
+    try:
+        return await connection
+    except sqlite3.Error:
+        # The failed connect has already queued the worker's stop; it exits promptly.
+        await asyncio.to_thread(worker.join)
+        raise
+
+
 def create_engine(settings: Settings) -> AsyncEngine:
     """Build the process-wide ``AsyncEngine`` for ``settings.database_url``.
 
@@ -43,7 +71,11 @@ def create_engine(settings: Settings) -> AsyncEngine:
     """
     url = settings.database_url
     if url.startswith("sqlite"):
-        engine = _create_async_engine(url, echo=settings.db_echo)
+        # `async_creator_fn` is how SQLAlchemy's aiosqlite adapter takes a custom connect
+        # function while still applying the URL's own connect arguments.
+        engine = _create_async_engine(
+            url, echo=settings.db_echo, connect_args={"async_creator_fn": _connect_sqlite}
+        )
         event.listen(engine.sync_engine, "connect", _set_sqlite_pragmas)
         return engine
     return _create_async_engine(

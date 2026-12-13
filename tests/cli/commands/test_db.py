@@ -94,8 +94,13 @@ def test_db_current_on_an_empty_database_prints_base(runner: CliRunner, database
 def test_db_upgrade_exits_8_when_the_database_is_unavailable(
     runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    missing = tmp_path / "missing" / "pulseops.db"
-    monkeypatch.setenv("PULSEOPS_DATABASE_URL", f"sqlite:///{missing.as_posix()}")
+    # The connect succeeds and the first write fails with OperationalError. A missing directory
+    # would fail the connect instead, whose aiosqlite cleanup used to race the loop (#21).
+    read_only = tmp_path / "read-only.db"
+    read_only.touch()
+    monkeypatch.setenv(
+        "PULSEOPS_DATABASE_URL", f"sqlite:///file:{read_only.as_posix()}?mode=ro&uri=true"
+    )
 
     result = runner.invoke(app, ["db", "upgrade"])
 
