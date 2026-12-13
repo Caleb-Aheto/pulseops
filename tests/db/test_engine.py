@@ -1,8 +1,13 @@
 """Tests for engine and session-factory construction (ARCHITECTURE §3, §6.5)."""
 
+import asyncio
+import threading
 from pathlib import Path
 
+import aiosqlite
+import pytest
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
@@ -71,3 +76,45 @@ async def test_session_factory_does_not_expire_objects_on_commit(
     # An expired attribute would need a lazy load here, which fails outside the greenlet.
     assert not inspect(monitor).expired_attributes
     assert monitor.name == "checkout"
+
+
+async def test_failed_sqlite_connect_waits_for_the_worker_thread_to_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A failed aiosqlite connect queues the worker's stop without awaiting it (#21). Hold the
+    # worker on a gate before that stop runs: the connect must not raise until it has stopped,
+    # otherwise a loop closed in the meantime gets the worker's last callback.
+    gate = threading.Event()
+    stop_queued = asyncio.Event()
+    workers: list[threading.Thread] = []
+    original_stop = aiosqlite.Connection.stop
+
+    def gated_stop(self: aiosqlite.Connection) -> asyncio.Future[object] | None:
+        workers.append(self._thread)
+        self._tx.put_nowait((None, gate.wait))
+        future = original_stop(self)
+        stop_queued.set()
+        return future
+
+    monkeypatch.setattr(aiosqlite.Connection, "stop", gated_stop)
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'missing' / 'pulseops.db').as_posix()}"
+    engine = create_engine(Settings(_env_file=None, database_url=url))
+
+    async def connect() -> None:
+        async with engine.connect():
+            pass  # never reached: the connect fails
+
+    try:
+        attempt = asyncio.create_task(connect())
+        await stop_queued.wait()
+
+        assert not attempt.done()  # still waiting for the gated worker
+
+        gate.set()
+        with pytest.raises(OperationalError, match="unable to open database file"):
+            await attempt
+        assert len(workers) == 1
+        assert not workers[0].is_alive()
+    finally:
+        gate.set()
+        await engine.dispose()

@@ -688,6 +688,9 @@ class AuditReport(Base):
   normalises `postgresql://` to `postgresql+asyncpg://` and `sqlite:///` to `sqlite+aiosqlite:///`.
 - SQLite: a `connect` event sets the pragmas in §3. Postgres: `pool_pre_ping=True`,
   `pool_size=5`, `max_overflow=10`.
+- SQLite connections are opened through a creator that, when a connect fails, waits for the
+  aiosqlite worker thread to stop before raising. Without it the worker can call back into an
+  event loop that `asyncio.run` has already closed (omnilib/aiosqlite#394).
 - `async_sessionmaker(engine, expire_on_commit=False)`. Each service call is one unit of work:
   `async with session_factory() as session, session.begin(): ...`.
 - `Base.metadata.create_all()` is used **only in tests**. Every runtime schema change goes through
