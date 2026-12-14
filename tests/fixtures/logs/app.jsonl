@@ -1,0 +1,192 @@
+{"ts": "2026-12-02T14:00:00", "status": 200, "method": "POST", "url": "https://shop.example/v1/login", "latency_ms": 416, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:00:03Z", "status": 200, "method": "POST", "path": "/v1/cart", "request_time": 0.354, "client_ip": "198.51.100.9", "bytes": 711}
+{"time": "2026-12-02T14:00:06Z", "status": 200, "method": "get", "path": "/v1/cart", "duration_ms": 514, "remote_addr": "198.51.100.9", "bytes": 7580}
+{"ts": "2026-12-02T14:00:09Z", "status": 403, "method": "POST", "path": "/v1/items?limit=10", "duration_ms": 245, "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:00:12Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/login", "remote_addr": "198.51.100.8", "bytes": 154}
+{"time": "2026-12-02T09:00:15-05:00", "status": 200, "method": "GET", "path": "/v1/cart", "latency_ms": 248, "client_ip": "198.51.100.7", "bytes": 610}
+{"ts": "2026-12-02T14:00:18Z", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:00:21", "status": 200, "method": "get", "path": "/v1/items/7", "duration_ms": 327, "client_ip": "198.51.100.7", "bytes": 2129}
+{"time": "2026-12-02T14:00:24Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/items?limit=10", "duration_ms": 28, "remote_addr": "198.51.100.7", "bytes": 2892}
+{"ts": "2026-12-02T14:00:27Z", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "duration_ms": 243, "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T09:00:30-05:00", "status": 200, "method": "get", "path": "/v1/login", "duration_ms": 138, "remote_addr": "198.51.100.8", "bytes": 5284}
+{"time": "2026-12-02T14:00:33Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "latency_ms": 303, "client_ip": "198.51.100.9", "bytes": 202}
+{"ts": "2026-12-02T14:00:36Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/items/7", "latency_ms": 300, "remote_addr": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:00:39Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "duration_ms": 351, "client_ip": "198.51.100.9", "bytes": 1412}
+{"time": "2026-12-02T14:00:42", "status": 200, "method": "get", "path": "/v1/items/7", "request_time": 0.018, "remote_addr": "198.51.100.8", "bytes": 4009}
+{"ts": "2026-12-02T09:00:45-05:00", "status": 200, "method": "get", "path": "/v1/items?limit=10", "request_time": 0.163, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:00:48Z", "status": 200, "method": "get", "url": "https://shop.example/v1/cart", "duration_ms": 497, "remote_addr": "198.51.100.9", "bytes": 968}
+
+{"time": "2026-12-02T14:00:51Z", "status": 200, "method": "POST", "path": "/v1/login", "request_time": 0.329, "client_ip": "198.51.100.9", "bytes": 6202}
+{"ts": "2026-12-02T14:00:54Z", "status": 200, "method": "GET", "path": "/v1/cart", "latency_ms": 511, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:00:57Z", "status": 200, "method": "GET", "path": "/v1/cart", "client_ip": "198.51.100.8", "bytes": 8994}
+{"time": "2026-12-02T09:01:00-05:00", "status": 200, "method": "GET", "url": "https://shop.example/v1/login", "latency_ms": 351, "remote_addr": "198.51.100.9", "bytes": 8410}
+{"ts": "2026-12-02T14:01:03", "status": 200, "method": "POST", "path": "/v1/cart", "request_time": 0.593, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:01:06Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "request_time": 0.125, "remote_addr": "198.51.100.9", "bytes": 8889}
+{"time": "2026-12-02T14:01:09Z", "status": 401, "method": "GET", "path": "/v1/login", "request_time": 0.131, "client_ip": "198.51.100.8", "bytes": 6524}
+{"ts": "2026-12-02T14:01:12Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/login", "latency_ms": 411, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T09:01:15-05:00", "status": 403, "method": "get", "path": "/v1/items/7", "duration_ms": 476, "client_ip": "198.51.100.7", "bytes": 3328}
+{"time": "2026-12-02T14:01:18Z", "status": 200, "method": "POST", "path": "/v1/items/7", "remote_addr": "198.51.100.9", "bytes": 2289}
+{"ts": "2026-12-02T14:01:21Z", "status": 200, "method": "POST", "path": "/v1/login", "client_ip": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:01:24", "status": 200, "method": "POST", "url": "https://shop.example/v1/items/7", "request_time": 0.179, "remote_addr": "198.51.100.7", "bytes": 7475}
+{"time": "2026-12-02T14:01:27Z", "status": 200, "method": "get", "path": "/v1/items/7", "duration_ms": 60, "client_ip": "198.51.100.9", "bytes": 3209}
+{"ts": "2026-12-02T09:01:30-05:00", "status": 403, "method": "GET", "path": "/v1/cart", "duration_ms": 200, "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:01:33Z", "status": 200, "method": "POST", "path": "/v1/login", "request_time": 0.415, "client_ip": "198.51.100.9", "bytes": 1042}
+{not json
+{"time": "2026-12-02T14:01:36Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/cart", "request_time": 0.049, "remote_addr": "198.51.100.7", "bytes": 6032}
+{"ts": "2026-12-02T14:01:39Z", "status": 200, "method": "GET", "path": "/v1/login", "request_time": 0.533, "client_ip": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:01:42Z", "status": 200, "method": "get", "path": "/v1/login", "latency_ms": 506, "remote_addr": "198.51.100.8", "bytes": 1621}
+{"time": "2026-12-02T14:01:45", "status": 200, "method": "POST", "path": "/v1/items/7", "duration_ms": 190, "client_ip": "198.51.100.8", "bytes": 3650}
+{"ts": "2026-12-02T14:01:48Z", "status": 200, "method": "get", "url": "https://shop.example/v1/cart", "latency_ms": 247, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:01:51Z", "status": 200, "method": "get", "path": "/v1/items/7", "request_time": 0.59, "client_ip": "198.51.100.7", "bytes": 7822}
+{"time": "2026-12-02T14:01:54Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "latency_ms": 488, "remote_addr": "198.51.100.9", "bytes": 2375}
+{"ts": "2026-12-02T14:01:57Z", "status": 200, "method": "GET", "path": "/v1/items/7", "request_time": 0.19, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T09:02:00-05:00", "status": 403, "method": "POST", "url": "https://shop.example/v1/items?limit=10", "duration_ms": 370, "remote_addr": "198.51.100.8", "bytes": 8682}
+{"time": "2026-12-02T14:02:03Z", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "client_ip": "198.51.100.7", "bytes": 6070}
+{"ts": "2026-12-02T14:02:06", "status": 200, "method": "GET", "path": "/v1/items/7", "latency_ms": 12, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:02:09Z", "status": 200, "method": "POST", "path": "/v1/items/7", "request_time": 0.16, "client_ip": "198.51.100.7", "bytes": 6619}
+{"time": "2026-12-02T14:02:12Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/items?limit=10", "remote_addr": "198.51.100.9", "bytes": 1297}
+{"ts": "2026-12-02T09:02:15-05:00", "status": 401, "method": "GET", "path": "/v1/cart", "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:02:18Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "latency_ms": 171, "remote_addr": "198.51.100.8", "bytes": 1266}
+{"time": "2026-12-02T14:02:21Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "duration_ms": 214, "client_ip": "198.51.100.8", "bytes": 2415}
+{"ts": "2026-12-02T14:02:24Z", "status": 401, "method": "get", "url": "https://shop.example/v1/login", "latency_ms": 384, "remote_addr": "198.51.100.9"}
+{"status": 200, "path": "/v1/cart"}
+{"timestamp": "2026-12-02T14:02:27", "status": 200, "method": "get", "path": "/v1/items?limit=10", "request_time": 0.151, "client_ip": "198.51.100.8", "bytes": 3200}
+{"time": "2026-12-02T09:02:30-05:00", "status": 200, "method": "POST", "path": "/v1/login", "latency_ms": 167, "remote_addr": "198.51.100.9", "bytes": 1457}
+{"ts": "2026-12-02T14:02:33Z", "status": 200, "method": "get", "path": "/v1/cart", "request_time": 0.213, "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:02:36Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/login", "duration_ms": 265, "remote_addr": "198.51.100.7", "bytes": 4039}
+{"time": "2026-12-02T14:02:39Z", "status": 200, "method": "GET", "path": "/v1/items/7", "client_ip": "198.51.100.9", "bytes": 6059}
+{"ts": "2026-12-02T14:02:42Z", "status": 200, "method": "get", "path": "/v1/items/7", "request_time": 0.407, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T09:02:45-05:00", "status": 200, "method": "get", "path": "/v1/login", "request_time": 0.087, "client_ip": "198.51.100.7", "bytes": 7125}
+{"time": "2026-12-02T14:02:48", "status": 401, "method": "get", "url": "https://shop.example/v1/cart", "duration_ms": 500, "remote_addr": "198.51.100.7", "bytes": 5193}
+{"ts": "2026-12-02T14:02:51Z", "status": 200, "method": "POST", "path": "/v1/cart", "request_time": 0.591, "client_ip": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:02:54Z", "status": 200, "method": "POST", "path": "/v1/login", "duration_ms": 341, "remote_addr": "198.51.100.7", "bytes": 6861}
+{"time": "2026-12-02T14:02:57Z", "status": 200, "method": "get", "path": "/v1/login", "request_time": 0.212, "client_ip": "198.51.100.9", "bytes": 7544}
+{"ts": "2026-12-02T09:03:00-05:00", "status": 200, "method": "get", "url": "https://shop.example/v1/cart", "latency_ms": 104, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:03:03Z", "status": 200, "method": "GET", "path": "/v1/login", "client_ip": "198.51.100.8", "bytes": 8002}
+{"time": "2026-12-02T14:03:06Z", "status": 200, "method": "GET", "path": "/v1/login", "request_time": 0.555, "remote_addr": "198.51.100.9", "bytes": 6534}
+{"ts": "2026-12-02T14:03:09", "status": 401, "method": "POST", "path": "/v1/items?limit=10", "latency_ms": 434, "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:03:12Z", "status": 200, "method": "POST", "url": "https://shop.example/v1/login", "latency_ms": 26, "remote_addr": "198.51.100.9", "bytes": 958}
+{"time": "2026-12-02T09:03:15-05:00", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "duration_ms": 175, "client_ip": "198.51.100.9", "bytes": 1817}
+{"ts": "2026-12-02T14:03:18Z", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "latency_ms": 565, "remote_addr": "198.51.100.7"}
+{"ts": "2026-12-02T14:03:00Z", "status": "200"}
+{"timestamp": "2026-12-02T14:03:21Z", "status": 200, "method": "GET", "path": "/v1/cart", "duration_ms": 540, "client_ip": "198.51.100.9", "bytes": 4071}
+{"time": "2026-12-02T14:03:24Z", "status": 401, "method": "GET", "url": "https://shop.example/v1/items/7", "duration_ms": 77, "remote_addr": "198.51.100.7", "bytes": 2808}
+{"ts": "2026-12-02T14:03:27Z", "status": 401, "method": "GET", "path": "/v1/login", "duration_ms": 44, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:03:30", "status": 200, "method": "GET", "path": "/v1/cart", "request_time": 0.413, "remote_addr": "198.51.100.7", "bytes": 1252}
+{"time": "2026-12-02T14:03:33Z", "status": 200, "method": "POST", "path": "/v1/items/7", "client_ip": "198.51.100.8", "bytes": 1183}
+{"ts": "2026-12-02T14:03:36Z", "status": 200, "method": "POST", "url": "https://shop.example/v1/items/7", "remote_addr": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:03:39Z", "status": 200, "method": "POST", "path": "/v1/items/7", "request_time": 0.506, "client_ip": "198.51.100.8", "bytes": 5249}
+{"time": "2026-12-02T14:03:42Z", "status": 403, "method": "GET", "path": "/v1/items?limit=10", "duration_ms": 303, "remote_addr": "198.51.100.7", "bytes": 2903}
+{"ts": "2026-12-02T09:03:45-05:00", "status": 200, "method": "GET", "path": "/v1/cart", "duration_ms": 175, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:03:48Z", "status": 200, "method": "POST", "url": "https://shop.example/v1/items/7", "remote_addr": "198.51.100.7", "bytes": 4324}
+{"time": "2026-12-02T14:03:51", "status": 200, "method": "GET", "path": "/v1/items/7", "request_time": 0.424, "client_ip": "198.51.100.7", "bytes": 6832}
+{"ts": "2026-12-02T14:03:54Z", "status": 200, "method": "POST", "path": "/v1/items/7", "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:03:57Z", "status": 200, "method": "get", "path": "/v1/login", "latency_ms": 294, "client_ip": "198.51.100.9", "bytes": 6635}
+{"time": "2026-12-02T09:04:00-05:00", "status": 401, "method": "get", "url": "https://shop.example/v1/login", "request_time": 0.479, "remote_addr": "198.51.100.8", "bytes": 8443}
+{"ts": "2026-12-02T14:04:03Z", "status": 200, "method": "POST", "path": "/v1/login", "latency_ms": 63, "client_ip": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:04:06Z", "status": 200, "method": "get", "path": "/v1/items/7", "remote_addr": "198.51.100.9", "bytes": 8772}
+{"time": "2026-12-02T14:04:09Z", "status": 200, "method": "GET", "path": "/v1/login", "client_ip": "198.51.100.8", "bytes": 2692}
+{"ts": "2026-12-02T14:04:12", "status": 200, "method": "get", "url": "https://shop.example/v1/login", "latency_ms": 20, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T09:04:15-05:00", "status": 200, "method": "POST", "path": "/v1/items/7", "request_time": 0.55, "client_ip": "198.51.100.7", "bytes": 3313}
+{"time": "2026-12-02T14:04:18Z", "status": 200, "method": "get", "path": "/v1/items/7", "duration_ms": 535, "remote_addr": "198.51.100.8", "bytes": 3855}
+{"ts": "2026-12-02T14:04:21Z", "status": 200, "method": "GET", "path": "/v1/items/7", "request_time": 0.17, "client_ip": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:04:24Z", "status": 200, "method": "get", "url": "https://shop.example/v1/cart", "remote_addr": "198.51.100.8", "bytes": 5301}
+{"time": "2026-12-02T14:04:27Z", "status": 200, "method": "GET", "path": "/v1/login", "client_ip": "198.51.100.7", "bytes": 8505}
+{"ts": "2026-12-02T09:04:30-05:00", "status": 200, "method": "get", "path": "/v1/items?limit=10", "duration_ms": 243, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:04:33", "status": 200, "method": "GET", "path": "/v1/cart", "request_time": 0.576, "client_ip": "198.51.100.7", "bytes": 7161}
+{"time": "2026-12-02T14:04:36Z", "status": 200, "method": "POST", "url": "https://shop.example/v1/cart", "duration_ms": 179, "remote_addr": "198.51.100.7", "bytes": 5499}
+{"ts": "2026-12-02T14:04:39Z", "status": 200, "method": "get", "path": "/v1/items?limit=10", "latency_ms": 187, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:04:42Z", "status": 200, "method": "get", "path": "/v1/login", "request_time": 0.461, "remote_addr": "198.51.100.9", "bytes": 7647}
+{"time": "2026-12-02T09:04:45-05:00", "status": 200, "method": "POST", "path": "/v1/login", "client_ip": "198.51.100.9", "bytes": 6986}
+{"ts": "2026-12-02T14:04:48Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/cart", "duration_ms": 129, "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:04:51Z", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "request_time": 0.036, "client_ip": "198.51.100.9", "bytes": 5192}
+{"time": "2026-12-02T14:04:54", "status": 200, "method": "GET", "path": "/v1/cart", "latency_ms": 178, "remote_addr": "198.51.100.8", "bytes": 7363}
+{"ts": "2026-12-02T14:04:57Z", "status": 200, "method": "GET", "path": "/v1/login", "request_time": 0.2, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T09:05:00-05:00", "status": 401, "method": "GET", "url": "https://shop.example/v1/cart", "latency_ms": 263, "remote_addr": "198.51.100.9", "bytes": 6082}
+{"time": "2026-12-02T14:05:03Z", "status": 403, "method": "POST", "path": "/v1/login", "latency_ms": 328, "client_ip": "198.51.100.7", "bytes": 2617}
+{"ts": "2026-12-02T14:05:06Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:05:09Z", "status": 200, "method": "POST", "path": "/v1/cart", "request_time": 0.2, "client_ip": "198.51.100.8", "bytes": 6696}
+{"time": "2026-12-02T14:05:12Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/login", "request_time": 0.414, "remote_addr": "198.51.100.8", "bytes": 7864}
+{"ts": "2026-12-02T14:05:15", "status": 403, "method": "POST", "path": "/v1/items/7", "latency_ms": 35, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:05:18Z", "status": 200, "method": "get", "path": "/v1/items/7", "request_time": 0.408, "remote_addr": "198.51.100.8", "bytes": 3198}
+{"time": "2026-12-02T14:05:21Z", "status": 200, "method": "get", "path": "/v1/login", "duration_ms": 274, "client_ip": "198.51.100.9", "bytes": 2629}
+{"ts": "2026-12-02T14:05:24Z", "status": 200, "method": "POST", "url": "https://shop.example/v1/cart", "duration_ms": 357, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:05:27Z", "status": 200, "method": "POST", "path": "/v1/login", "duration_ms": 197, "client_ip": "198.51.100.9", "bytes": 2568}
+{"time": "2026-12-02T09:05:30-05:00", "status": 200, "method": "get", "path": "/v1/items?limit=10", "request_time": 0.198, "remote_addr": "198.51.100.8", "bytes": 4847}
+{"ts": "2026-12-02T14:05:33Z", "status": 200, "method": "POST", "path": "/v1/login", "request_time": 0.067, "client_ip": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:05:36", "status": 200, "method": "get", "url": "https://shop.example/v1/login", "duration_ms": 99, "remote_addr": "198.51.100.7", "bytes": 6708}
+{"time": "2026-12-02T14:05:39Z", "status": 200, "method": "get", "path": "/v1/items?limit=10", "duration_ms": 335, "client_ip": "198.51.100.8", "bytes": 308}
+{"ts": "2026-12-02T14:05:42Z", "status": 200, "method": "GET", "path": "/v1/cart", "latency_ms": 63, "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T09:05:45-05:00", "status": 200, "method": "POST", "path": "/v1/login", "duration_ms": 177, "client_ip": "198.51.100.9", "bytes": 6734}
+{"time": "2026-12-02T14:05:48Z", "status": 200, "method": "get", "url": "https://shop.example/v1/cart", "request_time": 0.105, "remote_addr": "198.51.100.7", "bytes": 6286}
+{"ts": "2026-12-02T14:05:51Z", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "latency_ms": 526, "client_ip": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:05:54Z", "status": 200, "method": "get", "path": "/v1/login", "duration_ms": 329, "remote_addr": "198.51.100.9", "bytes": 1465}
+{"time": "2026-12-02T14:05:57", "status": 401, "method": "POST", "path": "/v1/login", "duration_ms": 11, "client_ip": "198.51.100.8", "bytes": 3505}
+{"ts": "2026-12-02T09:06:00-05:00", "status": 200, "method": "GET", "url": "https://shop.example/v1/items?limit=10", "request_time": 0.404, "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:06:03Z", "status": 200, "method": "get", "path": "/v1/items/7", "duration_ms": 267, "client_ip": "198.51.100.9", "bytes": 1067}
+{"time": "2026-12-02T14:06:06Z", "status": 200, "method": "GET", "path": "/v1/cart", "remote_addr": "198.51.100.9", "bytes": 7885}
+{"ts": "2026-12-02T14:06:09Z", "status": 403, "method": "get", "path": "/v1/items/7", "latency_ms": 306, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:06:12Z", "status": 200, "method": "POST", "url": "https://shop.example/v1/login", "remote_addr": "198.51.100.7", "bytes": 6548}
+{"time": "2026-12-02T09:06:15-05:00", "status": 200, "method": "get", "path": "/v1/items/7", "duration_ms": 388, "client_ip": "198.51.100.8", "bytes": 8582}
+{"ts": "2026-12-02T14:06:18", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "latency_ms": 552, "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:06:21Z", "status": 403, "method": "get", "path": "/v1/items/7", "request_time": 0.052, "client_ip": "198.51.100.7", "bytes": 2205}
+{"time": "2026-12-02T14:06:24Z", "status": 403, "method": "POST", "url": "https://shop.example/v1/items/7", "duration_ms": 472, "remote_addr": "198.51.100.7", "bytes": 4665}
+{"ts": "2026-12-02T14:06:27Z", "status": 200, "method": "GET", "path": "/v1/items/7", "request_time": 0.523, "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T09:06:30-05:00", "status": 200, "method": "GET", "path": "/v1/login", "request_time": 0.528, "remote_addr": "198.51.100.8", "bytes": 5051}
+{"time": "2026-12-02T14:06:33Z", "status": 403, "method": "GET", "path": "/v1/items?limit=10", "client_ip": "198.51.100.9", "bytes": 6883}
+{"ts": "2026-12-02T14:06:36Z", "status": 403, "method": "POST", "url": "https://shop.example/v1/items?limit=10", "duration_ms": 258, "remote_addr": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:06:39", "status": 200, "method": "get", "path": "/v1/items/7", "duration_ms": 450, "client_ip": "198.51.100.8", "bytes": 1987}
+{"time": "2026-12-02T14:06:42Z", "status": 200, "method": "GET", "path": "/v1/items/7", "duration_ms": 11, "remote_addr": "198.51.100.9", "bytes": 8457}
+{"ts": "2026-12-02T09:06:45-05:00", "status": 200, "method": "POST", "path": "/v1/cart", "request_time": 0.579, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:06:48Z", "status": 200, "method": "get", "url": "https://shop.example/v1/items?limit=10", "duration_ms": 509, "remote_addr": "198.51.100.9", "bytes": 813}
+{"time": "2026-12-02T14:06:51Z", "status": 200, "method": "get", "path": "/v1/cart", "duration_ms": 291, "client_ip": "198.51.100.9", "bytes": 92}
+{"ts": "2026-12-02T14:06:54Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "request_time": 0.066, "remote_addr": "198.51.100.7"}
+{"timestamp": "2026-12-02T14:06:57Z", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "request_time": 0.465, "client_ip": "198.51.100.7", "bytes": 1866}
+{"time": "2026-12-02T14:07:00", "status": 401, "method": "get", "url": "https://shop.example/v1/cart", "request_time": 0.586, "remote_addr": "198.51.100.9", "bytes": 7246}
+{"ts": "2026-12-02T14:07:03Z", "status": 200, "method": "GET", "path": "/v1/items/7", "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:07:06Z", "status": 200, "method": "GET", "path": "/v1/login", "remote_addr": "198.51.100.7", "bytes": 2224}
+{"time": "2026-12-02T14:07:09Z", "status": 200, "method": "GET", "path": "/v1/items?limit=10", "request_time": 0.581, "client_ip": "198.51.100.7", "bytes": 652}
+{"ts": "2026-12-02T14:07:12Z", "status": 403, "method": "GET", "url": "https://shop.example/v1/items/7", "request_time": 0.204, "remote_addr": "198.51.100.9"}
+{"timestamp": "2026-12-02T09:07:15-05:00", "status": 200, "method": "GET", "path": "/v1/cart", "duration_ms": 405, "client_ip": "198.51.100.7", "bytes": 2757}
+{"time": "2026-12-02T14:07:18Z", "status": 401, "method": "POST", "path": "/v1/cart", "latency_ms": 398, "remote_addr": "198.51.100.8", "bytes": 5632}
+{"ts": "2026-12-02T14:07:21", "status": 200, "method": "POST", "path": "/v1/items?limit=10", "duration_ms": 14, "client_ip": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:07:24Z", "status": 401, "method": "GET", "url": "https://shop.example/v1/login", "remote_addr": "198.51.100.7", "bytes": 5354}
+{"time": "2026-12-02T14:07:27Z", "status": 200, "method": "GET", "path": "/v1/cart", "client_ip": "198.51.100.8", "bytes": 7185}
+{"ts": "2026-12-02T09:07:30-05:00", "status": 200, "method": "get", "path": "/v1/items?limit=10", "duration_ms": 418, "remote_addr": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:07:33Z", "status": 200, "method": "get", "path": "/v1/login", "client_ip": "198.51.100.9", "bytes": 59}
+{"time": "2026-12-02T14:07:36Z", "status": 200, "method": "GET", "url": "https://shop.example/v1/items?limit=10", "duration_ms": 352, "remote_addr": "198.51.100.9", "bytes": 7393}
+{"ts": "2026-12-02T14:07:39Z", "status": 200, "method": "get", "path": "/v1/items?limit=10", "latency_ms": 434, "client_ip": "198.51.100.9"}
+{"timestamp": "2026-12-02T14:07:42", "status": 200, "method": "get", "path": "/v1/items/7", "duration_ms": 345, "remote_addr": "198.51.100.7", "bytes": 8866}
+{"time": "2026-12-02T09:07:45-05:00", "status": 200, "method": "get", "path": "/v1/login", "client_ip": "198.51.100.9", "bytes": 7796}
+{"ts": "2026-12-02T14:07:48Z", "status": 401, "method": "GET", "url": "https://shop.example/v1/items?limit=10", "remote_addr": "198.51.100.8"}
+{"timestamp": "2026-12-02T14:07:51Z", "status": 200, "method": "GET", "path": "/v1/login", "request_time": 0.595, "client_ip": "198.51.100.9", "bytes": 4010}
+{"time": "2026-12-02T14:07:54Z", "status": 200, "method": "GET", "path": "/v1/items/7", "remote_addr": "198.51.100.9", "bytes": 4343}
+{"ts": "2026-12-02T14:07:57Z", "status": 200, "method": "GET", "path": "/v1/login", "request_time": 0.33, "client_ip": "198.51.100.8"}
+{"ts": "2026-12-02T14:10:00+00:00", "status": 200, "path": "/v1/checkout", "latency_ms": 2500, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:02+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2501, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:04+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2502, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:06+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2503, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:08+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2504, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:10+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2505, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:12+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2506, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:14+00:00", "status": 200, "path": "/v1/checkout", "latency_ms": 2507, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:16+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2508, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:18+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2509, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:20+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2510, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:22+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2511, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:24+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2512, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:26+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2513, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:28+00:00", "status": 200, "path": "/v1/checkout", "latency_ms": 2514, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:30+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2515, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:32+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2516, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:34+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2517, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:36+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2518, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:38+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2519, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:40+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2520, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:42+00:00", "status": 200, "path": "/v1/checkout", "latency_ms": 2521, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:44+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2522, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:46+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2523, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:48+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2524, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:50+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2525, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:52+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2526, "client_ip": "198.51.100.9"}
+{"ts": "2026-12-02T14:10:54+00:00", "status": 503, "path": "/v1/checkout", "latency_ms": 2527, "client_ip": "198.51.100.9"}

@@ -1,0 +1,141 @@
+{
+  "findings": [
+    {
+      "detail": "24 of 188 requests (12.77%) returned 5xx; the threshold is 5.00%.",
+      "evidence": {
+        "error_rate_5xx": 0.1277,
+        "requests": 188,
+        "responses_5xx": 24,
+        "top_error_paths": [
+          {
+            "count": 24,
+            "path": "/v1/checkout"
+          }
+        ]
+      },
+      "rule_id": "AUD001",
+      "severity": "warning",
+      "title": "High 5xx rate"
+    },
+    {
+      "detail": "1 minute(s) had at least 20 5xx responses making up at least 50.00% of their requests.",
+      "evidence": {
+        "burst_minutes": 1,
+        "minutes": [
+          {
+            "minute": "2026-12-02T14:10:00+00:00",
+            "requests": 28,
+            "responses_5xx": 24
+          }
+        ]
+      },
+      "rule_id": "AUD002",
+      "severity": "critical",
+      "title": "5xx error burst"
+    },
+    {
+      "detail": "p95 latency is 2520 ms; the threshold is 1000 ms.",
+      "evidence": {
+        "max": 2527.0,
+        "p50": 354.0,
+        "p95": 2520.0,
+        "p99": 2526.0
+      },
+      "rule_id": "AUD003",
+      "severity": "warning",
+      "title": "Slow p95 latency"
+    },
+    {
+      "detail": "27 of 188 requests (14.36%) returned 401 or 403; the threshold is 10.00%.",
+      "evidence": {
+        "auth_failure_rate": 0.1436,
+        "requests": 188,
+        "responses_401": 14,
+        "responses_403": 13
+      },
+      "rule_id": "AUD006",
+      "severity": "warning",
+      "title": "Authentication failures"
+    },
+    {
+      "detail": "3 of 192 lines (1.56%) could not be parsed.",
+      "evidence": {
+        "lines_rejected": 3,
+        "lines_total": 192,
+        "reject_ratio": 0.0156
+      },
+      "rule_id": "AUD007",
+      "severity": "info",
+      "title": "Parse quality"
+    }
+  ],
+  "summary": {
+    "error_rate_5xx": 0.1277,
+    "latency_ms": {
+      "max": 2527.0,
+      "p50": 354.0,
+      "p95": 2520.0,
+      "p99": 2526.0
+    },
+    "peak_rpm": 28,
+    "rate_4xx": 0.1436,
+    "requests": 188,
+    "status_classes": {
+      "1xx": 0,
+      "2xx": 137,
+      "3xx": 0,
+      "4xx": 27,
+      "5xx": 24
+    },
+    "status_codes": {
+      "200": 137,
+      "401": 14,
+      "403": 13,
+      "503": 24
+    },
+    "top_clients": [
+      {
+        "client": "198.51.100.9",
+        "count": 91
+      },
+      {
+        "client": "198.51.100.7",
+        "count": 50
+      },
+      {
+        "client": "198.51.100.8",
+        "count": 47
+      }
+    ],
+    "top_error_paths": [
+      {
+        "count": 24,
+        "path": "/v1/checkout"
+      }
+    ],
+    "top_paths": [
+      {
+        "count": 47,
+        "path": "/v1/login"
+      },
+      {
+        "count": 39,
+        "path": "/v1/items"
+      },
+      {
+        "count": 39,
+        "path": "/v1/items/7"
+      },
+      {
+        "count": 35,
+        "path": "/v1/cart"
+      },
+      {
+        "count": 28,
+        "path": "/v1/checkout"
+      }
+    ],
+    "window_end": "2026-12-02T14:10:54+00:00",
+    "window_start": "2026-12-02T14:00:00+00:00"
+  }
+}

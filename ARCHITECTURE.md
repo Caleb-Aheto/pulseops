@@ -252,7 +252,7 @@ pulseops/
 │   │   │   └── nginx.py
 │   │   ├── aggregate.py              # single-pass bounded-memory Aggregator
 │   │   ├── rules.py                  # AUD001..AUD007 pure rule functions
-│   │   └── engine.py                 # run(lines, fmt) -> AuditOutcome
+│   │   └── engine.py                 # run(chunks, fmt, *, top_n, max_reject_ratio) -> AuditOutcome
 │   ├── worker/
 │   │   ├── scheduler.py              # build_scheduler(): job defaults, §8.4 job options, JobGuard
 │   │   ├── reconciler.py             # sync APScheduler jobs with enabled monitors
@@ -1041,6 +1041,16 @@ bytes stream ─► line splitter ─► parser (jsonl | nginx_combined) ─► 
   `status=failed` and `AuditRejectedError` is raised.
 - Raw lines are never persisted. Evidence holds aggregates only (paths, counts, client IPs, at
   most 10 per finding).
+- `run(chunks: Iterable[bytes], fmt, *, top_n, max_reject_ratio) -> AuditOutcome` returns
+  `log_format`, `source_sha256`, `source_bytes`, `lines_total`, `lines_parsed`, `lines_blank`,
+  `lines_rejected`, `window_start`/`window_end`, `summary`, `findings`, `max_severity` and
+  `rejected`. The engine **never raises** for the reject ratio: it sets `rejected=True` when the
+  ratio is strictly greater than `max_reject_ratio`, and the service raises
+  `AuditRejectedError`. The only domain error it raises is the 7-day span check (§12.3).
+- Lines split on `\n`. A trailing `\r` is dropped and a UTF-8 BOM on the first line is ignored.
+  A final line without a newline still counts. The 16 KiB limit applies to the line without its
+  line ending, and an oversized line is discarded while it streams, so memory stays bounded.
+  Every line counts in `lines_total`. A blank (whitespace-only) line counts there only.
 
 ### 12.2 Formats
 
@@ -1049,16 +1059,40 @@ bytes stream ─► line splitter ─► parser (jsonl | nginx_combined) ─► 
 | `jsonl` | `ts` \| `timestamp` \| `time` (ISO-8601; naive → UTC), `status` (int) | `method`, `path` \| `url` (query stripped), `latency_ms` \| `duration_ms`, `request_time` (seconds → ms), `client_ip` \| `remote_addr`, `bytes` |
 | `nginx_combined` | `$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"` | trailing `$request_time` (seconds → ms) |
 
+- Parsers return a `LogRecord` or a `ParseRejected(reason)`. The reason never contains the raw
+  line or field values.
+- `jsonl`: when several aliases are present, the first in the order listed wins. A `null` field
+  counts as absent. A field that is present but malformed rejects the line: a non-string
+  timestamp, `status` that is not an int in 100–599 (bools and strings are rejected), a
+  negative or non-finite latency, or a non-integer `bytes`. `method` is upper-cased. `url` may
+  be absolute, in which case only its path is kept.
+- `nginx_combined`: `$time_local` month names are parsed locale-independently. `-` for
+  `$remote_addr`, `$body_bytes_sent` or `$request_time` means absent. A `$request` that is not
+  `METHOD TARGET [PROTOCOL]` (nginx logs `"-"` or raw bytes for malformed requests) keeps the
+  line, with no method or path.
+- Latencies are floats in milliseconds, rounded to 3 dp after any seconds → ms conversion.
+
 ### 12.3 Aggregates (`summary`)
 
 `requests`, `status_classes` (`1xx`…`5xx`), `status_codes`, `error_rate_5xx`, `rate_4xx`,
 `top_paths`, `top_error_paths`, `top_clients` (each top-N, default 10), `latency_ms`
 (`p50`/`p95`/`p99`/`max` or `null`), `peak_rpm`, and `window_start`/`window_end`.
 
+- `status_classes` always has the five keys. `status_codes` is keyed by the code as a string,
+  in ascending order. `error_rate_5xx` and `rate_4xx` are ratios in 0–1, rounded to 4 dp, and
+  `0.0` when there are no requests.
+- `top_paths` and `top_error_paths` are `[{"path", "count"}]`, and `top_clients` is
+  `[{"client", "count"}]`. Each is sorted by count descending, then key ascending, and
+  `"__other__"` ranks like any key. `top_error_paths` counts 5xx responses only.
+- `latency_ms` is `{"p50", "p95", "p99", "max"}`, using nearest-rank percentiles as in §8.5, or
+  `null` when no record has a latency. `peak_rpm` is the busiest UTC minute.
+  `window_start`/`window_end` are the earliest and latest record timestamps, in ISO-8601 UTC.
+
 Memory bounds: distinct path and client keys are capped at 10 000 (overflow folds into
 `"__other__"`). Latency percentiles are exact up to 50 000 samples, then use a reservoir sample
-with a fixed seed (deterministic). Per-minute buckets are capped at 10 080 (7 days); larger spans
-are rejected with a `DomainValidationError`.
+with a fixed seed (deterministic). `max` stays exact. Per-minute buckets are capped at 10 080
+(7 days): a record that widens the span from the first to the last minute past that is rejected
+with a `DomainValidationError`.
 
 ### 12.4 Rules (`audit/rules.py`, v0.1 thresholds are module constants)
 
@@ -1074,6 +1108,18 @@ are rejected with a `DomainValidationError`.
 
 Finding shape: `{"rule_id", "severity", "title", "detail", "evidence": {...}}`. `max_severity` is
 the highest finding severity, or `none`.
+
+Every threshold is inclusive and compared as an exact fraction, so a value exactly at a
+threshold fires. Findings are listed in rule-ID order. Rule details:
+
+- **AUD002** emits one finding. Its evidence holds `burst_minutes` (the count) and the worst
+  10 `minutes`.
+- **AUD004** matches a path that starts with one of the listed prefixes, case-insensitively, so
+  `/.env.bak` matches and `/app/.env` does not.
+- **AUD005** emits one finding listing every qualifying client. It is a warning if any of them
+  has a 4xx ratio ≥ 50 %. The `"__other__"` bucket never qualifies.
+- **AUD007** still fires when the ratio is exactly `AUDIT_MAX_REJECT_RATIO`. Above that ratio the
+  run is rejected instead.
 
 ---
 
