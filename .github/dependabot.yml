@@ -1,4 +1,5 @@
-# Weekly dependency updates for Python (uv.lock + pyproject.toml) and GitHub Actions.
+# Weekly dependency updates for Python (uv.lock + pyproject.toml), container images
+# (Dockerfile, compose.yaml) and GitHub Actions.
 # Docs: https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
 
 version: 2
@@ -33,6 +34,45 @@ updates:
       # APScheduler 4.x is an API rewrite (ADR-3); adopt deliberately, not via Dependabot.
       - dependency-name: "apscheduler"
         update-types: ["version-update:semver-major"]
+
+  # Base images in the Dockerfile (uv builder, python runtime).
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Africa/Accra"
+    cooldown:
+      default-days: 3
+      semver-major-days: 14
+    open-pull-requests-limit: 5
+    commit-message:
+      # -> "build(deps): ..."
+      prefix: "build"
+      include: "scope"
+    ignore:
+      # The builder (uv ...-python3.12-...) and the runtime (python:3.12-...) must share one Python
+      # minor, or the venv's interpreter symlink breaks. Move both together, by hand.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # Service images in compose.yaml (postgres).
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Africa/Accra"
+    cooldown:
+      default-days: 3
+      semver-major-days: 14
+    open-pull-requests-limit: 5
+    commit-message:
+      # -> "build(deps): ..."
+      prefix: "build"
+      include: "scope"
 
   - package-ecosystem: "github-actions"
     directory: "/"
