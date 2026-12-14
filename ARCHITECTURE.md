@@ -141,12 +141,20 @@ against a set of deterministic rules.
 - Running two schedulers against one database causes duplicate probes. v0.1 does not guard
   against this beyond documenting it (ADR-2). Startup logs a `worker.started` event with host
   and PID to make duplicates visible.
-- **Containers** (`Dockerfile`, `compose.yaml`; verified in CI by #14): one image runs every
-  role. Compose starts `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then `serve`;
-  healthy when `/readyz` is 200) → `worker`. The api is published on `127.0.0.1:8000` only.
-  Containers run as uid 10001 with a read-only root filesystem, `cap_drop: [ALL]` and
-  `no-new-privileges`. Before scaling the api beyond one replica, move the migration step into
-  a separate one-shot job.
+- **Containers** (`Dockerfile`, `compose.yaml`): one image runs every role. Compose starts
+  `postgres` (healthy) → `api` (runs `pulseops db upgrade` once, then `serve`; healthy when
+  `/readyz` is 200) → `worker`. The api is published on `127.0.0.1:8000` only. Containers run
+  as `pulseops` (uid/gid 10001) with a read-only root filesystem, `cap_drop: [ALL]` and
+  `no-new-privileges`. The project is installed into the image's venv as a non-editable wheel,
+  which therefore ships the Alembic `env.py`, `script.py.mako` and every revision. Before
+  scaling the api beyond one replica, move the migration step into a separate one-shot job.
+- **CI** (`docker` job in `ci.yml`): builds the image (runtime image ≤ 300 MB), starts the
+  stack with only `POSTGRES_PASSWORD` and `PULSEOPS_API_TOKEN` on an empty volume, and smoke
+  tests health, auth, a scheduled probe of `http://api:8000/healthz` and graceful stops
+  (`docker compose stop` < 10 s). On SIGTERM the worker exits 0; the api exits 143 because
+  uvicorn re-raises the signal after its clean shutdown.
+- **Release** (`release.yml`): a `v*` tag publishes `ghcr.io/caleb-aheto/pulseops:<version>` and
+  `:latest` (linux/amd64) with OCI labels and provenance + SBOM attestations.
 - SQLite connections set `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`,
   `synchronous=NORMAL`, so the API and the worker can share one file on one host.
 
@@ -196,8 +204,10 @@ fails CI.
 ```text
 pulseops/
 ├── .github/
-│   ├── workflows/ci.yml              # ruff check, ruff format --check, pytest (SQLite + Postgres)
-│   ├── dependabot.yml                # weekly uv + github-actions updates
+│   ├── workflows/ci.yml              # ruff, pytest (SQLite + Postgres), image + Compose smoke test
+│   ├── workflows/release.yml         # v* tag → GHCR image with provenance + SBOM
+│   ├── scripts/docker-checks.sh      # image and Compose checks run by the CI docker job
+│   ├── dependabot.yml                # weekly uv, docker, docker-compose, github-actions updates
 │   ├── CODEOWNERS
 │   ├── ISSUE_TEMPLATE/               # bug_report.yml, feature_request.yml, config.yml
 │   └── pull_request_template.md
@@ -1210,7 +1220,8 @@ threshold fires. Findings are listed in rule-ID order. Rule details:
 - **SQL**: SQLAlchemy Core/ORM only. No string-built SQL apart from the static `text()` index
   predicates.
 - **Supply chain**: `uv.lock` is committed, CI uses `uv sync --locked`, and Dependabot runs weekly
-  for `uv` and GitHub Actions.
+  for `uv`, Docker base images, Compose service images and GitHub Actions. Released images carry
+  provenance and SBOM attestations. The runtime image has no `uv`, source tree, tests or `.env`.
 
 ---
 

@@ -48,6 +48,10 @@ an HTTP API, a CLI and a background worker.
     synchronously. `GET /api/v1/audit-reports` and `GET /api/v1/audit-reports/{id}`.
   - A contract test that keeps the OpenAPI routes equal to the ARCHITECTURE §10 table.
   - An "API quickstart" in the README.
+- **Container image** (#14): the Dockerfile and Compose stack verified end to end against the
+  real commands, a CI job that builds the image (≤ 300 MB) and smoke-tests the stack, weekly
+  Dependabot updates for base and service images, and a release workflow that publishes
+  `ghcr.io/caleb-aheto/pulseops` with provenance and SBOM attestations.
 
 [Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/Caleb-Aheto/pulseops/releases/tag/v0.1.0

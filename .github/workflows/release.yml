@@ -1,0 +1,116 @@
+# Container image release (#14).
+#
+#   v* tag push        → build and push ghcr.io/caleb-aheto/pulseops:<version> (and :latest for
+#                        non-prerelease versions), with OCI labels, provenance and an SBOM.
+#   workflow_dispatch  → the same build; push defaults to false (build-only dry run).
+#
+# Actions are pinned to commit SHAs (version in the trailing comment); Dependabot keeps both in
+# sync. linux/amd64 only for v0.1.
+
+name: Release image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the image to GHCR (false = build-only dry run)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/caleb-aheto/pulseops
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: Build and publish image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUSH: ${{ github.event_name == 'push' || inputs.push == true }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag matches the package version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [[ "${TAG#v}" != "$version" ]]; then
+            echo "::error::Tag ${TAG} does not match pyproject.toml version ${version}"
+            exit 1
+          fi
+
+      - name: Image metadata (tags and OCI labels)
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          # latest=auto adds :latest only for a non-prerelease semver tag.
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=branch
+          labels: |
+            org.opencontainers.image.title=pulseops
+            org.opencontainers.image.description=Self-hosted service telemetry, log audit and synthetic uptime engine
+            org.opencontainers.image.licenses=MIT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and push)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Image ($([[ "$PUSH" == true ]] && echo pushed || echo "dry run, not pushed"))"
+            echo
+            echo '```text'
+            echo "$TAGS"
+            echo "digest: ${DIGEST:-n/a}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

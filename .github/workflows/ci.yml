@@ -126,11 +126,72 @@ jobs:
       - name: pytest against PostgreSQL
         run: uv run pytest
 
+  # The image and the Compose stack, run against the real commands (#14).
+  # Checks live in .github/scripts/docker-checks.sh so they can be run locally too.
+  docker:
+    name: Docker image & Compose smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          tags: pulseops:local
+          load: true
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image checks (size budget, user, contents, bind guard)
+        run: .github/scripts/docker-checks.sh image pulseops:local
+
+      - name: Compose refuses a missing token
+        run: .github/scripts/docker-checks.sh config
+
+      - name: Write .env (only POSTGRES_PASSWORD and PULSEOPS_API_TOKEN)
+        run: |
+          umask 077
+          postgres_password="$(openssl rand -hex 24)"
+          api_token="$(openssl rand -hex 32)"
+          echo "::add-mask::${postgres_password}"
+          echo "::add-mask::${api_token}"
+          printf 'POSTGRES_PASSWORD=%s\nPULSEOPS_API_TOKEN=%s\n' "$postgres_password" "$api_token" > .env
+
+      - name: Start the stack (empty volume)
+        # The image is already loaded as pulseops:local, so Compose does not rebuild it.
+        run: docker compose up --detach --wait --wait-timeout 180
+
+      - name: Smoke test
+        run: |
+          set -a
+          . ./.env
+          set +a
+          .github/scripts/docker-checks.sh stack
+
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --no-color --timestamps
+
+      - name: Tear down
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
   # Single stable check name for branch protection ("CI / ci-ok").
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [lint, test, test-postgres]
+    needs: [lint, test, test-postgres, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
