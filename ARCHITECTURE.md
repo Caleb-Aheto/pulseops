@@ -241,6 +241,7 @@ pulseops/
 │   │   ├── incidents.py              # apply Decision, list, acknowledge
 │   │   ├── uptime.py                 # summarize(monitor_id, window)
 │   │   ├── audits.py                 # run_audit(stream, fmt, ...), list, get
+│   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
 │   │   └── retention.py              # prune probe_runs older than retention
 │   ├── probes/
 │   │   ├── result.py                 # ProbeSpec, ProbeResult (frozen dataclasses)
@@ -917,10 +918,15 @@ the probe outcome was not `success` (for scripting), `130` interrupted.
 ```
 
 - `RequestValidationError` (422) adds `"errors": [{"loc": [...], "msg": "...", "type": "..."}]`.
-- `429` sets a `Retry-After` header. `AuditRejectedError` adds `"report_id"`.
+- `429` sets a `Retry-After` header. `401` sets `WWW-Authenticate: Bearer`. `AuditRejectedError`
+  adds `"report_id"`.
+- Validation `errors` carry only `loc`, `msg` and `type`. The submitted input is never echoed (a
+  rejected URL may hold credentials).
 - An unhandled exception returns a generic 500 with `code="internal_error"` and the
   `request_id`. The traceback is logged and **never** returned.
-- Every response carries `X-Request-ID`, echoed from the request or generated.
+- Every response carries `X-Request-ID`, echoed from the request or generated. A supplied id is
+  echoed only if it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a new one, so
+  it cannot inject text into headers or logs.
 
 ### 9.3 Layer rules
 
@@ -1005,7 +1011,7 @@ It never calls the HTTP API.
 |---|---|
 | `pulseops version` | Print the version |
 | `pulseops db upgrade [--revision head]` / `db current` | Run Alembic programmatically |
-| `pulseops serve [--host] [--port] [--embedded-worker] [--insecure-no-auth]` | Run the API (uvicorn). Refuses a non-loopback `--host` without `PULSEOPS_API_TOKEN` unless `--insecure-no-auth` is given. |
+| `pulseops serve [--host] [--port] [--workers N] [--embedded-worker] [--insecure-no-auth]` | Run the API (uvicorn). Refuses (exit 78) a non-loopback `--host` without `PULSEOPS_API_TOKEN` unless `--insecure-no-auth` is given, and the embedded worker (flag or `PULSEOPS_EMBEDDED_WORKER`) with `--workers > 1` (§3). Only `localhost` and loopback IP literals count as loopback. |
 | `pulseops worker` | Run the scheduler until SIGINT/SIGTERM, with graceful shutdown (waits ≤ 10 s for running probes) |
 | `pulseops monitor add NAME URL [--interval] [--timeout] [--expect 200 --expect 204] [--keyword] [--method] ...` | Create |
 | `pulseops monitor list [--enabled/--disabled] [--status] [--limit 50] [--offset 0]` | Rich table, ordered by name (paging as in §10) |
@@ -1174,7 +1180,8 @@ threshold fires. Findings are listed in rule-ID order. Rule details:
   `probe.internal_error` (error_class, with traceback; §7.2 last row),
   `incident.opened|reopened|extended|resolved|acknowledged|conflict`,
   `audit.completed|failed|rejected`, `worker.started|stopped|reconciled|job_error`,
-  `retention.pruned`, `api.request` (method, path template, status, duration_ms, request_id).
+  `retention.pruned`, `api.request` (method, path template, status, duration_ms, request_id),
+  `api.internal_error` (error_class, method, path, request_id, with traceback; §9.2 unhandled).
 - Secrets (`api_token`, DB password) are never logged. The DB URL is logged with the password
   masked.
 

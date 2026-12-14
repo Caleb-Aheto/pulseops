@@ -267,6 +267,9 @@ def test_checker_flags_a_package_missing_from_the_table(tmp_path: Path):
         ("audit", "from pulseops.domain.stats import percentile\n", []),
         ("api", "from pulseops.db.engine import create_engine\n", []),
         ("api", "from pulseops.db import models\n", ["pulseops.db.models"]),
+        # `/readyz` reaches `db.migrate` through `services.health`, never directly.
+        ("api", "from pulseops.db import migrate\n", ["pulseops.db.migrate"]),
+        ("api", "from pulseops.services.health import check_readiness\n", []),
         ("api", "from pulseops.repositories import monitors\n", ["pulseops.repositories.monitors"]),
         ("api", "from pulseops.worker.runner import run_worker\n", []),
         ("api", "from pulseops.worker import reconciler\n", ["pulseops.worker.reconciler"]),
