@@ -156,7 +156,59 @@ def test_every_top_level_package_has_a_layer_rule():
     assert packages == set(LAYER_RULES)
 
 
+def _module_path(dotted: str) -> Path | None:
+    """The source file of a ``pulseops`` module, or ``None`` for a non-module name."""
+    base = SRC_ROOT.joinpath(*dotted.split("."))
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def transitive_imports(root: str) -> set[str]:
+    """Every name imported, directly or through other ``pulseops`` modules, from ``root``."""
+    seen: set[str] = set()
+    pending = [root]
+    names: set[str] = set()
+    while pending:
+        module = pending.pop()
+        path = _module_path(module)
+        if module in seen or path is None:
+            continue
+        seen.add(module)
+        for _, name in _imported_names(ast.parse(path.read_text(encoding="utf-8"))):
+            assert name is not None, f"relative import in {module}"
+            names.add(name)
+            if name.startswith(f"{ROOT_PACKAGE}."):
+                # `from a.b import c` may name a submodule `a.b.c` or an attribute of `a.b`.
+                pending.extend((name, name.rpartition(".")[0]))
+    return names
+
+
+def test_audit_engine_imports_nothing_from_db_httpx_or_services():
+    names = transitive_imports("pulseops.audit.engine")
+
+    assert "pulseops.audit.parsers.nginx" in names  # the walk follows pulseops imports
+    forbidden = [
+        name
+        for name in names
+        if name.partition(".")[0] in {"httpx", "sqlalchemy"}
+        or any(
+            _matches(name, f"{ROOT_PACKAGE}.{layer}")
+            for layer in ("db", "services", "repositories")
+        )
+    ]
+    assert forbidden == []
+
+
 # --------------------------------------------------------------------------- self-tests
+
+
+def test_transitive_walk_reaches_indirect_imports():
+    # services.uptime never imports pulseops.db itself: it reaches it through repositories.
+    names = transitive_imports("pulseops.services.uptime")
+
+    assert any(name.startswith("pulseops.db.") for name in names)
 
 
 def test_checker_flags_synthetic_violation(tmp_path: Path):
@@ -210,6 +262,9 @@ def test_checker_flags_a_package_missing_from_the_table(tmp_path: Path):
         ("services", "from pulseops.api import app\n", ["pulseops.api.app"]),
         ("worker", "import typer\nfrom pulseops.services import probing\n", ["typer"]),
         ("audit", "import httpx\n", ["httpx"]),
+        ("audit", "from pulseops.db import models\n", ["pulseops.db.models"]),
+        ("audit", "from pulseops.services import audits\n", ["pulseops.services.audits"]),
+        ("audit", "from pulseops.domain.stats import percentile\n", []),
         ("api", "from pulseops.db.engine import create_engine\n", []),
         ("api", "from pulseops.db import models\n", ["pulseops.db.models"]),
         ("api", "from pulseops.repositories import monitors\n", ["pulseops.repositories.monitors"]),
