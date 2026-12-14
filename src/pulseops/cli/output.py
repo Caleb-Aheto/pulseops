@@ -7,6 +7,8 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from pulseops.domain.enums import AuditStatus, Severity
+from pulseops.schemas.audits import AuditReportRead, AuditReportSummary, FindingRead
 from pulseops.schemas.common import Page
 from pulseops.schemas.incidents import IncidentRead
 from pulseops.schemas.monitors import MonitorDetail, MonitorRead
@@ -201,4 +203,94 @@ def print_incident(incident: IncidentRead) -> None:
     ]
     for field, value in rows:
         table.add_row(Text(field), Text(value))
+    console.print(table)
+
+
+# Rich styles for the audit enums (§12.4). Only these cells are coloured; text stays plain.
+_SEVERITY_STYLES: dict[Severity, str] = {
+    Severity.NONE: "dim",
+    Severity.INFO: "cyan",
+    Severity.WARNING: "yellow",
+    Severity.CRITICAL: "bold red",
+}
+_AUDIT_STATUS_STYLES: dict[AuditStatus, str] = {
+    AuditStatus.RUNNING: "yellow",
+    AuditStatus.COMPLETED: "green",
+    AuditStatus.FAILED: "red",
+}
+
+
+def _severity(severity: Severity) -> Text:
+    return Text(severity.value, style=_SEVERITY_STYLES[severity])
+
+
+def _lines(report: AuditReportSummary) -> str:
+    return f"{report.lines_parsed} parsed, {report.lines_rejected} rejected of {report.lines_total}"
+
+
+def print_audit_page(page: Page[AuditReportSummary]) -> None:
+    """Print a page of audit reports as a table, followed by the paging position.
+
+    The full ID stays on one line, since ``audit show`` takes it.
+    """
+    table = Table("ID", "Created", "Source", "Format", "Status", "Severity")
+    for column in (0, 1, 3, 4, 5):
+        table.columns[column].no_wrap = True
+    table.columns[2].overflow = "fold"
+    for report in page.items:
+        # `Text` cells: source names are user input and must not be parsed as markup.
+        table.add_row(
+            Text(str(report.id)),
+            Text(_seconds(report.created_at)),
+            Text(report.source_name),
+            Text(report.log_format.value),
+            Text(report.status.value, style=_AUDIT_STATUS_STYLES[report.status]),
+            _severity(report.max_severity),
+        )
+    console.print(table)
+    shown = len(page.items)
+    first = page.offset + 1 if shown else page.offset
+    print_message(f"Showing {first}-{page.offset + shown} of {page.total} audit reports.")
+
+
+def print_audit_report(report: AuditReportRead) -> None:
+    """Print a report's facts as a two-column table, then its findings coloured by severity."""
+    table = Table("Field", "Value", show_header=False)
+    rows: list[tuple[str, Text]] = [
+        ("ID", Text(str(report.id))),
+        ("Source", Text(report.source_name)),
+        ("Format", Text(report.log_format.value)),
+        ("Status", Text(report.status.value, style=_AUDIT_STATUS_STYLES[report.status])),
+        ("Monitor ID", Text(str(report.monitor_id) if report.monitor_id is not None else "-")),
+        ("Lines", Text(_lines(report))),
+        ("Size", Text(f"{report.source_bytes} bytes")),
+        ("SHA-256", Text(report.source_sha256 or "-")),
+        ("Window", Text(f"{_timestamp(report.window_start)} to {_timestamp(report.window_end)}")),
+        ("Max severity", _severity(report.max_severity)),
+        ("Created", Text(_timestamp(report.created_at))),
+        ("Completed", Text(_timestamp(report.completed_at))),
+    ]
+    if report.error_message is not None:
+        rows.append(("Error", Text(report.error_message)))
+    for field, value in rows:
+        table.add_row(Text(field), value)
+    console.print(table)
+    print_findings(report.findings)
+
+
+def print_findings(findings: list[FindingRead]) -> None:
+    """Print audit findings in rule-ID order, with each severity cell coloured."""
+    if not findings:
+        print_message("Findings: none.")
+        return
+    table = Table("Rule", "Severity", "Title", "Detail", title="Findings")
+    table.columns[0].no_wrap = True
+    table.columns[1].no_wrap = True
+    for finding in findings:
+        table.add_row(
+            Text(finding.rule_id),
+            _severity(finding.severity),
+            Text(finding.title),
+            Text(finding.detail),
+        )
     console.print(table)
