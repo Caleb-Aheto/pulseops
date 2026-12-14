@@ -43,9 +43,9 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "Africa/Accra"
+    # docker and docker-compose accept only default-days/include/exclude: no semver-*-days.
     cooldown:
       default-days: 3
-      semver-major-days: 14
     open-pull-requests-limit: 5
     commit-message:
       # -> "build(deps): ..."
@@ -67,7 +67,6 @@ updates:
       timezone: "Africa/Accra"
     cooldown:
       default-days: 3
-      semver-major-days: 14
     open-pull-requests-limit: 5
     commit-message:
       # -> "build(deps): ..."
