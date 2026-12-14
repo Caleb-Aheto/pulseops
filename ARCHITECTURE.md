@@ -1014,7 +1014,7 @@ It never calls the HTTP API.
 | `pulseops monitor pause NAME` / `resume NAME` / `remove NAME [--yes/-y]` | Lifecycle. `remove` asks for confirmation unless `--yes`. |
 | `pulseops monitor check NAME [--force]` | Manual probe. Exit 10 if the outcome is not success. |
 | `pulseops incident list [--open] [--monitor NAME]` / `incident show ID` / `incident ack ID` | Incidents |
-| `pulseops audit run PATH --format jsonl\|nginx_combined [--monitor NAME]` | Run an audit and print the findings table. Exit 7 if rejected. |
+| `pulseops audit run PATH --format jsonl\|nginx_combined [--monitor NAME]` | Run an audit and print the findings table, coloured by severity. Exit 7 if rejected, 5 if the file exceeds `AUDIT_MAX_UPLOAD_BYTES`, 3 for an unknown monitor. |
 | `pulseops audit list [--min-severity]` / `audit show ID` | Reports |
 
 The CLI addresses monitors by **name**. The API addresses them by **UUID**.
@@ -1039,6 +1039,18 @@ bytes stream ─► line splitter ─► parser (jsonl | nginx_combined) ─► 
   tests).
 - If `lines_rejected / max(lines_total, 1) > AUDIT_MAX_REJECT_RATIO`, the report is persisted with
   `status=failed` and `AuditRejectedError` is raised.
+- **Report lifecycle** (`AuditService.run_audit`): one unit of work commits a `running` report
+  (with `source_sha256=""` and `source_bytes=0` until the engine has read the source), the engine
+  runs in a thread, and a second unit of work records the result. The source is read in 64 KiB
+  chunks, and passing `max_bytes` raises `PayloadTooLargeError` mid-stream, before parsing
+  completes. Outcomes:
+  - `completed`: the counts, the window, `summary`, `findings` and `max_severity`.
+  - `failed` by rejection: the checksum, size and line counts, with no analysis (`summary={}`,
+    `findings=[]`, `max_severity=none`). The `error_message` names the report ID.
+  - `failed` by `PayloadTooLargeError` or the 7-day span check: only `error_message`.
+  An unknown `monitor_id` raises `monitor_not_found` before any report is written. A missing report
+  is `audit_report_not_found`. `source_name` keeps the text after the last `/` or `\` on every
+  platform, truncated to 255 characters.
 - Raw lines are never persisted. Evidence holds aggregates only (paths, counts, client IPs, at
   most 10 per finding).
 - `run(chunks: Iterable[bytes], fmt, *, top_n, max_reject_ratio) -> AuditOutcome` returns
