@@ -96,8 +96,17 @@ docker compose logs -f api worker
 docker compose down                      # add -v to also delete the Postgres volume
 ```
 
-The container setup becomes CI-verified in #14. Until then, treat the Compose stack as a
-preview.
+CI's `docker` job builds the image and smoke-tests the Compose stack. Run the same checks
+locally (needs `.env`):
+
+```bash
+docker build -t pulseops:local .
+.github/scripts/docker-checks.sh image pulseops:local
+.github/scripts/docker-checks.sh config
+docker compose up -d --wait
+set -a; . ./.env; set +a; .github/scripts/docker-checks.sh stack
+docker compose down -v
+```
 
 ## Reporting bugs and requesting features
 
