@@ -1,0 +1,2 @@
+# Audit fixtures are compared byte-for-byte (golden tests): never convert their line endings.
+tests/fixtures/logs/** -text

@@ -1,0 +1,205 @@
+{
+  "findings": [
+    {
+      "detail": "14 of 156 requests (8.97%) returned 5xx; the threshold is 5.00%.",
+      "evidence": {
+        "error_rate_5xx": 0.0897,
+        "requests": 156,
+        "responses_5xx": 14,
+        "top_error_paths": [
+          {
+            "count": 4,
+            "path": "/"
+          },
+          {
+            "count": 3,
+            "path": "/api/orders"
+          },
+          {
+            "count": 3,
+            "path": "/api/users/42"
+          },
+          {
+            "count": 3,
+            "path": "/health"
+          },
+          {
+            "count": 1,
+            "path": "/static/app.js"
+          }
+        ]
+      },
+      "rule_id": "AUD001",
+      "severity": "warning",
+      "title": "High 5xx rate"
+    },
+    {
+      "detail": "p95 latency is 1537 ms; the threshold is 1000 ms.",
+      "evidence": {
+        "max": 2232.0,
+        "p50": 180.0,
+        "p95": 1537.0,
+        "p99": 2228.0
+      },
+      "rule_id": "AUD003",
+      "severity": "warning",
+      "title": "Slow p95 latency"
+    },
+    {
+      "detail": "5 request(s) targeted sensitive paths.",
+      "evidence": {
+        "clients": [
+          {
+            "client": "203.0.113.66",
+            "count": 5
+          }
+        ],
+        "paths": [
+          {
+            "count": 2,
+            "path": "/.env"
+          },
+          {
+            "count": 1,
+            "path": "/.git/config"
+          },
+          {
+            "count": 1,
+            "path": "/phpmyadmin/index.php"
+          },
+          {
+            "count": 1,
+            "path": "/wp-login.php"
+          }
+        ],
+        "requests": 5
+      },
+      "rule_id": "AUD004",
+      "severity": "warning",
+      "title": "Sensitive path scan"
+    },
+    {
+      "detail": "2 of 159 lines (1.26%) could not be parsed.",
+      "evidence": {
+        "lines_rejected": 2,
+        "lines_total": 159,
+        "reject_ratio": 0.0126
+      },
+      "rule_id": "AUD007",
+      "severity": "info",
+      "title": "Parse quality"
+    }
+  ],
+  "summary": {
+    "error_rate_5xx": 0.0897,
+    "latency_ms": {
+      "max": 2232.0,
+      "p50": 180.0,
+      "p95": 1537.0,
+      "p99": 2228.0
+    },
+    "peak_rpm": 30,
+    "rate_4xx": 0.1218,
+    "requests": 156,
+    "status_classes": {
+      "1xx": 0,
+      "2xx": 123,
+      "3xx": 0,
+      "4xx": 19,
+      "5xx": 14
+    },
+    "status_codes": {
+      "200": 123,
+      "400": 1,
+      "401": 8,
+      "404": 10,
+      "500": 2,
+      "502": 3,
+      "503": 9
+    },
+    "top_clients": [
+      {
+        "client": "10.0.0.5",
+        "count": 43
+      },
+      {
+        "client": "172.16.4.9",
+        "count": 40
+      },
+      {
+        "client": "192.168.1.20",
+        "count": 36
+      },
+      {
+        "client": "10.0.0.6",
+        "count": 32
+      },
+      {
+        "client": "203.0.113.66",
+        "count": 5
+      }
+    ],
+    "top_error_paths": [
+      {
+        "count": 4,
+        "path": "/"
+      },
+      {
+        "count": 3,
+        "path": "/api/orders"
+      },
+      {
+        "count": 3,
+        "path": "/api/users/42"
+      },
+      {
+        "count": 3,
+        "path": "/health"
+      },
+      {
+        "count": 1,
+        "path": "/static/app.js"
+      }
+    ],
+    "top_paths": [
+      {
+        "count": 66,
+        "path": "/api/orders"
+      },
+      {
+        "count": 24,
+        "path": "/"
+      },
+      {
+        "count": 23,
+        "path": "/api/users/42"
+      },
+      {
+        "count": 20,
+        "path": "/static/app.js"
+      },
+      {
+        "count": 17,
+        "path": "/health"
+      },
+      {
+        "count": 2,
+        "path": "/.env"
+      },
+      {
+        "count": 1,
+        "path": "/.git/config"
+      },
+      {
+        "count": 1,
+        "path": "/phpmyadmin/index.php"
+      },
+      {
+        "count": 1,
+        "path": "/wp-login.php"
+      }
+    ],
+    "window_end": "2026-12-01T10:03:05+00:00",
+    "window_start": "2026-12-01T09:01:00+00:00"
+  }
+}
