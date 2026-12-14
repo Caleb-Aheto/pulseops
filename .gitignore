@@ -58,6 +58,8 @@ cover/
 
 # Django stuff:
 *.log
+# Audit engine test fixtures are log files by design (golden tests, ARCHITECTURE §12).
+!tests/fixtures/logs/*.log
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
