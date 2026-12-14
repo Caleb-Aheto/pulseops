@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, func, select
+from sqlalchemy import ColumnElement, CursorResult, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pulseops.db.models import ProbeRun
@@ -72,3 +72,39 @@ class ProbeRunRepository:
         )
         # A bulk DELETE always returns a cursor result, which carries the row count.
         return cast(CursorResult[Any], result).rowcount
+
+    async def list(
+        self,
+        monitor_id: uuid.UUID,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        outcome: ProbeOutcome | None = None,
+        trigger: ProbeTrigger | None = None,
+        limit: int,
+        offset: int,
+    ) -> tuple[Sequence[ProbeRun], int]:
+        """Return one page of the monitor's runs, newest first, and the total count.
+
+        ``since`` and ``until`` bound ``started_at`` as the half-open range ``[since, until)``.
+        """
+        filters: list[ColumnElement[bool]] = [ProbeRun.monitor_id == monitor_id]
+        if since is not None:
+            filters.append(ProbeRun.started_at >= since)
+        if until is not None:
+            filters.append(ProbeRun.started_at < until)
+        if outcome is not None:
+            filters.append(ProbeRun.outcome == outcome)
+        if trigger is not None:
+            filters.append(ProbeRun.trigger == trigger)
+        count = await self._session.execute(
+            select(func.count()).select_from(ProbeRun).where(*filters)
+        )
+        page = await self._session.execute(
+            select(ProbeRun)
+            .where(*filters)
+            .order_by(ProbeRun.started_at.desc(), ProbeRun.id)
+            .limit(limit)
+            .offset(offset)
+        )
+        return page.scalars().all(), count.scalar_one()

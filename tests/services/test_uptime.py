@@ -423,3 +423,70 @@ async def test_latest_runs_rejects_an_out_of_range_limit(
 async def test_latest_runs_of_an_unknown_monitor_raises_not_found(service: UptimeService):
     with pytest.raises(NotFoundError):
         await service.latest_runs(uuid.uuid4())
+
+
+# --- list_runs: probe history (§10 row 11) ----------------------------------------------------
+
+
+async def test_list_runs_returns_a_page_of_runs_newest_first(
+    service: UptimeService, session_factory: SessionFactory, monitor: Monitor
+):
+    await _seed(
+        session_factory,
+        _run(monitor, timedelta(minutes=2)),
+        _run(monitor, timedelta(minutes=1), trigger=ProbeTrigger.MANUAL),
+        _run(monitor, timedelta(0), outcome=ProbeOutcome.FAILURE),
+    )
+
+    page = await service.list_runs(monitor.id, limit=2)
+
+    assert (page.total, page.limit, page.offset) == (3, 2, 0)
+    assert [run.started_at for run in page.items] == [NOW, NOW - timedelta(minutes=1)]
+
+
+async def test_list_runs_applies_every_filter(
+    service: UptimeService, session_factory: SessionFactory, monitor: Monitor
+):
+    await _seed(
+        session_factory,
+        _run(monitor, timedelta(minutes=3), outcome=ProbeOutcome.FAILURE),
+        _run(monitor, timedelta(minutes=2), outcome=ProbeOutcome.FAILURE),
+        _run(monitor, timedelta(minutes=1), outcome=ProbeOutcome.SUCCESS),
+        _run(monitor, timedelta(0), outcome=ProbeOutcome.FAILURE, trigger=ProbeTrigger.MANUAL),
+    )
+
+    page = await service.list_runs(
+        monitor.id,
+        since=NOW - timedelta(minutes=2),
+        until=NOW + timedelta(minutes=1),
+        outcome=ProbeOutcome.FAILURE,
+        trigger=ProbeTrigger.SCHEDULED,
+    )
+
+    assert page.total == 1
+    assert page.items[0].started_at == NOW - timedelta(minutes=2)
+
+
+async def test_list_runs_of_an_unknown_monitor_raises_not_found(service: UptimeService):
+    with pytest.raises(NotFoundError) as exc_info:
+        await service.list_runs(uuid.uuid4())
+
+    assert exc_info.value.code == "monitor_not_found"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param({"limit": 0}, id="limit-too-small"),
+        pytest.param({"limit": 201}, id="limit-too-large"),
+        pytest.param({"offset": -1}, id="negative-offset"),
+        pytest.param({"since": datetime(2026, 1, 1)}, id="naive-since"),  # noqa: DTZ001 - the point
+        pytest.param({"until": datetime(2026, 1, 1)}, id="naive-until"),  # noqa: DTZ001 - the point
+        pytest.param({"since": NOW, "until": NOW - timedelta(seconds=1)}, id="since-after-until"),
+    ],
+)
+async def test_list_runs_rejects_invalid_arguments(
+    service: UptimeService, monitor: Monitor, arguments: dict[str, Any]
+):
+    with pytest.raises(DomainValidationError):
+        await service.list_runs(monitor.id, **arguments)
