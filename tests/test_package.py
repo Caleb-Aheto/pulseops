@@ -46,10 +46,12 @@ def _uv_executable() -> str:
     return uv
 
 
-@pytest.mark.slow  # Builds a real wheel with `uv build` (~1-3 s).
-def test_built_wheel_ships_py_typed_marker(tmp_path: Path):
+@pytest.fixture(scope="module")
+def wheel_names(tmp_path_factory: pytest.TempPathFactory) -> set[str]:
+    """Build the wheel once with ``uv build`` and return the paths it contains."""
+    out_dir = tmp_path_factory.mktemp("wheel")
     completed = subprocess.run(  # noqa: S603 - fixed argv; uv is the project's own build tool
-        [_uv_executable(), "build", "--wheel", "--offline", "--out-dir", str(tmp_path)],
+        [_uv_executable(), "build", "--wheel", "--offline", "--out-dir", str(out_dir)],
         cwd=PROJECT_ROOT,
         capture_output=True,
         text=True,
@@ -57,12 +59,30 @@ def test_built_wheel_ships_py_typed_marker(tmp_path: Path):
     )
     assert completed.returncode == 0, completed.stderr
 
-    wheels = list(tmp_path.glob("pulseops-*.whl"))
+    wheels = list(out_dir.glob("pulseops-*.whl"))
     assert len(wheels) == 1, wheels
     with zipfile.ZipFile(wheels[0]) as wheel:
-        names = set(wheel.namelist())
+        return set(wheel.namelist())
 
-    assert "pulseops/py.typed" in names
-    assert "pulseops/__init__.py" in names
-    assert "pulseops/__main__.py" in names
-    assert "pulseops/cli/main.py" in names
+
+@pytest.mark.slow  # Builds a real wheel with `uv build` (~1-3 s, once per module).
+def test_built_wheel_ships_py_typed_marker(wheel_names: set[str]):
+    assert "pulseops/py.typed" in wheel_names
+    assert "pulseops/__init__.py" in wheel_names
+    assert "pulseops/__main__.py" in wheel_names
+    assert "pulseops/cli/main.py" in wheel_names
+
+
+@pytest.mark.slow  # Shares the wheel built for the test above.
+def test_built_wheel_ships_alembic_environment_and_every_revision(wheel_names: set[str]):
+    # The container installs the wheel (non-editable), so `pulseops db upgrade` needs these (#14).
+    migrations = PROJECT_ROOT / "src" / "pulseops" / "db" / "migrations"
+    revisions = sorted(
+        f"pulseops/db/migrations/versions/{revision.name}"
+        for revision in (migrations / "versions").glob("*.py")
+    )
+
+    assert revisions, "expected at least one Alembic revision in the source tree"
+    assert "pulseops/db/migrations/env.py" in wheel_names
+    assert "pulseops/db/migrations/script.py.mako" in wheel_names
+    assert set(revisions) <= wheel_names, sorted(set(revisions) - wheel_names)
