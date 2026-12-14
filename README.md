@@ -29,7 +29,7 @@ One async service layer, three entry points: CLI, REST API, scheduler worker.</p
 </div>
 
 > [!IMPORTANT]
-> **Pre-alpha.** The engineering foundation (tooling, CI, container stack, architecture and a sequenced backlog) is merged. Application code lands issue by issue from [`BACKLOG.md`](BACKLOG.md). Every command below is tagged with the issue that enables it, e.g. `[#5]`.
+> **Alpha (v0.1.0).** Every issue in the v0.1.0 [`BACKLOG.md`](BACKLOG.md) is implemented: monitors, the HTTP prober, incidents, the worker, telemetry, the log audit engine, the HTTP API, the CLI and the CI-verified container image. Expect breaking changes before 1.0 (see [`CHANGELOG.md`](CHANGELOG.md)). Commands below are tagged with the issue that introduced them, e.g. `[#5]`.
 
 ---
 
