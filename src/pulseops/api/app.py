@@ -14,7 +14,7 @@ from pulseops import __version__
 from pulseops.api.deps import require_token
 from pulseops.api.errors import register_error_handlers
 from pulseops.api.middleware import RequestIdMiddleware
-from pulseops.api.routers import health, monitors
+from pulseops.api.routers import audits, health, incidents, monitors
 from pulseops.core.clock import Clock, SystemClock
 from pulseops.core.config import Settings, get_settings
 from pulseops.core.logging import configure_logging
@@ -26,7 +26,12 @@ TITLE: Final = "PulseOps"
 DESCRIPTION: Final = "Service telemetry, log audit and synthetic uptime engine."
 OPENAPI_TAGS: Final = [
     {"name": "health", "description": "Liveness and readiness probes. Always unauthenticated."},
-    {"name": "monitors", "description": "Monitor configuration, pause and resume."},
+    {
+        "name": "monitors",
+        "description": "Monitor configuration, pause and resume, manual probes and telemetry.",
+    },
+    {"name": "incidents", "description": "Incidents opened by failing monitors."},
+    {"name": "audits", "description": "Log audits: upload a log file and read its report."},
 ]
 
 
@@ -62,7 +67,8 @@ def create_app(settings: Settings, *, clock: Clock | None = None) -> FastAPI:
     app.add_middleware(RequestIdMiddleware)
     register_error_handlers(app)
     app.include_router(health.router)
-    app.include_router(monitors.router, prefix=API_PREFIX, dependencies=[Depends(require_token)])
+    for router in (monitors.router, incidents.router, audits.router):
+        app.include_router(router, prefix=API_PREFIX, dependencies=[Depends(require_token)])
     return app
 
 

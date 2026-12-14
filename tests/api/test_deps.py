@@ -1,4 +1,4 @@
-"""Tests for bearer-token auth on ``/api/v1/*`` (ARCHITECTURE §10, §15): the 401 of rows 3-9."""
+"""Tests for bearer-token auth on ``/api/v1/*`` (ARCHITECTURE §10, §15): the 401 of rows 3-18."""
 
 from collections.abc import AsyncIterator
 
@@ -12,7 +12,7 @@ from pulseops.core.config import Settings
 
 SOME_ID = "00000000-0000-4000-8000-000000000000"
 
-# Every authenticated route of rows 3-9 (§10).
+# Every authenticated route of rows 3-18 (§10).
 API_ROUTES = [
     ("GET", "/api/v1/monitors"),
     ("POST", "/api/v1/monitors"),
@@ -21,6 +21,15 @@ API_ROUTES = [
     ("DELETE", f"/api/v1/monitors/{SOME_ID}"),
     ("POST", f"/api/v1/monitors/{SOME_ID}/pause"),
     ("POST", f"/api/v1/monitors/{SOME_ID}/resume"),
+    ("POST", f"/api/v1/monitors/{SOME_ID}/probe"),
+    ("GET", f"/api/v1/monitors/{SOME_ID}/probe-runs"),
+    ("GET", f"/api/v1/monitors/{SOME_ID}/uptime"),
+    ("GET", "/api/v1/incidents"),
+    ("GET", f"/api/v1/incidents/{SOME_ID}"),
+    ("POST", f"/api/v1/incidents/{SOME_ID}/acknowledge"),
+    ("POST", "/api/v1/audit-reports"),
+    ("GET", "/api/v1/audit-reports"),
+    ("GET", f"/api/v1/audit-reports/{SOME_ID}"),
 ]
 
 
