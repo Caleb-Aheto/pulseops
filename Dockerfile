@@ -13,7 +13,7 @@
 # =============================================================================
 
 # ---------------------------------------------------------------------------- builder
-FROM ghcr.io/astral-sh/uv:0.13.14-python3.12-trixie-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.13.15-python3.12-trixie-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
