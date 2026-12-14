@@ -953,6 +953,10 @@ open.
 return `{"items": [...], "total": int, "limit": int, "offset": int}`. Ordering is fixed per
 endpoint (newest first unless stated).
 
+**Time filters** (row 11): `since` and `until` bound `started_at` as the half-open range
+`[since, until)` and must carry a timezone (`Z` or an offset). A naive timestamp, or `since`
+later than `until`, is a 422 `validation_error`.
+
 | # | Method | Path | Purpose | Request | Success | Errors |
 |---|---|---|---|---|---|---|
 | 1 | GET | `/healthz` | Liveness | n/a | `200 {"status":"ok"}` | n/a |
@@ -1038,8 +1042,12 @@ bytes stream ─► line splitter ─► parser (jsonl | nginx_combined) ─► 
 ```
 
 - The engine is **synchronous and pure** (`Iterable[bytes] → AuditOutcome`). `AuditService` runs
-  it through `asyncio.to_thread` and persists the result. The API streams the upload in 64 KiB
-  chunks to a `SpooledTemporaryFile` and aborts with 413 as soon as the size cap is exceeded.
+  it through `asyncio.to_thread` and persists the result. The API streams the upload to a
+  `SpooledTemporaryFile` and aborts with 413 as soon as the size cap is exceeded
+  (`api/uploads.py`): a `Content-Length` over the cap is refused before the body is read; otherwise
+  a byte counter on the ASGI `receive` stops the stream once the body passes the cap plus 64 KiB
+  of multipart framing, and the file part's exact size is checked after parsing. Nothing is
+  persisted for a 413. The service then reads the spooled file in 64 KiB chunks.
 - Lines decode as UTF-8 with `errors="replace"`. Lines over 16 KiB are rejected.
 - **Determinism**: the same bytes and format produce an identical `summary` and `findings` (golden
   tests).

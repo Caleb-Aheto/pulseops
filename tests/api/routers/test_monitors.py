@@ -1,13 +1,24 @@
-"""Tests for the monitor routes, ARCHITECTURE §10 rows 3-9: each success and each listed error.
+"""Tests for the monitor routes, ARCHITECTURE §10 rows 3-12: each success and each listed error.
 
 The 401 column of every row is covered in ``tests/api/test_deps.py``.
 """
 
 import uuid
+from datetime import datetime, timedelta
+from typing import Any
 
 import httpx
 import pytest
+import respx
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from tests.api.conftest import assert_problem
+from tests.conftest import FROZEN_START, FrozenClock
+
+from pulseops.core.config import Settings
+from pulseops.db.models import Incident, ProbeRun
+from pulseops.domain.enums import IncidentStatus, ProbeOutcome, ProbeTrigger
+
+type SessionFactory = async_sessionmaker[AsyncSession]
 
 MONITORS = "/api/v1/monitors"
 MISSING_ID = uuid.UUID("00000000-0000-4000-8000-000000000000")
@@ -270,5 +281,354 @@ async def test_pause_or_resume_an_unknown_monitor_returns_404(
     client: httpx.AsyncClient, action: str
 ):
     response = await client.post(f"{MONITORS}/{MISSING_ID}/{action}")
+
+    assert_problem(response, 404, "monitor_not_found")
+
+
+# --- shared seeding for rows 10-12 ---------------------------------------------------------
+
+
+def probe_url(name: str) -> str:
+    """The URL ``create`` gives the monitor called ``name``."""
+    return f"https://{name}.example.test/health"
+
+
+def run_at(
+    monitor_id: uuid.UUID,
+    started_at: datetime,
+    *,
+    outcome: ProbeOutcome = ProbeOutcome.SUCCESS,
+    trigger: ProbeTrigger = ProbeTrigger.SCHEDULED,
+    duration_ms: int = 100,
+) -> ProbeRun:
+    """A probe run of ``monitor_id`` that started at ``started_at``."""
+    return ProbeRun(
+        monitor_id=monitor_id,
+        trigger=trigger,
+        started_at=started_at,
+        finished_at=started_at + timedelta(milliseconds=duration_ms),
+        duration_ms=duration_ms,
+        outcome=outcome,
+        status_code=200 if outcome is ProbeOutcome.SUCCESS else 503,
+    )
+
+
+async def seed(session_factory: SessionFactory, *rows: ProbeRun | Incident) -> None:
+    """Insert ``rows`` straight into the app's database."""
+    async with session_factory() as session, session.begin():
+        session.add_all(rows)
+
+
+# --- row 10: POST /monitors/{id}/probe -----------------------------------------------------
+
+
+async def test_manual_probe_returns_201_with_a_manual_run(
+    client: httpx.AsyncClient, no_network: respx.MockRouter
+):
+    monitor = await create(client, "payments-api")
+    route = no_network.get(probe_url("payments-api")).mock(return_value=httpx.Response(200))
+
+    response = await client.post(f"{MONITORS}/{monitor['id']}/probe")
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["trigger"] == "manual"
+    assert body["outcome"] == "success"
+    assert body["monitor_id"] == monitor["id"]
+    assert body["status_code"] == 200
+    assert route.call_count == 1
+
+
+async def test_manual_probe_does_not_change_the_monitors_status(
+    client: httpx.AsyncClient, no_network: respx.MockRouter
+):
+    monitor = await create(client, "payments-api")
+    no_network.get(probe_url("payments-api")).mock(return_value=httpx.Response(503))
+
+    probe = await client.post(f"{MONITORS}/{monitor['id']}/probe")
+    after = await client.get(f"{MONITORS}/{monitor['id']}")
+
+    assert probe.json()["outcome"] == "failure"
+    assert after.json()["status"] == "unknown"
+    assert after.json()["consecutive_failures"] == 0
+
+
+async def test_manual_probe_is_allowed_while_paused(
+    client: httpx.AsyncClient, no_network: respx.MockRouter
+):
+    monitor = await create(client, "payments-api", enabled=False)
+    no_network.get(probe_url("payments-api")).mock(return_value=httpx.Response(200))
+
+    response = await client.post(f"{MONITORS}/{monitor['id']}/probe")
+
+    assert response.status_code == 201
+
+
+async def test_immediate_repeat_manual_probe_returns_429_with_integer_retry_after(
+    client: httpx.AsyncClient,
+    no_network: respx.MockRouter,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+):
+    monitor = await create(client, "payments-api")
+    route = no_network.get(probe_url("payments-api")).mock(return_value=httpx.Response(200))
+    await client.post(f"{MONITORS}/{monitor['id']}/probe")
+    frozen_clock.advance(10.5)
+
+    response = await client.post(f"{MONITORS}/{monitor['id']}/probe")
+
+    assert_problem(response, 429, "manual_probe_cooldown")
+    retry_after = response.headers["Retry-After"]
+    assert retry_after.isdigit()
+    # 30 s cooldown, 10.5 s elapsed: 19.5 s left, rounded up to whole seconds (§8.4).
+    assert int(retry_after) == settings.manual_probe_cooldown_seconds - 10
+    assert route.call_count == 1
+
+
+async def test_manual_probe_is_allowed_again_once_the_cooldown_has_passed(
+    client: httpx.AsyncClient,
+    no_network: respx.MockRouter,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+):
+    monitor = await create(client, "payments-api")
+    no_network.get(probe_url("payments-api")).mock(return_value=httpx.Response(200))
+    await client.post(f"{MONITORS}/{monitor['id']}/probe")
+    frozen_clock.advance(settings.manual_probe_cooldown_seconds)
+
+    response = await client.post(f"{MONITORS}/{monitor['id']}/probe")
+
+    assert response.status_code == 201
+
+
+async def test_manual_probe_of_an_unknown_monitor_returns_404(
+    client: httpx.AsyncClient, no_network: respx.MockRouter
+):
+    response = await client.post(f"{MONITORS}/{MISSING_ID}/probe")
+
+    assert_problem(response, 404, "monitor_not_found")
+
+
+# --- row 11: GET /monitors/{id}/probe-runs -------------------------------------------------
+
+
+@pytest.fixture
+async def history(
+    client: httpx.AsyncClient, session_factory: SessionFactory
+) -> tuple[str, list[datetime]]:
+    """A monitor with five runs a minute apart (newest at FROZEN_START) and another's run.
+
+    Outcomes oldest → newest: success, timeout (manual), failure, success, failure.
+    """
+    monitor = await create(client, "payments-api")
+    other = await create(client, "other")
+    monitor_id = uuid.UUID(str(monitor["id"]))
+    starts = [FROZEN_START - timedelta(minutes=m) for m in (4, 3, 2, 1, 0)]
+    await seed(
+        session_factory,
+        run_at(monitor_id, starts[0]),
+        run_at(monitor_id, starts[1], outcome=ProbeOutcome.TIMEOUT, trigger=ProbeTrigger.MANUAL),
+        run_at(monitor_id, starts[2], outcome=ProbeOutcome.FAILURE),
+        run_at(monitor_id, starts[3]),
+        run_at(monitor_id, starts[4], outcome=ProbeOutcome.FAILURE),
+        run_at(uuid.UUID(str(other["id"])), starts[4]),
+    )
+    return str(monitor["id"]), starts
+
+
+def started(body: dict[str, Any]) -> list[datetime]:
+    """The ``started_at`` of every run in a page body."""
+    return [datetime.fromisoformat(item["started_at"]) for item in body["items"]]
+
+
+async def test_probe_runs_are_newest_first_with_pagination_total(
+    client: httpx.AsyncClient, history: tuple[str, list[datetime]]
+):
+    monitor_id, starts = history
+
+    response = await client.get(
+        f"{MONITORS}/{monitor_id}/probe-runs", params={"limit": 2, "offset": 1}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["total"], body["limit"], body["offset"]) == (5, 2, 1)
+    assert started(body) == [starts[3], starts[2]]
+
+
+async def test_probe_runs_since_is_inclusive_and_until_exclusive(
+    client: httpx.AsyncClient, history: tuple[str, list[datetime]]
+):
+    monitor_id, starts = history
+
+    response = await client.get(
+        f"{MONITORS}/{monitor_id}/probe-runs",
+        params={"since": starts[1].isoformat(), "until": starts[3].isoformat()},
+    )
+
+    body = response.json()
+    assert body["total"] == 2
+    assert started(body) == [starts[2], starts[1]]
+
+
+async def test_probe_runs_filter_by_outcome(
+    client: httpx.AsyncClient, history: tuple[str, list[datetime]]
+):
+    monitor_id, starts = history
+
+    response = await client.get(
+        f"{MONITORS}/{monitor_id}/probe-runs", params={"outcome": "failure"}
+    )
+
+    body = response.json()
+    assert body["total"] == 2
+    assert started(body) == [starts[4], starts[2]]
+    assert {item["outcome"] for item in body["items"]} == {"failure"}
+
+
+async def test_probe_runs_filter_by_trigger(
+    client: httpx.AsyncClient, history: tuple[str, list[datetime]]
+):
+    monitor_id, starts = history
+
+    manual = await client.get(f"{MONITORS}/{monitor_id}/probe-runs", params={"trigger": "manual"})
+    scheduled = await client.get(
+        f"{MONITORS}/{monitor_id}/probe-runs", params={"trigger": "scheduled"}
+    )
+
+    assert manual.json()["total"] == 1
+    assert started(manual.json()) == [starts[1]]
+    assert scheduled.json()["total"] == 4
+
+
+async def test_probe_runs_combine_filters_and_total_counts_all_matches(
+    client: httpx.AsyncClient, history: tuple[str, list[datetime]]
+):
+    monitor_id, starts = history
+
+    response = await client.get(
+        f"{MONITORS}/{monitor_id}/probe-runs",
+        params={
+            "since": starts[0].isoformat(),
+            "outcome": "success",
+            "trigger": "scheduled",
+            "limit": 1,
+        },
+    )
+
+    body = response.json()
+    assert body["total"] == 2
+    assert started(body) == [starts[3]]
+
+
+async def test_probe_runs_of_an_unknown_monitor_return_404(client: httpx.AsyncClient):
+    response = await client.get(f"{MONITORS}/{MISSING_ID}/probe-runs")
+
+    assert_problem(response, 404, "monitor_not_found")
+
+
+@pytest.mark.parametrize(
+    ("params", "field"),
+    [
+        ({"outcome": "sideways"}, "outcome"),
+        ({"trigger": "cron"}, "trigger"),
+        ({"since": "yesterday"}, "since"),
+        ({"until": "2026-01-01T00:00:00"}, "until"),  # naive: a timezone is required
+        ({"limit": 0}, "limit"),
+        ({"limit": 201}, "limit"),
+        ({"offset": -1}, "offset"),
+    ],
+)
+async def test_probe_runs_with_an_invalid_query_return_422(
+    client: httpx.AsyncClient,
+    history: tuple[str, list[datetime]],
+    params: dict[str, object],
+    field: str,
+):
+    monitor_id, _ = history
+
+    response = await client.get(f"{MONITORS}/{monitor_id}/probe-runs", params=params)
+
+    body = assert_problem(response, 422, "validation_error")
+    [issue] = body["errors"]
+    assert issue["loc"] == ["query", field]
+
+
+async def test_probe_runs_with_since_after_until_return_422(
+    client: httpx.AsyncClient, history: tuple[str, list[datetime]]
+):
+    monitor_id, starts = history
+
+    response = await client.get(
+        f"{MONITORS}/{monitor_id}/probe-runs",
+        params={"since": starts[2].isoformat(), "until": starts[1].isoformat()},
+    )
+
+    assert_problem(response, 422, "validation_error")
+
+
+# --- row 12: GET /monitors/{id}/uptime -----------------------------------------------------
+
+
+async def test_uptime_defaults_to_the_24h_window(
+    client: httpx.AsyncClient, session_factory: SessionFactory
+):
+    monitor = await create(client, "payments-api")
+    monitor_id = uuid.UUID(str(monitor["id"]))
+    await seed(
+        session_factory,
+        run_at(monitor_id, FROZEN_START - timedelta(hours=2), duration_ms=100),
+        run_at(monitor_id, FROZEN_START - timedelta(hours=1), duration_ms=300),
+        run_at(monitor_id, FROZEN_START, outcome=ProbeOutcome.FAILURE),
+        run_at(monitor_id, FROZEN_START, trigger=ProbeTrigger.MANUAL),  # never counted
+        run_at(monitor_id, FROZEN_START - timedelta(days=2)),  # outside the window
+        Incident(
+            monitor_id=monitor_id,
+            title="payments-api is down: 503",
+            status=IncidentStatus.RESOLVED,
+            opened_at=FROZEN_START - timedelta(minutes=30),
+            resolved_at=FROZEN_START - timedelta(minutes=20),
+        ),
+    )
+
+    response = await client.get(f"{MONITORS}/{monitor['id']}/uptime")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["window"] == "24h"
+    assert body["monitor_id"] == monitor["id"]
+    assert datetime.fromisoformat(body["end"]) == FROZEN_START
+    assert datetime.fromisoformat(body["start"]) == FROZEN_START - timedelta(hours=24)
+    assert (body["total_probes"], body["successful_probes"]) == (3, 2)
+    assert body["uptime_pct"] == 66.667
+    assert body["latency_ms"] == {"p50": 100, "p95": 300, "p99": 300}
+    assert (body["incident_count"], body["downtime_seconds"]) == (1, 600.0)
+
+
+@pytest.mark.parametrize(("window", "hours"), [("1h", 1), ("24h", 24), ("7d", 168), ("30d", 720)])
+async def test_uptime_accepts_every_window(client: httpx.AsyncClient, window: str, hours: int):
+    monitor = await create(client, "payments-api")
+
+    response = await client.get(f"{MONITORS}/{monitor['id']}/uptime", params={"window": window})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["window"] == window
+    assert datetime.fromisoformat(body["start"]) == FROZEN_START - timedelta(hours=hours)
+    assert (body["total_probes"], body["uptime_pct"], body["latency_ms"]) == (0, None, None)
+
+
+async def test_uptime_with_an_invalid_window_returns_422(client: httpx.AsyncClient):
+    monitor = await create(client, "payments-api")
+
+    response = await client.get(f"{MONITORS}/{monitor['id']}/uptime", params={"window": "2w"})
+
+    body = assert_problem(response, 422, "validation_error")
+    [issue] = body["errors"]
+    assert issue["loc"] == ["query", "window"]
+
+
+async def test_uptime_of_an_unknown_monitor_returns_404(client: httpx.AsyncClient):
+    response = await client.get(f"{MONITORS}/{MISSING_ID}/uptime")
 
     assert_problem(response, 404, "monitor_not_found")

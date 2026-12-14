@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-14
+
+The first release: a self-hosted service telemetry, log audit and synthetic uptime engine with
+an HTTP API, a CLI and a background worker.
+
+### Added
+
+- **Package and CLI skeleton** (#2): the `pulseops` command with `--version`, `--verbose` and
+  `version`, `python -m pulseops`, the `py.typed` marker and an import-layer architecture test.
+- **Core** (#3): `PULSEOPS_*` settings, the error hierarchy with stable codes, HTTP statuses and
+  CLI exit codes, an injectable UTC clock, and structured logging (rich in dev, JSON in prod).
+- **Database layer** (#4): async SQLAlchemy models for monitors, probe runs, incidents and audit
+  reports on SQLite or PostgreSQL, the Alembic baseline, and `pulseops db upgrade|current`.
+- **Monitor management** (#5): validated monitor schemas, repository, service and the
+  `pulseops monitor` command group.
+- **HTTP prober** (#6): `HttpProber` with outcome classification (success, failure, timeout,
+  error), a per-probe deadline, keyword checks and bounded retries with backoff.
+- **Incident pipeline** (#7): the pure incident state machine with failure and recovery
+  thresholds and a reopen cooldown, the transactional probe pipeline, rate-limited manual probes
+  that never change monitor state, and `pulseops incident list|show|ack`.
+- **Scheduler worker** (#8): `pulseops worker` with job reconciliation, bounded probe
+  concurrency, graceful shutdown on SIGINT/SIGTERM and daily retention of probe history.
+- **Uptime telemetry** (#9): uptime percentage, p50/p95/p99 latency, incident count and downtime
+  over `1h`, `24h`, `7d` and `30d` windows, in at most three SQL statements.
+- **Log audit engine** (#10): streaming `jsonl` and `nginx_combined` parsers, a bounded-memory
+  aggregator and rules AUD001-AUD007, deterministic for a given input.
+- **Audit service** (#11): persisted audit reports, a size cap and reject-ratio check, and
+  `pulseops audit run|list|show`.
+- **API foundation** (#12): the FastAPI app with bearer-token auth, request ids, RFC 9457
+  problem+json errors, `/healthz`, `/readyz`, the monitor endpoints and `pulseops serve`.
+- **Probe, telemetry, incident and audit endpoints** (#13):
+  - `POST /api/v1/monitors/{id}/probe`: a manual probe, `429` with `Retry-After` in cooldown.
+  - `GET /api/v1/monitors/{id}/probe-runs`: history filtered by `since`, `until`, `outcome` and
+    `trigger`, with pagination.
+  - `GET /api/v1/monitors/{id}/uptime`: the telemetry summary for a window.
+  - `GET /api/v1/incidents`, `GET /api/v1/incidents/{id}` and
+    `POST /api/v1/incidents/{id}/acknowledge`.
+  - `POST /api/v1/audit-reports`: a streamed multipart upload with an early `413`, audited
+    synchronously. `GET /api/v1/audit-reports` and `GET /api/v1/audit-reports/{id}`.
+  - A contract test that keeps the OpenAPI routes equal to the ARCHITECTURE §10 table.
+  - An "API quickstart" in the README.
+
+[Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Caleb-Aheto/pulseops/releases/tag/v0.1.0

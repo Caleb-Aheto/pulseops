@@ -6,6 +6,7 @@ the session *factory*, never a shared session.
 """
 
 import secrets
+from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -15,7 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from pulseops.core.clock import Clock
 from pulseops.core.config import Settings
 from pulseops.core.errors import AuthenticationError
+from pulseops.services.audits import AuditService
+from pulseops.services.incidents import IncidentService
 from pulseops.services.monitors import MonitorService
+from pulseops.services.probing import ProbeService, open_probe_service
+from pulseops.services.uptime import UptimeService
 
 
 def get_settings(request: Request) -> Settings:
@@ -53,7 +58,36 @@ def get_monitor_service(session_factory: SessionDep, clock: ClockDep) -> Monitor
     return MonitorService(session_factory, clock)
 
 
+async def get_probe_service(
+    session_factory: SessionDep, settings: SettingsDep, clock: ClockDep
+) -> AsyncIterator[ProbeService]:
+    """A ``ProbeService`` with its own probe HTTP clients, closed after the response."""
+    async with open_probe_service(session_factory, settings, clock) as service:
+        yield service
+
+
+def get_uptime_service(session_factory: SessionDep, clock: ClockDep) -> UptimeService:
+    """An ``UptimeService`` on the app's session factory and clock."""
+    return UptimeService(session_factory, clock)
+
+
+def get_incident_service(session_factory: SessionDep, clock: ClockDep) -> IncidentService:
+    """An ``IncidentService`` on the app's session factory and clock."""
+    return IncidentService(session_factory, clock)
+
+
+def get_audit_service(
+    session_factory: SessionDep, clock: ClockDep, settings: SettingsDep
+) -> AuditService:
+    """An ``AuditService`` on the app's session factory, clock and audit settings."""
+    return AuditService(session_factory, clock, settings)
+
+
 type MonitorServiceDep = Annotated[MonitorService, Depends(get_monitor_service)]
+type ProbeServiceDep = Annotated[ProbeService, Depends(get_probe_service)]
+type UptimeServiceDep = Annotated[UptimeService, Depends(get_uptime_service)]
+type IncidentServiceDep = Annotated[IncidentService, Depends(get_incident_service)]
+type AuditServiceDep = Annotated[AuditService, Depends(get_audit_service)]
 
 # `auto_error=False`: a missing or malformed header reaches `require_token`, which raises the
 # §9.1 `AuthenticationError` (401 problem+json) instead of FastAPI's own error body.

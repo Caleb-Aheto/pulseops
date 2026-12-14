@@ -1,4 +1,4 @@
-"""Uptime and latency telemetry for one monitor (ARCHITECTURE §8.5, §10 row 12, §11).
+"""Uptime and latency telemetry for one monitor (ARCHITECTURE §8.5, §10 rows 11-12, §11).
 
 Read-only. ``summarize`` issues a bounded number of SQL statements whatever the volume of
 history: the monitor lookup, the window's scheduled runs and the overlapping incidents.
@@ -6,6 +6,7 @@ Percentiles are computed in Python for portability across SQLite and PostgreSQL.
 """
 
 import uuid
+from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -22,7 +23,7 @@ from pulseops.domain.stats import (
 from pulseops.repositories.incidents import IncidentRepository
 from pulseops.repositories.monitors import MonitorRepository
 from pulseops.repositories.probe_runs import ProbeRunRepository
-from pulseops.schemas.common import MAX_PAGE_LIMIT
+from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 from pulseops.schemas.probes import LatencyPercentiles, ProbeRunRead, UptimeRead
 from pulseops.services.unit_of_work import unit_of_work
 
@@ -93,6 +94,45 @@ class UptimeService:
                 raise _not_found(monitor_id)
             runs = await ProbeRunRepository(session).latest(monitor_id, limit)
             return [ProbeRunRead.model_validate(run) for run in runs]
+
+    async def list_runs(
+        self,
+        monitor_id: uuid.UUID,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        outcome: ProbeOutcome | None = None,
+        trigger: ProbeTrigger | None = None,
+        limit: int = DEFAULT_PAGE_LIMIT,
+        offset: int = 0,
+    ) -> Page[ProbeRunRead]:
+        """One page of the monitor's probe history, newest ``started_at`` first (§10 row 11).
+
+        ``since`` (inclusive) and ``until`` (exclusive) must be timezone-aware, with
+        ``since ≤ until``. ``outcome`` and ``trigger`` filter on equality.
+        """
+        if not 1 <= limit <= MAX_PAGE_LIMIT:
+            raise DomainValidationError(f"limit must be between 1 and {MAX_PAGE_LIMIT}.")
+        if offset < 0:
+            raise DomainValidationError("offset must be zero or greater.")
+        if any(bound is not None and bound.utcoffset() is None for bound in (since, until)):
+            raise DomainValidationError("since and until must include a timezone.")
+        if since is not None and until is not None and since > until:
+            raise DomainValidationError("since must not be later than until.")
+        async with unit_of_work(self._session_factory) as session:
+            if await MonitorRepository(session).get(monitor_id) is None:
+                raise _not_found(monitor_id)
+            runs, total = await ProbeRunRepository(session).list(
+                monitor_id,
+                since=since,
+                until=until,
+                outcome=outcome,
+                trigger=trigger,
+                limit=limit,
+                offset=offset,
+            )
+            items = [ProbeRunRead.model_validate(run) for run in runs]
+        return Page[ProbeRunRead](items=items, total=total, limit=limit, offset=offset)
 
 
 def _latency(latencies: list[int]) -> LatencyPercentiles | None:

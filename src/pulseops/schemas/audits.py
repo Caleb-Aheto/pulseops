@@ -1,4 +1,4 @@
-"""Audit report response models (ARCHITECTURE §10 rows 16-18, §12)."""
+"""Audit upload and report models (ARCHITECTURE §10 rows 16-18, §12)."""
 
 import uuid
 from datetime import datetime
@@ -7,6 +7,15 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from pulseops.domain.enums import AuditStatus, LogFormat, Severity
+
+
+class AuditUploadForm(BaseModel):
+    """The non-file fields of the multipart audit upload (§10 row 16)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    log_format: LogFormat
+    monitor_id: uuid.UUID | None = None
 
 
 class FindingRead(BaseModel):

@@ -147,3 +147,59 @@ async def test_outcomes_between_is_half_open_and_filters_monitor_and_trigger(
         ]
     )
     assert all(isinstance(outcome, ProbeOutcome) for outcome, _ in rows)
+
+
+# --- list: probe history with filters (§10 row 11) --------------------------------------------
+
+
+async def _history(session: AsyncSession) -> tuple[Monitor, list[ProbeRun]]:
+    """Four runs of one monitor a minute apart (oldest first) and one run of another monitor."""
+    monitor = await _monitor(session)
+    other = await _monitor(session, "other")
+    runs = [
+        _run(monitor, ProbeTrigger.SCHEDULED, NOW - timedelta(minutes=3)),
+        _run(monitor, ProbeTrigger.MANUAL, NOW - timedelta(minutes=2)),
+        _run(monitor, ProbeTrigger.SCHEDULED, NOW - timedelta(minutes=1)),
+        _run(monitor, ProbeTrigger.SCHEDULED, NOW),
+    ]
+    runs[2].outcome = ProbeOutcome.TIMEOUT
+    session.add_all([*runs, _run(other, ProbeTrigger.SCHEDULED, NOW)])
+    await session.flush()
+    return monitor, runs
+
+
+async def test_list_returns_the_monitors_runs_newest_first_with_the_total(session: AsyncSession):
+    monitor, runs = await _history(session)
+
+    page, total = await ProbeRunRepository(session).list(monitor.id, limit=2, offset=1)
+
+    assert total == 4
+    assert list(page) == [runs[2], runs[1]]
+
+
+async def test_list_bounds_started_at_with_since_inclusive_and_until_exclusive(
+    session: AsyncSession,
+):
+    monitor, runs = await _history(session)
+
+    page, total = await ProbeRunRepository(session).list(
+        monitor.id, since=runs[1].started_at, until=runs[3].started_at, limit=50, offset=0
+    )
+
+    assert total == 2
+    assert list(page) == [runs[2], runs[1]]
+
+
+async def test_list_filters_by_outcome_and_trigger(session: AsyncSession):
+    monitor, runs = await _history(session)
+    repository = ProbeRunRepository(session)
+
+    timeouts, timeout_total = await repository.list(
+        monitor.id, outcome=ProbeOutcome.TIMEOUT, limit=50, offset=0
+    )
+    manual, manual_total = await repository.list(
+        monitor.id, trigger=ProbeTrigger.MANUAL, limit=50, offset=0
+    )
+
+    assert (list(timeouts), timeout_total) == ([runs[2]], 1)
+    assert (list(manual), manual_total) == ([runs[1]], 1)

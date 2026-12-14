@@ -6,6 +6,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -18,6 +19,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def test_dunder_version_matches_installed_distribution():
     assert pulseops.__version__ == importlib.metadata.version("pulseops")
+
+
+def test_installed_version_matches_pyproject():
+    project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    assert importlib.metadata.version("pulseops") == project["project"]["version"]
 
 
 def test_python_dash_m_runs_the_cli(

@@ -1,18 +1,20 @@
-"""Monitor configuration routes (ARCHITECTURE §10 rows 3-9).
+"""Monitor routes: configuration, manual probes and telemetry (ARCHITECTURE §10 rows 3-12).
 
-Routes only translate HTTP to ``MonitorService`` calls: no ``try/except`` (§9.3). Domain errors
-reach the problem+json handlers in ``api/errors.py``.
+Routes only translate HTTP to service calls: no ``try/except`` (§9.3). Domain errors reach the
+problem+json handlers in ``api/errors.py``.
 """
 
 import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
+from pydantic import AwareDatetime
 
-from pulseops.api.deps import MonitorServiceDep
-from pulseops.domain.enums import MonitorStatus
+from pulseops.api.deps import MonitorServiceDep, ProbeServiceDep, UptimeServiceDep
+from pulseops.domain.enums import MonitorStatus, ProbeOutcome, ProbeTrigger, UptimeWindow
 from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
+from pulseops.schemas.probes import ProbeRunRead, UptimeRead
 
 router = APIRouter(prefix="/monitors", tags=["monitors"])
 
@@ -74,3 +76,51 @@ async def pause_monitor(monitor_id: uuid.UUID, service: MonitorServiceDep) -> Mo
 async def resume_monitor(monitor_id: uuid.UUID, service: MonitorServiceDep) -> MonitorRead:
     """Set ``enabled=true``; idempotent (row 9)."""
     return await service.resume(monitor_id)
+
+
+@router.post("/{monitor_id}/probe", status_code=201)
+async def probe_monitor(monitor_id: uuid.UUID, service: ProbeServiceDep) -> ProbeRunRead:
+    """Probe now with ``trigger=manual``, paused or not; 429 + ``Retry-After`` in cooldown (row 10).
+
+    Manual runs never move streaks, status or incidents (ADR-5, §8.4).
+    """
+    return await service.run_manual(monitor_id)
+
+
+@router.get("/{monitor_id}/probe-runs")
+async def list_probe_runs(
+    monitor_id: uuid.UUID,
+    service: UptimeServiceDep,
+    since: Annotated[
+        AwareDatetime | None, Query(description="Only runs that started at or after this.")
+    ] = None,
+    until: Annotated[
+        AwareDatetime | None, Query(description="Only runs that started before this.")
+    ] = None,
+    outcome: Annotated[ProbeOutcome | None, Query(description="Only this outcome.")] = None,
+    trigger: Annotated[ProbeTrigger | None, Query(description="Only this trigger.")] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Page[ProbeRunRead]:
+    """Probe history, newest ``started_at`` first; ``[since, until)`` is half-open (row 11)."""
+    return await service.list_runs(
+        monitor_id,
+        since=since,
+        until=until,
+        outcome=outcome,
+        trigger=trigger,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/{monitor_id}/uptime")
+async def get_uptime(
+    monitor_id: uuid.UUID,
+    service: UptimeServiceDep,
+    window: Annotated[UptimeWindow, Query(description="Window ending now.")] = (
+        UptimeWindow.ONE_DAY
+    ),
+) -> UptimeRead:
+    """Uptime, latency percentiles and downtime over the window (row 12, §8.5)."""
+    return await service.summarize(monitor_id, window)

@@ -132,6 +132,35 @@ curl -s http://127.0.0.1:8000/healthz                                           
 
 Without `PULSEOPS_API_TOKEN` the API is unauthenticated and binds to loopback only. `serve` refuses a non-loopback `--host` unless a token is set.
 
+## API quickstart
+
+With `uv run pulseops serve --embedded-worker` running, every route of the [API contract](ARCHITECTURE.md#10-http-api-contract) is under `/api/v1`. The interactive docs are at <http://127.0.0.1:8000/docs>. Errors are RFC 9457 `application/problem+json` with a stable `code`.
+
+```bash
+API=http://127.0.0.1:8000/api/v1
+AUTH="Authorization: Bearer ${PULSEOPS_API_TOKEN:-unused}"   # ignored when no token is set
+
+# Create a monitor (201 + Location); keep its id (needs jq)
+MONITOR_ID=$(curl -s -H "$AUTH" -H 'Content-Type: application/json' -X POST "$API/monitors" \
+  -d '{"name": "example", "url": "https://example.com", "interval_seconds": 60}' | jq -r .id)
+
+# Probe it now (201, trigger=manual). A repeat within 30 s gives 429 with Retry-After.
+curl -s -i -H "$AUTH" -X POST "$API/monitors/$MONITOR_ID/probe"
+
+# Probe history, filtered and paged; uptime over 1h | 24h | 7d | 30d
+curl -s -H "$AUTH" "$API/monitors/$MONITOR_ID/probe-runs?outcome=failure&since=2026-01-01T00:00:00Z&limit=20"
+curl -s -H "$AUTH" "$API/monitors/$MONITOR_ID/uptime?window=7d"
+
+# Incidents: open first, then newest first; acknowledge an open one
+curl -s -H "$AUTH" "$API/incidents?status=open"
+curl -s -H "$AUTH" -X POST "$API/incidents/<incident-id>/acknowledge"
+
+# Audit a log file (multipart, capped by PULSEOPS_AUDIT_MAX_UPLOAD_BYTES), then list reports
+curl -s -H "$AUTH" -X POST "$API/audit-reports" \
+  -F file=@access.log -F log_format=nginx_combined -F monitor_id="$MONITOR_ID"
+curl -s -H "$AUTH" "$API/audit-reports?min_severity=warning"
+```
+
 ## Docker Compose
 
 One image runs every role. Startup order: `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then serves; healthy when `/readyz` returns 200) → `worker`.
