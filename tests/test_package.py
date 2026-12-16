@@ -86,3 +86,9 @@ def test_built_wheel_ships_alembic_environment_and_every_revision(wheel_names: s
     assert "pulseops/db/migrations/env.py" in wheel_names
     assert "pulseops/db/migrations/script.py.mako" in wheel_names
     assert set(revisions) <= wheel_names, sorted(set(revisions) - wheel_names)
+
+
+@pytest.mark.slow  # Shares the wheel built for the tests above.
+def test_built_wheel_ships_the_dashboard_page(wheel_names: set[str]):
+    # `GET /dashboard` reads this file from the installed package (#38).
+    assert "pulseops/api/static/dashboard.html" in wheel_names

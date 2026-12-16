@@ -14,7 +14,7 @@ from pulseops import __version__
 from pulseops.api.deps import require_token
 from pulseops.api.errors import register_error_handlers
 from pulseops.api.middleware import RequestIdMiddleware
-from pulseops.api.routers import audits, health, incidents, monitors
+from pulseops.api.routers import audits, dashboard, health, incidents, monitors
 from pulseops.core.clock import Clock, SystemClock
 from pulseops.core.config import Settings, get_settings
 from pulseops.core.logging import configure_logging
@@ -32,6 +32,11 @@ OPENAPI_TAGS: Final = [
     },
     {"name": "incidents", "description": "Incidents opened by failing monitors."},
     {"name": "audits", "description": "Log audits: upload a log file and read its report."},
+    {
+        "name": "dashboard",
+        "description": "The built-in web dashboard page. Unauthenticated: it holds no data and "
+        "calls /api/v1 with the bearer token entered in the browser.",
+    },
 ]
 
 
@@ -67,6 +72,7 @@ def create_app(settings: Settings, *, clock: Clock | None = None) -> FastAPI:
     app.add_middleware(RequestIdMiddleware)
     register_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(dashboard.router)
     for router in (monitors.router, incidents.router, audits.router):
         app.include_router(router, prefix=API_PREFIX, dependencies=[Depends(require_token)])
     return app

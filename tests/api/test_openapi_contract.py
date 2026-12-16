@@ -1,4 +1,4 @@
-"""The generated OpenAPI matches the ARCHITECTURE §10 route table exactly (issue #13).
+"""The generated OpenAPI matches the ARCHITECTURE §10 route table exactly (issues #13, #38).
 
 The expected routes are parsed from ``ARCHITECTURE.md`` itself, so an undocumented route, a
 missing route or a drifted path fails here until the code and the document agree again.
@@ -32,8 +32,8 @@ def openapi_routes(app: FastAPI) -> set[tuple[str, str]]:
     }
 
 
-def test_the_contract_table_has_rows_1_to_18():
-    assert [row for row, _, _ in contract_rows()] == list(range(1, 19))
+def test_the_contract_table_has_rows_1_to_19():
+    assert [row for row, _, _ in contract_rows()] == list(range(1, 20))
 
 
 def test_openapi_routes_equal_the_contract_table_exactly(app: FastAPI):
@@ -43,7 +43,7 @@ def test_openapi_routes_equal_the_contract_table_exactly(app: FastAPI):
 
     assert generated - documented == set(), "routes missing from ARCHITECTURE §10"
     assert documented - generated == set(), "§10 routes the API does not serve"
-    assert len(generated) == 18
+    assert len(generated) == 19
 
 
 def test_every_operation_has_a_summary_tag_and_unique_id(app: FastAPI):
@@ -68,3 +68,22 @@ def test_the_upload_documents_its_multipart_body(app: FastAPI):
     assert schema["required"] == ["file", "log_format"]
     assert schema["properties"]["file"]["format"] == "binary"
     assert set(schema["properties"]["log_format"]["enum"]) == {"jsonl", "nginx_combined"}
+
+
+def test_the_dashboard_is_documented_as_unauthenticated_html(app: FastAPI):
+    paths = app.openapi()["paths"]
+    operation = paths["/dashboard"]["get"]
+
+    assert operation["tags"] == ["dashboard"]
+    assert set(operation["responses"]["200"]["content"]) == {"text/html"}
+    assert "security" not in operation
+    # ...while every /api/v1 operation still declares the bearer scheme.
+    api_operations = [
+        operation
+        for path, path_item in paths.items()
+        if path.startswith("/api/v1/")
+        for method, operation in path_item.items()
+        if method in HTTP_METHODS
+    ]
+    assert api_operations
+    assert all(operation.get("security") == [{"HTTPBearer": []}] for operation in api_operations)
