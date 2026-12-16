@@ -260,3 +260,15 @@ def test_empty_secrets_are_ignored_by_the_scrubber():
     rendered = json.loads(formatter.format(record))
 
     assert rendered["event"] == f"plain {REDACTED}"
+
+
+def test_the_alert_webhook_url_is_scrubbed_from_every_line():
+    webhook = "https://hooks.example.test/services/T0/B0/webhook-secret-path"
+    stream = io.StringIO()
+    configure_logging(_settings(env="prod", alert_webhook_url=webhook), stream=stream)
+
+    log_event(logging.getLogger("pulseops.tests"), "oops", target=webhook)
+
+    output = stream.getvalue()
+    assert "webhook-secret-path" not in output
+    assert _only_record(stream)["target"] == REDACTED

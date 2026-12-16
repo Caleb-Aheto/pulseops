@@ -72,3 +72,12 @@ class Severity(enum.StrEnum):
     INFO = "info"
     WARNING = "warning"
     CRITICAL = "critical"
+
+
+class AlertEvent(enum.StrEnum):
+    """What an outbound webhook alert reports (ARCHITECTURE §8.6). Not persisted."""
+
+    INCIDENT_OPENED = "incident.opened"
+    INCIDENT_REOPENED = "incident.reopened"
+    INCIDENT_RESOLVED = "incident.resolved"
+    AUDIT_FINDINGS = "audit.findings"

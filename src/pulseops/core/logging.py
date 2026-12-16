@@ -176,6 +176,9 @@ def _secrets(settings: Settings) -> list[str]:
     password = make_url(settings.database_url).password
     if password:
         secrets.append(str(password))
+    webhook = settings.alert_webhook_url.get_secret_value()
+    if webhook:
+        secrets.append(webhook)
     return secrets
 
 
