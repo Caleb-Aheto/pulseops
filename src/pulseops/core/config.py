@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     audit_max_upload_bytes: Annotated[int, Field(gt=0)] = 52_428_800
     audit_max_reject_ratio: Annotated[float, Field(ge=0, le=1)] = 0.2
     audit_top_n: Annotated[int, Field(ge=1, le=100)] = 10
+    # Comma-separated `path:format` or `path:format:monitor_name` entries tailed by the worker;
+    # parsed by `pulseops.services.log_watch.parse_watch_paths` (ARCHITECTURE §12.5).
+    watch_paths: str = ""
+    watch_interval_seconds: Annotated[int, Field(ge=1, le=3600)] = 5
 
     @model_validator(mode="before")
     @classmethod
