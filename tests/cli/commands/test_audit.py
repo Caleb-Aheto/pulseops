@@ -1,7 +1,9 @@
 """Tests for ``pulseops audit`` (ARCHITECTURE §11): output, ``--json`` and exit codes (§9.1)."""
 
+import asyncio
 import json
 import re
+import signal
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +11,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner, Result
 
+from pulseops.cli.commands import audit as audit_command
 from pulseops.cli.main import app
 from pulseops.core.config import get_settings
 from pulseops.domain.enums import AuditStatus, LogFormat, Severity
@@ -229,3 +232,158 @@ def test_show_unknown_report_exits_3(cli: Cli):
 
     assert result.exit_code == 3
     assert "(audit_report_not_found)" in _plain(result.stderr)
+
+
+# --- watch (§12.5) ---------------------------------------------------------------------------
+
+JSONL_200 = b'{"ts": "2026-12-01T10:00:00Z", "status": 200}\n'
+JSONL_500 = b'{"ts": "2026-12-01T10:00:01Z", "status": 500}\n'
+
+
+def _append(path: Path, data: bytes) -> None:
+    with path.open("ab") as handle:
+        handle.write(data)
+
+
+def _stop_after_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    *writes: bytes,
+    signum: signal.Signals = signal.SIGINT,
+) -> list[float]:
+    """Swap the watch sleep for one that appends each write, then sends ``signum`` to itself.
+
+    The signal goes through the command's real handler, so this tests the clean shutdown
+    path, and no test waits for wall-clock time.
+    """
+    slept: list[float] = []
+    pending = list(writes)
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if pending:
+            _append(path, pending.pop(0))
+        else:
+            signal.raise_signal(signum)
+        await asyncio.sleep(0)  # a yield, not a delay: lets the stop request run
+
+    monkeypatch.setattr(audit_command, "watch_sleep", fake_sleep)
+    return slept
+
+
+def test_watch_audits_lines_appended_after_start_and_exits_0_on_sigint(
+    cli: Cli, monkeypatch: pytest.MonkeyPatch
+):
+    log = cli.write("app.jsonl", JSONL_200 * 4)  # existing lines are not audited
+    slept = _stop_after_writes(monkeypatch, log, JSONL_200 + JSONL_500, JSONL_200)
+    before = signal.getsignal(signal.SIGINT)
+
+    result = cli.invoke("audit", "watch", str(log), "--format", "jsonl", "--interval", "2")
+
+    assert result.exit_code == 0, result.output
+    assert slept == [2, 2, 2]
+    assert "Watching app.jsonl (jsonl) from the end, every 2 s." in _plain(result.stderr)
+    assert len(result.stdout.strip().splitlines()) == 2
+    assert "1 parsed, 0 rejected of 1" in _plain(result.stdout)
+    reports = _list(cli).items
+    assert sorted(report.lines_total for report in reports) == [1, 2]
+    assert {report.status for report in reports} == {AuditStatus.COMPLETED}
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_watch_exits_0_on_sigterm(cli: Cli, monkeypatch: pytest.MonkeyPatch):
+    log = cli.write("app.jsonl", b"")
+    _stop_after_writes(monkeypatch, log, JSONL_200, signum=signal.SIGTERM)
+
+    result = cli.invoke("audit", "watch", str(log), "--format", "jsonl")
+
+    assert result.exit_code == 0, result.output
+    assert [report.lines_total for report in _list(cli).items] == [1]
+
+
+def test_watch_from_beginning_audits_the_existing_content(
+    cli: Cli, monkeypatch: pytest.MonkeyPatch
+):
+    log = cli.write("access.log", NGINX_LOG.read_bytes())
+    _stop_after_writes(monkeypatch, log)
+
+    result = cli.invoke(
+        "audit", "watch", str(log), "--format", "nginx_combined", "--from-beginning", "--json"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "from the beginning" in _plain(result.stderr)
+    [line] = result.stdout.strip().splitlines()
+    report = AuditReportRead.model_validate_json(line)
+    golden = json.loads(NGINX_GOLDEN.read_text(encoding="utf-8"))
+    assert report.log_format is LogFormat.NGINX_COMBINED
+    assert report.summary == golden["summary"]
+    assert [finding.model_dump(mode="json") for finding in report.findings] == golden["findings"]
+
+
+def test_watch_json_prints_one_report_per_line(cli: Cli, monkeypatch: pytest.MonkeyPatch):
+    log = cli.write("app.jsonl", b"")
+    _stop_after_writes(monkeypatch, log, JSONL_200, JSONL_500 * 2)
+
+    result = cli.invoke("audit", "watch", str(log), "--format", "jsonl", "--json")
+
+    assert result.exit_code == 0, result.output
+    reports = [AuditReportRead.model_validate_json(line) for line in result.stdout.splitlines()]
+    assert [report.lines_total for report in reports] == [1, 2]
+    assert reports[1].summary["status_codes"] == {"500": 2}
+
+
+def test_watch_attaches_reports_to_a_named_monitor(cli: Cli, monkeypatch: pytest.MonkeyPatch):
+    added = cli.invoke("monitor", "add", "edge", "https://edge.example.test/", "--json")
+    assert added.exit_code == 0, added.output
+    monitor = MonitorRead.model_validate_json(added.stdout)
+    log = cli.write("app.jsonl", b"")
+    _stop_after_writes(monkeypatch, log, JSONL_200)
+
+    result = cli.invoke("audit", "watch", str(log), "--format", "jsonl", "--monitor", "edge")
+
+    assert result.exit_code == 0, result.output
+    [report] = _list(cli).items
+    assert report.monitor_id == monitor.id
+
+
+def test_watch_keeps_going_after_a_rejected_batch(cli: Cli, monkeypatch: pytest.MonkeyPatch):
+    log = cli.write("app.jsonl", b"")
+    _stop_after_writes(monkeypatch, log, b"garbage\n" * 3, JSONL_200)
+
+    result = cli.invoke("audit", "watch", str(log), "--format", "jsonl")
+
+    assert result.exit_code == 0, result.output
+    statuses = sorted(report.status for report in _list(cli).items)
+    assert statuses == [AuditStatus.COMPLETED, AuditStatus.FAILED]
+
+
+def test_watch_with_an_unknown_monitor_exits_3(cli: Cli, monkeypatch: pytest.MonkeyPatch):
+    log = cli.write("app.jsonl", b"")
+    _stop_after_writes(monkeypatch, log)
+
+    result = cli.invoke("audit", "watch", str(log), "--format", "jsonl", "--monitor", "nope")
+
+    assert result.exit_code == 3
+    assert "(monitor_not_found)" in _plain(result.stderr)
+    assert _list(cli).total == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("missing.log", "--format", "jsonl"), id="missing-file"),
+        pytest.param((".", "--format", "jsonl"), id="directory"),
+        pytest.param(("{log}",), id="no-format"),
+        pytest.param(("{log}", "--format", "syslog"), id="unknown-format"),
+        pytest.param(("{log}", "--format", "jsonl", "--interval", "0"), id="interval-zero"),
+        pytest.param(("{log}", "--format", "jsonl", "--interval", "3601"), id="interval-high"),
+        pytest.param(("{log}", "--format", "jsonl", "--interval", "soon"), id="interval-text"),
+    ],
+)
+def test_watch_usage_errors_exit_2(cli: Cli, args: tuple[str, ...]):
+    log = str(_clean_jsonl(cli))
+
+    result = cli.invoke("audit", "watch", *(arg.replace("{log}", log) for arg in args))
+
+    assert result.exit_code == 2

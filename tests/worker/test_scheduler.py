@@ -21,6 +21,7 @@ from pulseops.worker.scheduler import (
     monitor_id_of,
     probe_job_id,
     trigger_interval_seconds,
+    watch_job_id,
 )
 
 
@@ -49,6 +50,12 @@ def test_probe_job_ids_round_trip_and_other_jobs_have_no_monitor():
     assert monitor_id_of(probe_job_id(monitor_id)) == monitor_id
     assert monitor_id_of("reconcile") is None
     assert monitor_id_of("probe:not-a-uuid") is None
+
+
+def test_watch_job_ids_are_numbered_and_never_mistaken_for_probe_jobs():
+    assert watch_job_id(0) == "watch:0"
+    assert watch_job_id(12) == "watch:12"
+    assert monitor_id_of(watch_job_id(0)) is None
 
 
 @pytest.mark.parametrize(

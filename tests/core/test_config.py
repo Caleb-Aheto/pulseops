@@ -36,6 +36,8 @@ def test_defaults_match_the_architecture_table():
     assert settings.audit_max_upload_bytes == 52_428_800
     assert settings.audit_max_reject_ratio == 0.2
     assert settings.audit_top_n == 10
+    assert settings.watch_paths == ""
+    assert settings.watch_interval_seconds == 5
 
 
 def test_env_var_beats_dotenv_which_beats_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -144,6 +146,8 @@ def test_get_settings_raises_configuration_error_for_mysql_url(monkeypatch: pyte
         ("audit_max_reject_ratio", 1.01),
         ("audit_top_n", 0),
         ("audit_top_n", 101),
+        ("watch_interval_seconds", 0),
+        ("watch_interval_seconds", 3601),
     ],
 )
 def test_out_of_range_values_are_rejected(field: str, value: object):
@@ -171,6 +175,8 @@ def test_out_of_range_values_are_rejected(field: str, value: object):
         ("audit_max_reject_ratio", 1.0),
         ("audit_top_n", 1),
         ("audit_top_n", 100),
+        ("watch_interval_seconds", 1),
+        ("watch_interval_seconds", 3600),
     ],
 )
 def test_boundary_values_are_accepted(field: str, value: object):
@@ -250,3 +256,14 @@ def test_masked_database_url_hides_the_password(url: str, masked: str):
 
     assert settings.masked_database_url() == masked
     assert "s3cret" not in settings.masked_database_url()
+
+
+def test_watch_paths_are_read_raw_from_the_environment(monkeypatch: pytest.MonkeyPatch):
+    raw = r"/var/log/nginx/access.log:nginx_combined:edge, C:\logs\app.jsonl:jsonl"
+    monkeypatch.setenv("PULSEOPS_WATCH_PATHS", raw)
+    monkeypatch.setenv("PULSEOPS_WATCH_INTERVAL_SECONDS", "30")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.watch_paths == raw
+    assert settings.watch_interval_seconds == 30

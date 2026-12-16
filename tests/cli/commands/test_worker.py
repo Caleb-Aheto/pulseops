@@ -48,3 +48,30 @@ def test_help_lists_the_worker_command(runner: CliRunner):
 
     assert result.exit_code == 0
     assert "worker" in result.stdout
+
+
+def test_worker_with_malformed_watch_paths_exits_78(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("PULSEOPS_WATCH_PATHS", "/var/log/app.log:syslog")
+
+    result = runner.invoke(app, ["worker"])
+
+    assert result.exit_code == 78, result.output
+    assert "(configuration_error)" in result.stderr
+
+
+def test_worker_with_an_unknown_watch_monitor_exits_3(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    log = tmp_path / "app.jsonl"
+    log.write_bytes(b"")
+    # Set before `db upgrade`, which caches the settings for this process.
+    monkeypatch.setenv("PULSEOPS_WATCH_PATHS", f"{log}:jsonl:ghost")
+    upgraded = runner.invoke(app, ["db", "upgrade"])
+    assert upgraded.exit_code == 0, upgraded.output
+
+    result = runner.invoke(app, ["worker"])
+
+    assert result.exit_code == 3, result.output
+    assert "(monitor_not_found)" in result.stderr

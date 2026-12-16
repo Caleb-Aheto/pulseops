@@ -47,6 +47,7 @@ PulseOps is a single self-hosted process group that probes endpoints, stores eve
 | **Incident lifecycle** | Opens after *N* consecutive failures and resolves after *M* consecutive successes. A reopen cooldown suppresses flapping. The database enforces at most one open incident per monitor. |
 | **Telemetry** | Uptime %, p50/p95/p99 latency, incident count and downtime over `1h` / `24h` / `7d` / `30d`. |
 | **Log audit** | nginx `combined` or JSON Lines uploads → status/latency aggregates + rule findings (5xx rate, error bursts, slow p95, sensitive-path scans, noisy clients, auth failures). Streaming, memory-bounded, and raw lines are never stored. |
+| **Live log watcher** | `pulseops audit watch` or `PULSEOPS_WATCH_PATHS` in the worker tails log files by polling (no extra dependency; works on Linux, Windows and Docker bind mounts), survives rotation and truncation, never splits a line, and audits each batch of new lines into a normal report. |
 | **Three entry points** | Typer CLI, FastAPI REST API (bearer auth, RFC 9457 `problem+json` errors), singleton APScheduler worker. All three call the same service layer in-process. |
 | **Portable persistence** | SQLAlchemy 2.x async over `aiosqlite` or `asyncpg`. Alembic migrations ship inside the package. |
 
@@ -127,10 +128,25 @@ uv run pulseops monitor add example https://example.com --interval 60 --expect 2
 uv run pulseops monitor list                                                           # [#5]
 uv run pulseops monitor check example     # manual probe, exit 10 if not up            [#7]
 uv run pulseops audit run access.log --format nginx_combined                           # [#11]
+uv run pulseops audit watch access.log --format nginx_combined --interval 5  # Ctrl-C stops [#36]
 curl -s http://127.0.0.1:8000/healthz                                                  # [#12]
 ```
 
 Without `PULSEOPS_API_TOKEN` the API is unauthenticated and binds to loopback only. `serve` refuses a non-loopback `--host` unless a token is set.
+
+### Live log watching
+
+`audit watch` tails a file from its current end (`--from-beginning` audits the existing content first) and, every `--interval` seconds, audits the new complete lines into an ordinary audit report, listed by `audit list` and `GET /api/v1/audit-reports`. A half-written line waits for its newline, a rotated or truncated file is re-read from byte 0, and a batch that fails to parse is logged while watching goes on. Add `--monitor NAME` to attach the reports to a monitor and `--json` for one JSON line per report. Ctrl-C or SIGTERM exits 0.
+
+To have the worker (or `serve --embedded-worker`) watch files next to its probes, list them as `path:format` or `path:format:monitor_name`:
+
+```bash
+export PULSEOPS_WATCH_PATHS="/var/log/nginx/access.log:nginx_combined:example,/srv/app/app.jsonl:jsonl"
+export PULSEOPS_WATCH_INTERVAL_SECONDS=30     # default 5
+uv run pulseops worker
+```
+
+The worker starts at the end of each file and does not remember offsets across restarts. In Docker, bind-mount the log directory read-only into the `worker` service and use the container path. Rules run per batch, so a longer interval gives rate rules such as AUD001 enough requests to fire. Details: [ARCHITECTURE §12.5](ARCHITECTURE.md#125-live-log-watcher-serviceslog_watchpy-v02).
 
 ## API quickstart
 
@@ -209,7 +225,9 @@ Environment variables prefixed `PULSEOPS_` (a `.env` file is also read). Full ta
 | `PULSEOPS_API_TOKEN` | *unset* | Bearer token for `/api/v1/*`. Required for a non-loopback bind. |
 | `PULSEOPS_MAX_CONCURRENT_PROBES` | `20` | Global probe concurrency |
 | `PULSEOPS_RETENTION_DAYS` | `30` | Probe history retained |
-| `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | `52428800` | Log upload cap (50 MiB) |
+| `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | `52428800` | Log upload cap (50 MiB); also the largest batch one watch poll reads |
+| `PULSEOPS_WATCH_PATHS` | *empty* | Comma-separated `path:format[:monitor_name]` files the worker tails and audits |
+| `PULSEOPS_WATCH_INTERVAL_SECONDS` | `5` | Poll interval of the worker's log-watch jobs (1–3600) |
 
 ## Engineering standards
 
@@ -240,7 +258,7 @@ pulseops/
 │   ├── db/                models, async engine, SQLite pragmas, Alembic migrations
 │   ├── repositories/      monitors, probe_runs, incidents, audit_reports
 │   ├── schemas/           Pydantic v2 I/O models shared by API and CLI --json
-│   ├── services/          monitors, probing, incidents, uptime, audits, retention
+│   ├── services/          monitors, probing, incidents, uptime, audits, log_watch, retention
 │   ├── probes/            HttpProber, ProbeSpec / ProbeResult
 │   ├── audit/             parsers (jsonl, nginx) → aggregator → rules AUD001–AUD007
 │   ├── worker/            scheduler, reconciler, runner (SIGINT/SIGTERM shutdown)
@@ -283,6 +301,9 @@ pulseops/
 - [x] #12: API foundation and monitor endpoints
 - [x] #13: Probe, telemetry, incident and audit endpoints → **v0.1.0**
 - [x] #14: Containerised stack verified in CI
+
+**v0.2.0**
+- [ ] #36: Automatic live log watcher and worker integration
 
 **Post-0.1 (icebox)**
 - [ ] Outbound notifications (email, Slack, webhooks)
