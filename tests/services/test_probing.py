@@ -3,6 +3,8 @@
 Invariants I1, I3 and I5 (§6.4) are checked after every probe of the lifecycle scenario.
 """
 
+import asyncio
+import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
@@ -18,9 +20,17 @@ from tests.conftest import FrozenClock
 from pulseops.core.config import Settings
 from pulseops.core.errors import NotFoundError, RateLimitedError
 from pulseops.db.models import Incident, Monitor, ProbeRun
-from pulseops.domain.enums import IncidentStatus, MonitorStatus, ProbeOutcome, ProbeTrigger
+from pulseops.domain.enums import (
+    AlertEvent,
+    IncidentStatus,
+    MonitorStatus,
+    ProbeOutcome,
+    ProbeTrigger,
+    Severity,
+)
 from pulseops.probes.http import HttpProber, ProbeHttpClients
 from pulseops.schemas.monitors import MonitorCreate, MonitorRead
+from pulseops.services.alerts import Alert, WebhookNotifier
 from pulseops.services.incidents import IncidentService
 from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import ProbeService, open_probe_service
@@ -509,3 +519,228 @@ async def test_reset_streaks_of_an_unknown_monitor_raises_not_found(service: Pro
         await service.reset_streaks(uuid.uuid4())
 
     assert exc.value.code == "monitor_not_found"
+
+
+# --- alerts (§8.6) -------------------------------------------------------------------------
+
+WEBHOOK_URL = "https://hooks.example.test/alerts/secret-token"
+
+
+class RecordingNotifier:
+    """An ``AlertNotifier`` that keeps every alert it is handed."""
+
+    def __init__(self) -> None:
+        self.alerts: list[Alert] = []
+
+    def notify(self, alert: Alert) -> None:
+        self.alerts.append(alert)
+
+
+class ExplodingNotifier:
+    """A notifier that raises: shows whether ``notify`` runs inside the transaction."""
+
+    def notify(self, alert: Alert) -> None:
+        msg = "notifier failure"
+        raise RuntimeError(msg)
+
+
+@pytest.fixture
+def notifier() -> RecordingNotifier:
+    return RecordingNotifier()
+
+
+@pytest.fixture
+def alerting_service(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    notifier: RecordingNotifier,
+) -> ProbeService:
+    return ProbeService(session_factory, prober, frozen_clock, settings, notifier=notifier)
+
+
+async def _scheduled(
+    service: ProbeService, route: respx.Route, clock: FrozenClock, monitor_id: uuid.UUID, code: int
+) -> None:
+    route.mock(return_value=httpx.Response(code))
+    clock.advance(INTERVAL)
+    await service.run_scheduled(monitor_id)
+
+
+async def test_scheduled_probes_alert_on_open_resolve_and_reopen_only(
+    alerting_service: ProbeService,
+    notifier: RecordingNotifier,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    route: respx.Route,
+    monitor: MonitorRead,
+):
+    async def run(*codes: int) -> list[AlertEvent]:
+        before = len(notifier.alerts)
+        for code in codes:
+            await _scheduled(alerting_service, route, frozen_clock, monitor.id, code)
+        return [alert.event for alert in notifier.alerts[before:]]
+
+    assert await run(500, 500) == []  # below the failure threshold: NONE
+    assert await run(500) == [AlertEvent.INCIDENT_OPENED]
+    assert await run(503) == []  # EXTEND never alerts
+    assert await run(200) == []  # below the recovery threshold
+    assert await run(200) == [AlertEvent.INCIDENT_RESOLVED]
+    assert await run(500, 500, 500) == [AlertEvent.INCIDENT_REOPENED]  # within the cooldown
+
+    [incident] = (await _snapshot(session_factory, monitor.id)).incidents
+    opened, resolved, reopened = notifier.alerts
+    for alert in (opened, resolved, reopened):
+        assert alert.monitor is not None
+        assert (alert.monitor.id, alert.monitor.name, alert.monitor.url) == (
+            monitor.id,
+            "payments-api",
+            URL,
+        )
+        assert alert.incident is not None
+        assert alert.incident.id == incident.id
+    assert opened.severity is Severity.CRITICAL
+    assert opened.incident is not None
+    assert opened.incident.status is IncidentStatus.OPEN
+    assert resolved.severity is Severity.INFO
+    assert resolved.incident is not None
+    assert resolved.incident.resolved_at == resolved.occurred_at
+    assert reopened.incident is not None
+    assert reopened.incident.reopen_count == 1
+
+
+async def test_manual_probes_never_alert(
+    alerting_service: ProbeService,
+    notifier: RecordingNotifier,
+    route: respx.Route,
+    frozen_clock: FrozenClock,
+    monitor: MonitorRead,
+):
+    route.mock(return_value=httpx.Response(500))
+    for _ in range(4):
+        await alerting_service.run_manual(monitor.id, force=True)
+        frozen_clock.advance(INTERVAL)
+
+    assert notifier.alerts == []
+
+
+async def test_alert_is_handed_over_only_after_the_commit(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    monitor: MonitorRead,
+):
+    service = ProbeService(
+        session_factory, prober, frozen_clock, settings, notifier=ExplodingNotifier()
+    )
+    for _ in range(2):
+        await _scheduled(service, route, frozen_clock, monitor.id, 500)
+
+    with pytest.raises(RuntimeError, match="notifier failure"):
+        await _scheduled(service, route, frozen_clock, monitor.id, 500)
+
+    # The notifier ran after the commit: its failure rolled nothing back.
+    snapshot = await _snapshot(session_factory, monitor.id)
+    assert len(snapshot.runs) == 3
+    assert [incident.status for incident in snapshot.incidents] == [IncidentStatus.OPEN]
+    assert snapshot.monitor.status is MonitorStatus.DOWN
+
+
+async def test_webhook_receives_the_opened_incident(
+    router: respx.MockRouter,
+    route: respx.Route,
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    monitor: MonitorRead,
+):
+    webhook = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(204))
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL)
+        service = ProbeService(session_factory, prober, frozen_clock, settings, notifier=notifier)
+        for _ in range(3):
+            await _scheduled(service, route, frozen_clock, monitor.id, 500)
+        await notifier.aclose()
+
+    [incident] = (await _snapshot(session_factory, monitor.id)).incidents
+    payload = json.loads(webhook.calls.last.request.content)
+    assert webhook.call_count == 1
+    assert payload["event"] == "incident.opened"
+    assert payload["severity"] == "critical"
+    assert payload["title"] == "payments-api is down: status_mismatch"
+    assert payload["monitor"] == {"id": str(monitor.id), "name": "payments-api", "url": URL}
+    assert payload["incident"]["id"] == str(incident.id)
+    assert payload["incident"]["failed_probe_count"] == 3
+    assert payload["timestamp"] == "2026-01-01T12:03:00Z"
+    assert payload["content"].startswith("[PulseOps] CRITICAL: payments-api is down")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.Response(500), httpx.ConnectError("refused"), httpx.ReadTimeout("slow")],
+)
+async def test_failing_webhook_never_rolls_back_the_probe_or_incident(
+    router: respx.MockRouter,
+    route: respx.Route,
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    monitor: MonitorRead,
+    caplog: pytest.LogCaptureFixture,
+    failure: httpx.Response | Exception,
+):
+    webhook = router.post(WEBHOOK_URL)
+    if isinstance(failure, Exception):
+        webhook.mock(side_effect=failure)
+    else:
+        webhook.mock(return_value=failure)
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL)
+        service = ProbeService(session_factory, prober, frozen_clock, settings, notifier=notifier)
+        with caplog.at_level(logging.INFO):
+            for _ in range(3):
+                await _scheduled(service, route, frozen_clock, monitor.id, 500)
+            await notifier.aclose()
+
+    snapshot = await _snapshot(session_factory, monitor.id)
+    assert len(snapshot.runs) == 3
+    assert [incident.status for incident in snapshot.incidents] == [IncidentStatus.OPEN]
+    _assert_invariants(snapshot)
+    assert webhook.call_count == 1
+    assert _events(caplog)[-3:] == ["probe.completed", "incident.opened", "alert.failed"]
+
+
+async def test_hanging_webhook_does_not_delay_the_scheduled_probe(
+    router: respx.MockRouter,
+    route: respx.Route,
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    monitor: MonitorRead,
+):
+    answer = asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        await answer.wait()
+        return httpx.Response(200)
+
+    router.post(WEBHOOK_URL).mock(side_effect=hang)
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL)
+        service = ProbeService(session_factory, prober, frozen_clock, settings, notifier=notifier)
+        for _ in range(3):
+            await _scheduled(service, route, frozen_clock, monitor.id, 500)
+
+        # run_scheduled returned while the webhook still has not answered.
+        assert notifier.pending == 1
+        snapshot = await _snapshot(session_factory, monitor.id)
+        assert [incident.status for incident in snapshot.incidents] == [IncidentStatus.OPEN]
+        await notifier.aclose(grace_seconds=0)
+
+    assert notifier.pending == 0

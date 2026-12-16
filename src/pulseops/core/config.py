@@ -4,7 +4,8 @@ Precedence, highest first: init arguments, environment variables, ``.env``, fiel
 """
 
 import functools
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,6 +24,9 @@ _ASYNC_SCHEMES: dict[str, str] = {
     "sqlite+aiosqlite": "sqlite+aiosqlite",
 }
 
+# Schemes accepted for PULSEOPS_ALERT_WEBHOOK_URL (ARCHITECTURE §8.6).
+_WEBHOOK_SCHEMES: Final = frozenset({"http", "https"})
+
 
 def normalize_database_url(url: str) -> str:
     """Rewrite a sync ``postgresql``/``sqlite`` URL to its async driver; reject other schemes."""
@@ -35,6 +39,37 @@ def normalize_database_url(url: str) -> str:
             f"Unsupported database URL scheme {shown!r}: use postgresql:// or sqlite:///."
         )
     return f"{target}://{rest}"
+
+
+def validate_webhook_url(url: str) -> str:
+    """Return ``url`` stripped; ``""`` (disabled) or an absolute http(s) URL with a host.
+
+    The error never contains the URL: chat webhook URLs carry their secret in the path.
+    """
+    url = url.strip()
+    if not url:
+        return ""
+    if any(char.isspace() or not char.isprintable() for char in url):
+        msg = "must not contain whitespace or control characters"
+        raise ValueError(msg)
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        has_userinfo = parts.username is not None or parts.password is not None
+        _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
+    except ValueError:
+        msg = "is not a valid URL"
+        raise ValueError(msg) from None
+    if parts.scheme.lower() not in _WEBHOOK_SCHEMES:
+        msg = "must use the http or https scheme"
+        raise ValueError(msg)
+    if not hostname:
+        msg = "must include a host"
+        raise ValueError(msg)
+    if has_userinfo:
+        msg = "must not contain user info (put credentials in the path or query instead)"
+        raise ValueError(msg)
+    return url
 
 
 class Settings(BaseSettings):
@@ -72,6 +107,9 @@ class Settings(BaseSettings):
     # parsed by `pulseops.services.log_watch.parse_watch_paths` (ARCHITECTURE §12.5).
     watch_paths: str = ""
     watch_interval_seconds: Annotated[int, Field(ge=1, le=3600)] = 5
+    # Where incident and live-audit alerts are POSTed; empty disables alerts (§8.6). A secret:
+    # chat webhook URLs carry their token in the path.
+    alert_webhook_url: SecretStr = SecretStr("")
 
     @model_validator(mode="before")
     @classmethod
@@ -98,6 +136,11 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("alert_webhook_url", mode="after")
+    @classmethod
+    def _validate_alert_webhook_url(cls, value: SecretStr) -> SecretStr:
+        return SecretStr(validate_webhook_url(value.get_secret_value()))
 
     def masked_database_url(self) -> str:
         """Return the database URL with any password replaced by ``***`` (safe to log)."""

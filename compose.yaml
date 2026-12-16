@@ -24,6 +24,8 @@ x-pulseops-env: &pulseops-env
   PULSEOPS_LOG_JSON: "true"
   PULSEOPS_DATABASE_URL: postgresql+asyncpg://pulseops:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/pulseops
   PULSEOPS_API_TOKEN: ${PULSEOPS_API_TOKEN:?set PULSEOPS_API_TOKEN in .env}
+  # Optional (ARCHITECTURE §8.6): empty disables webhook alerts.
+  PULSEOPS_ALERT_WEBHOOK_URL: ${PULSEOPS_ALERT_WEBHOOK_URL:-}
 
 x-pulseops-hardening: &pulseops-hardening
   init: true

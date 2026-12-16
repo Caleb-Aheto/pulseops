@@ -48,7 +48,8 @@ PulseOps is a single self-hosted process group that probes endpoints, stores eve
 | **Telemetry** | Uptime %, p50/p95/p99 latency, incident count and downtime over `1h` / `24h` / `7d` / `30d`. |
 | **Log audit** | nginx `combined` or JSON Lines uploads → status/latency aggregates + rule findings (5xx rate, error bursts, slow p95, sensitive-path scans, noisy clients, auth failures). Streaming, memory-bounded, and raw lines are never stored. |
 | **Live log watcher** | `pulseops audit watch` or `PULSEOPS_WATCH_PATHS` in the worker tails log files by polling (no extra dependency; works on Linux, Windows and Docker bind mounts), survives rotation and truncation, never splits a line, and audits each batch of new lines into a normal report. |
-| **Web dashboard** | `GET /dashboard`: a self-contained status page (no extra dependency, no build step) with monitor, incident and audit panels, one-click probe, pause/resume, acknowledge and log upload, and a 10 s auto-refresh. The page is open, but it reads and acts only through `/api/v1` with your bearer token. |
+| **Web dashboard** | `GET /dashboard`: a self-contained status page (no extra dependency, no build step) with monitor, incident and audit panels, one-click probe, pause/resume, delete, each monitor's recent checks, acknowledge and log upload, and a 10 s auto-refresh. The page is open, but it reads and acts only through `/api/v1` with your bearer token, which it can remember on your device if you ask it to. |
+| **Webhook alerts** | Set `PULSEOPS_ALERT_WEBHOOK_URL` and the worker POSTs a JSON alert when an incident opens, reopens or resolves, and when a live-watched log batch has warning or critical findings. The payload renders as-is in Discord and Slack. Delivery runs in the background: a slow or failing webhook never delays or rolls back a probe. |
 | **Three entry points** | Typer CLI, FastAPI REST API (bearer auth, RFC 9457 `problem+json` errors), singleton APScheduler worker. All three call the same service layer in-process. |
 | **Portable persistence** | SQLAlchemy 2.x async over `aiosqlite` or `asyncpg`. Alembic migrations ship inside the package. |
 
@@ -184,14 +185,32 @@ curl -s -H "$AUTH" "$API/audit-reports?min_severity=warning"
 
 `pulseops serve` also serves a status page at <http://127.0.0.1:8000/dashboard>. It needs no Node, npm or extra package: the API serves one HTML file with inline CSS and vanilla JavaScript.
 
-- **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. **Disconnect** forgets it and clears the panels. Without a configured token the API is open and the page loads straight away.
+- **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. Tick **Remember token on this device** to keep it in `localStorage` instead, so reloads, new tabs and browser restarts stay connected (leave it unticked on shared machines). **Disconnect** forgets it everywhere and clears the panels. Without a configured token the API is open and the page loads straight away.
 - **Summary cards.** Readiness (`/readyz`), total monitors, up, down, paused, open incidents and the latest audit severity.
-- **Monitors.** Status, URL, 24 h uptime %, p50/p95 latency and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume** and **+ Add monitor**.
+- **Monitors.** Status, URL, 24 h uptime %, p50/p95 latency and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (expands the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **+ Add monitor**.
 - **Incidents.** Open first, then the most recent, with status badges, a derived severity (critical while open and unacknowledged) and **Acknowledge**.
 - **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, findings AUD001–AUD007 grouped by severity on demand, and an upload form for a one-off log check.
 - **Auto-refresh** every 10 s, toggled per tab.
 
 The page itself is unauthenticated, like `/healthz` and `/docs`, but holds no data. Everything it shows or changes goes through the bearer-protected API, under a strict nonce-based Content-Security-Policy. Details: [ARCHITECTURE §10.2](ARCHITECTURE.md#102-web-dashboard-get-dashboard-v02).
+
+### Webhook alerts
+
+Point `PULSEOPS_ALERT_WEBHOOK_URL` at a Discord or Slack incoming webhook, or at any endpoint that accepts a JSON `POST`, and restart the worker (or `serve --embedded-worker`):
+
+```bash
+export PULSEOPS_ALERT_WEBHOOK_URL="https://discord.com/api/webhooks/<id>/<token>"   # [#40]
+uv run pulseops worker
+```
+
+| Event | Severity | Sent when |
+|---|---|---|
+| `incident.opened` | `critical` | a monitor fails its failure threshold of scheduled probes |
+| `incident.reopened` | `critical` | it fails again within its reopen cooldown |
+| `incident.resolved` | `info` | it passes its recovery threshold |
+| `audit.findings` | `warning` / `critical` | a live-watched log batch (`PULSEOPS_WATCH_PATHS` or `pulseops audit watch`) has findings that severe |
+
+Each alert carries `event`, `title`, `severity`, `summary`, `timestamp`, the `monitor` (id, name, URL) and the `incident` or `audit_report` it concerns, plus `content` and `text` fields that Discord and Slack display directly. Delivery is best effort: a 5 s deadline, no redirects followed and no retries. A failure is logged as `alert.failed` and never affects probes, incidents or audits. The URL is treated as a secret and never logged. Full contract: [ARCHITECTURE §8.6](ARCHITECTURE.md#86-outbound-alerts-servicesalertspy-v02).
 
 ## Docker Compose
 
@@ -246,6 +265,7 @@ Environment variables prefixed `PULSEOPS_` (a `.env` file is also read). Full ta
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | `52428800` | Log upload cap (50 MiB); also the largest batch one watch poll reads |
 | `PULSEOPS_WATCH_PATHS` | *empty* | Comma-separated `path:format[:monitor_name]` files the worker tails and audits |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | `5` | Poll interval of the worker's log-watch jobs (1–3600) |
+| `PULSEOPS_ALERT_WEBHOOK_URL` | *empty* | `http(s)` webhook for incident and live-audit alerts (Discord and Slack ready). Empty: no alerts. |
 
 ## Engineering standards
 
@@ -323,12 +343,13 @@ pulseops/
 **v0.2.0**
 - [ ] #36: Automatic live log watcher and worker integration
 - [ ] #38: Built-in visual web dashboard for monitors, incidents and live log audits
+- [ ] #40: Outbound webhook alerts and dashboard monitor actions
 
 **Post-0.1 (icebox)**
-- [ ] Outbound notifications (email, Slack, webhooks)
+- [ ] Email notifications, multiple alert targets, per-monitor routing and alert cooldowns
 - [ ] TCP / DNS / TLS-expiry probes, custom headers and bodies
 - [ ] Prometheus `/metrics` endpoint
-- [ ] Charts and probe history in the web dashboard
+- [ ] Charts and long-range probe history in the web dashboard
 
 ## Security
 

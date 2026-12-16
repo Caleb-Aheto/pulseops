@@ -38,6 +38,7 @@ def test_defaults_match_the_architecture_table():
     assert settings.audit_top_n == 10
     assert settings.watch_paths == ""
     assert settings.watch_interval_seconds == 5
+    assert settings.alert_webhook_url.get_secret_value() == ""
 
 
 def test_env_var_beats_dotenv_which_beats_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -267,3 +268,76 @@ def test_watch_paths_are_read_raw_from_the_environment(monkeypatch: pytest.Monke
 
     assert settings.watch_paths == raw
     assert settings.watch_interval_seconds == 30
+
+
+# --- PULSEOPS_ALERT_WEBHOOK_URL (§8.6, §13) ----------------------------------------------------
+
+WEBHOOK = "https://discord.com/api/webhooks/123/secret-token-value"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        WEBHOOK,
+        "https://hooks.slack.com/services/T0/B0/xyz",
+        "http://alerts.internal:8080/pulseops?key=abc",
+        "HTTPS://Example.COM/hook",
+        "http://[::1]:9000/hook",
+    ],
+)
+def test_alert_webhook_url_accepts_http_and_https_urls(url: str):
+    assert _settings(alert_webhook_url=url).alert_webhook_url.get_secret_value() == url
+
+
+def test_alert_webhook_url_is_stripped_and_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("PULSEOPS_ALERT_WEBHOOK_URL", f"  {WEBHOOK}  ")
+
+    assert _settings().alert_webhook_url.get_secret_value() == WEBHOOK
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_alert_webhook_url_disables_alerts(monkeypatch: pytest.MonkeyPatch, blank: str):
+    monkeypatch.setenv("PULSEOPS_ALERT_WEBHOOK_URL", blank)
+
+    assert _settings().alert_webhook_url.get_secret_value() == ""
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("ftp://files.example.com/hook", "http or https"),
+        ("discord.com/api/webhooks/1/x", "http or https"),
+        ("javascript:alert(1)", "http or https"),
+        ("https://", "must include a host"),
+        ("https:///path-only", "must include a host"),
+        ("https://user:pass@example.com/hook", "user info"),
+        ("https://token@example.com/hook", "user info"),
+        ("https://example.com:99999/hook", "not a valid URL"),
+        ("https://example.com/a b", "whitespace"),
+        ("https://example.com/\x00", "control characters"),
+    ],
+)
+def test_alert_webhook_url_rejects_invalid_urls(url: str, reason: str):
+    with pytest.raises(ValidationError, match=reason):
+        _settings(alert_webhook_url=url)
+
+
+def test_alert_webhook_url_is_a_secret():
+    settings = _settings(alert_webhook_url=WEBHOOK)
+
+    assert isinstance(settings.alert_webhook_url, SecretStr)
+    assert "secret-token-value" not in repr(settings)
+    assert "secret-token-value" not in str(settings)
+
+
+def test_invalid_alert_webhook_url_fails_without_echoing_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PULSEOPS_ALERT_WEBHOOK_URL", "ftp://u:secret-token-value@example.com/")
+
+    with pytest.raises(ConfigurationError) as caught:
+        get_settings()
+
+    assert "alert_webhook_url" in caught.value.detail
+    assert "secret-token-value" not in caught.value.detail
+    assert caught.value.exit_code == 78

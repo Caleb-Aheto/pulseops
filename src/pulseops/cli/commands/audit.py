@@ -22,6 +22,8 @@ from pulseops.core.config import get_settings
 from pulseops.domain.enums import LogFormat, Severity
 from pulseops.schemas.audits import AuditReportRead, AuditReportSummary
 from pulseops.schemas.common import Page
+from pulseops.schemas.monitors import MonitorRead
+from pulseops.services.alerts import open_alert_notifier
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import (
     DEFAULT_INTERVAL_SECONDS,
@@ -52,13 +54,21 @@ MAX_WATCH_INTERVAL_SECONDS: Final = 3600
 watch_sleep: Sleep = asyncio.sleep
 
 
+async def _monitor(
+    session_factory: async_sessionmaker[AsyncSession], clock: Clock, monitor: str | None
+) -> MonitorRead | None:
+    """The monitor called ``monitor``; ``NotFoundError`` (exit 3) if there is none."""
+    if monitor is None:
+        return None
+    return await MonitorService(session_factory, clock).get_by_name(monitor)
+
+
 async def _monitor_id(
     session_factory: async_sessionmaker[AsyncSession], clock: Clock, monitor: str | None
 ) -> uuid.UUID | None:
     """The id of the monitor called ``monitor``; ``NotFoundError`` (exit 3) if there is none."""
-    if monitor is None:
-        return None
-    return (await MonitorService(session_factory, clock).get_by_name(monitor)).id
+    found = await _monitor(session_factory, clock, monitor)
+    return found.id if found is not None else None
 
 
 async def _run_audit(
@@ -113,18 +123,30 @@ async def _watch(
     from_beginning: bool,
     on_report: ReportCallback,
 ) -> None:
-    """Tail ``path`` and audit each batch of new lines until SIGINT or SIGTERM (§12.5)."""
+    """Tail ``path`` and audit each batch of new lines until SIGINT or SIGTERM (§12.5).
+
+    With ``PULSEOPS_ALERT_WEBHOOK_URL`` set, warning and critical batches are also alerted (§8.6).
+    """
     settings = get_settings()
     clock = SystemClock()
     stop = asyncio.Event()
     with stop_on_signals(stop):
-        async with session_factory_scope() as session_factory:
-            target = WatchTarget(path, fmt, await _monitor_id(session_factory, clock, monitor))
+        async with (
+            session_factory_scope() as session_factory,
+            open_alert_notifier(settings) as notifier,
+        ):
+            found = await _monitor(session_factory, clock, monitor)
+            target = (
+                WatchTarget(path, fmt, found.id, found.name, found.url)
+                if found is not None
+                else WatchTarget(path, fmt)
+            )
             watcher = LogWatcher(
                 AuditService(session_factory, clock, settings),
                 target,
                 max_bytes=settings.audit_max_upload_bytes,
                 sleep=watch_sleep,
+                notifier=notifier,
             )
             await watcher.start(from_beginning=from_beginning)
             start = "the beginning" if from_beginning else "the end"

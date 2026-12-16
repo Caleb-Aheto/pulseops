@@ -8,7 +8,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import pytest
+import respx
 from typer.testing import CliRunner, Result
 
 from pulseops.cli.commands import audit as audit_command
@@ -345,6 +347,38 @@ def test_watch_attaches_reports_to_a_named_monitor(cli: Cli, monkeypatch: pytest
     assert result.exit_code == 0, result.output
     [report] = _list(cli).items
     assert report.monitor_id == monitor.id
+
+
+def test_watch_alerts_the_webhook_for_a_warning_batch(cli: Cli, monkeypatch: pytest.MonkeyPatch):
+    webhook_url = "https://hooks.example.test/cli/secret-token"
+    monkeypatch.setenv("PULSEOPS_ALERT_WEBHOOK_URL", webhook_url)
+    get_settings.cache_clear()  # the fixture's `db upgrade` cached the old settings
+    added = cli.invoke("monitor", "add", "edge", "https://edge.example.test/", "--json")
+    assert added.exit_code == 0, added.output
+    log = cli.write("access.log", NGINX_LOG.read_bytes())  # AUD004 fires: a warning
+    _stop_after_writes(monkeypatch, log, JSONL_200)  # an unparseable nginx line: rejected batch
+
+    with respx.mock(assert_all_mocked=True) as router:
+        webhook = router.post(webhook_url).mock(return_value=httpx.Response(204))
+        result = cli.invoke(
+            "audit",
+            "watch",
+            str(log),
+            "--format",
+            "nginx_combined",
+            "--from-beginning",
+            "--monitor",
+            "edge",
+        )
+
+    assert result.exit_code == 0, result.output
+    assert webhook.call_count == 1
+    payload = json.loads(webhook.calls.last.request.content)
+    assert payload["event"] == "audit.findings"
+    assert payload["severity"] == "warning"
+    assert payload["monitor"]["name"] == "edge"
+    assert payload["audit_report"]["source_name"] == "access.log"
+    assert "secret-token" not in result.output
 
 
 def test_watch_keeps_going_after_a_rejected_batch(cli: Cli, monkeypatch: pytest.MonkeyPatch):

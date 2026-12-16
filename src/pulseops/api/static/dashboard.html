@@ -48,6 +48,9 @@ button { border: 1px solid var(--border); background: var(--surface); border-rad
 button:hover:not(:disabled) { border-color: var(--ink-2); }
 button:disabled { opacity: 0.55; cursor: progress; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.danger { color: var(--critical); }
+button.danger:hover:not(:disabled) { border-color: var(--critical); }
+label.remember { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
 .conn { font-size: 12px; color: var(--ink-2); }
 .conn[data-state="connected"], .conn[data-state="open"] { color: var(--ink); }
 .notice { padding: 10px 14px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); }
@@ -114,6 +117,9 @@ form.inline .form-actions { display: flex; gap: 8px; align-items: center; }
   background: var(--page); padding: 8px; border-radius: 6px; max-height: 260px; overflow: auto; }
 .finding summary { cursor: pointer; color: var(--ink-2); font-size: 12px; margin-top: 4px; }
 tr.detail > td { background: var(--page); }
+.checks { padding: 4px 4px 8px; display: grid; gap: 6px; }
+.checks table th, .checks table td { padding: 4px 10px; }
+.checks td.error { max-width: 420px; overflow-wrap: anywhere; color: var(--ink-2); }
 code { font-family: var(--mono); font-size: 12px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 </style>
@@ -126,6 +132,7 @@ code { font-family: var(--mono); font-size: 12px; }
     <input type="password" id="token-input" name="token" placeholder="API token (PULSEOPS_API_TOKEN)" autocomplete="off" spellcheck="false">
     <button type="submit" class="primary" id="connect-button">Connect</button>
     <button type="button" id="disconnect-button">Disconnect</button>
+    <label class="remember" title="Keep the token in this browser's localStorage until you press Disconnect. Unchecked, it lives in this tab only (sessionStorage)."><input type="checkbox" id="remember-token"> Remember token on this device</label>
     <span class="conn" id="connection-status" data-state="idle" role="status">Not connected</span>
   </form>
 </header>
@@ -223,6 +230,7 @@ code { font-family: var(--mono); font-size: 12px; }
   const AUTO_REFRESH_KEY = "pulseops.autoRefresh";
   const REFRESH_MS = 10000;
   const PAGE_LIMIT = 200;
+  const RECENT_CHECKS = 10;
   const SEVERITY_ORDER = ["critical", "warning", "info", "none"];
 
   const state = {
@@ -230,6 +238,9 @@ code { font-family: var(--mono); font-size: 12px; }
     monitorNames: new Map(),
     expanded: new Set(),
     reports: new Map(),
+    uptimes: [],
+    checksOpen: new Set(),
+    probeRuns: new Map(),
     lastReports: null,
     authNotice: false,
     timer: null,
@@ -261,6 +272,7 @@ code { font-family: var(--mono); font-size: 12px; }
   const MONITOR_TONES = { up: "good", down: "critical", unknown: "neutral" };
   const SEVERITY_TONES = { critical: "critical", warning: "warning", info: "info", none: "neutral" };
   const AUDIT_STATUS_TONES = { completed: "good", failed: "critical", running: "info" };
+  const OUTCOME_TONES = { success: "good", failure: "critical", timeout: "warning", error: "critical" };
 
   // --- API access -----------------------------------------------------------------------
 
@@ -282,8 +294,26 @@ code { font-family: var(--mono); font-size: 12px; }
     }
   }
 
+  // The token lives in sessionStorage (this tab only, gone when it closes) unless "Remember
+  // token on this device" is checked: then it lives in localStorage until Disconnect (§10.2).
   function storedToken() {
-    return sessionStorage.getItem(TOKEN_KEY) || "";
+    return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || "";
+  }
+
+  function tokenRemembered() {
+    return Boolean(localStorage.getItem(TOKEN_KEY));
+  }
+
+  function forgetToken() {
+    sessionStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_KEY);
+  }
+
+  function saveToken(token, remember) {
+    forgetToken();
+    if (!token) return;
+    if (remember) localStorage.setItem(TOKEN_KEY, token);
+    else sessionStorage.setItem(TOKEN_KEY, token);
   }
 
   // Every call site passes its method and path template as string literals: the API tests
@@ -423,13 +453,31 @@ code { font-family: var(--mono); font-size: 12px; }
       api("GET", "api/v1/incidents", { query: { status: "open", limit: 1 } }),
       api("GET", "api/v1/audit-reports", { query: { limit: 20 } }),
     ]);
-    const uptimes = await Promise.all(monitors.map(loadUptime));
+    const ids = new Set(monitors.map((monitor) => monitor.id));
+    for (const id of state.checksOpen) if (!ids.has(id)) state.checksOpen.delete(id);
+    for (const id of state.probeRuns.keys()) if (!state.checksOpen.has(id)) state.probeRuns.delete(id);
+    const [uptimes] = await Promise.all([
+      Promise.all(monitors.map(loadUptime)),
+      Promise.all([...state.checksOpen].map(loadProbeRuns)),
+    ]);
     state.monitors = monitors;
+    state.uptimes = uptimes;
     state.monitorNames = new Map(monitors.map((monitor) => [monitor.id, monitor.name]));
     renderMonitors(monitors, uptimes);
     renderMonitorOptions(monitors);
     renderIncidents(incidents, openIncidents.total);
     await renderReports(reports);
+  }
+
+  async function loadProbeRuns(monitorId) {
+    try {
+      const page = await api("GET", "api/v1/monitors/{monitor_id}/probe-runs", {
+        params: { monitor_id: monitorId }, query: { limit: RECENT_CHECKS },
+      });
+      state.probeRuns.set(monitorId, page);
+    } catch (error) {
+      state.probeRuns.set(monitorId, { error: error.message });
+    }
   }
 
   function clearData() {
@@ -442,6 +490,10 @@ code { font-family: var(--mono); font-size: 12px; }
     state.reports.clear();
     state.expanded.clear();
     state.lastReports = null;
+    state.monitors = [];
+    state.uptimes = [];
+    state.checksOpen.clear();
+    state.probeRuns.clear();
   }
 
   // A refresh requested while one runs is queued, never dropped, so an action's result shows.
@@ -491,7 +543,8 @@ code { font-family: var(--mono); font-size: 12px; }
 
   function renderMonitors(monitors, uptimes) {
     const counts = { up: 0, down: 0, paused: 0 };
-    const rows = monitors.map((monitor, index) => {
+    const rows = [];
+    monitors.forEach((monitor, index) => {
       if (!monitor.enabled) counts.paused += 1;
       else if (monitor.status === "up") counts.up += 1;
       else if (monitor.status === "down") counts.down += 1;
@@ -500,7 +553,11 @@ code { font-family: var(--mono); font-size: 12px; }
       const statusCell = el("td", { class: "nowrap" },
         badge(monitor.status.toUpperCase(), MONITOR_TONES[monitor.status] || "neutral"));
       if (!monitor.enabled) statusCell.append(badge("PAUSED", "paused", "Paused: not probed on schedule"));
-      return el("tr", { "data-monitor-id": monitor.id },
+      const checksOpen = state.checksOpen.has(monitor.id);
+      const checksToggle = actionButton(checksOpen ? "Checks ▾" : "Checks ▸", () => toggleChecks(monitor.id));
+      checksToggle.setAttribute("aria-expanded", String(checksOpen));
+      checksToggle.title = `Show the latest ${RECENT_CHECKS} checks`;
+      rows.push(el("tr", { "data-monitor-id": monitor.id },
         statusCell,
         el("td", { text: monitor.name }),
         el("td", { class: "url" }, monitorLink(monitor)),
@@ -510,8 +567,11 @@ code { font-family: var(--mono); font-size: 12px; }
         timeCell(monitor.last_probe_at, true),
         el("td", { class: "actions" },
           actionButton("Check now", () => checkNow(monitor)),
-          actionButton(monitor.enabled ? "Pause" : "Resume", () => togglePause(monitor))),
-      );
+          actionButton(monitor.enabled ? "Pause" : "Resume", () => togglePause(monitor)),
+          checksToggle,
+          actionButton("Delete", () => deleteMonitor(monitor), "danger")),
+      ));
+      if (checksOpen) rows.push(checksRow(monitor));
     });
     $("monitors-body").replaceChildren(...rows);
     $("monitors-empty").hidden = rows.length > 0;
@@ -530,6 +590,50 @@ code { font-family: var(--mono); font-size: 12px; }
       return el("span", { text: monitor.url });
     }
     return el("a", { href: parsed.href, target: "_blank", rel: "noopener noreferrer", text: monitor.url });
+  }
+
+  function checksRow(monitor) {
+    const data = state.probeRuns.get(monitor.id);
+    const cell = el("td", { colspan: 8 });
+    const container = el("div", { class: "checks" });
+    cell.append(container);
+    if (!data) {
+      container.append(el("div", { class: "muted", text: "Loading recent checks…" }));
+    } else if (data.error) {
+      container.append(el("div", { class: "muted", text: `Could not load recent checks: ${data.error}` }));
+    } else if (!data.items.length) {
+      container.append(el("div", { class: "muted", text: "No checks yet: the first scheduled probe runs within one interval, or use Check now." }));
+    } else {
+      container.append(el("div", { class: "muted", text: `Latest ${data.items.length} of ${data.total} check(s) of ${monitor.name}, newest first` }));
+      const rows = data.items.map((run) => el("tr", { "data-probe-run-id": run.id },
+        timeCell(run.started_at, false),
+        el("td", { text: run.trigger }),
+        el("td", { class: "nowrap" }, badge(run.outcome.toUpperCase(), OUTCOME_TONES[run.outcome] || "neutral")),
+        el("td", { class: "num", text: run.status_code ?? "–" }),
+        el("td", { class: "num", text: millis(run.duration_ms) }),
+        el("td", { class: "num", text: run.attempts }),
+        el("td", { class: "error", text: [run.error_type, run.error_message].filter(Boolean).join(": ") || "–" }),
+      ));
+      container.append(el("div", { class: "table-wrap" }, el("table", {},
+        el("thead", {}, el("tr", {},
+          el("th", { text: "Started" }), el("th", { text: "Trigger" }), el("th", { text: "Outcome" }),
+          el("th", { class: "num", text: "HTTP" }), el("th", { class: "num", text: "Duration" }),
+          el("th", { class: "num", text: "Attempts" }), el("th", { text: "Error" }))),
+        el("tbody", {}, ...rows))));
+    }
+    return el("tr", { class: "detail", "data-checks-for": monitor.id }, cell);
+  }
+
+  async function toggleChecks(monitorId) {
+    if (state.checksOpen.has(monitorId)) {
+      state.checksOpen.delete(monitorId);
+      state.probeRuns.delete(monitorId);
+    } else {
+      state.checksOpen.add(monitorId);
+      renderMonitors(state.monitors, state.uptimes);
+      await loadProbeRuns(monitorId);
+    }
+    renderMonitors(state.monitors, state.uptimes);
   }
 
   function renderMonitorOptions(monitors) {
@@ -653,8 +757,8 @@ code { font-family: var(--mono); font-size: 12px; }
 
   // --- Actions --------------------------------------------------------------------------
 
-  function actionButton(label, handler) {
-    const button = el("button", { type: "button", text: label });
+  function actionButton(label, handler, tone) {
+    const button = el("button", { type: "button", class: tone, text: label });
     button.addEventListener("click", async () => {
       button.disabled = true;
       try {
@@ -698,6 +802,19 @@ code { font-family: var(--mono); font-size: 12px; }
         ? api("POST", "api/v1/monitors/{monitor_id}/pause", options)
         : api("POST", "api/v1/monitors/{monitor_id}/resume", options)),
       (updated) => `${updated.name} ${updated.enabled ? "resumed" : "paused"}.`,
+    );
+  }
+
+  function deleteMonitor(monitor) {
+    const question = `Delete monitor "${monitor.name}"?\n\nIts probe history and incidents are deleted too. This cannot be undone.`;
+    if (!window.confirm(question)) return Promise.resolve();
+    return runAction(
+      () => api("DELETE", "api/v1/monitors/{monitor_id}", { params: { monitor_id: monitor.id } }),
+      () => {
+        state.checksOpen.delete(monitor.id);
+        state.probeRuns.delete(monitor.id);
+        return `Monitor ${monitor.name} deleted.`;
+      },
     );
   }
 
@@ -797,18 +914,26 @@ code { font-family: var(--mono); font-size: 12px; }
     const input = $("token-input");
     const token = input.value.trim();
     input.value = "";
-    if (token) sessionStorage.setItem(TOKEN_KEY, token);
-    else sessionStorage.removeItem(TOKEN_KEY);
+    saveToken(token, $("remember-token").checked);
     clearNotice();
     refresh();
   }
 
   function disconnect() {
-    sessionStorage.removeItem(TOKEN_KEY);
+    forgetToken();
+    $("remember-token").checked = false;
     $("token-input").value = "";
     clearData();
     clearNotice();
     setConnection("idle", "Disconnected");
+  }
+
+  // Moves a saved token between the two stores as soon as the box is ticked or cleared.
+  function setRemember(remember) {
+    const token = storedToken();
+    if (!token) return;
+    saveToken(token, remember);
+    setConnection("connected", remember ? "Token remembered on this device" : "Token saved for this tab");
   }
 
   function setAutoRefresh(enabled) {
@@ -819,6 +944,7 @@ code { font-family: var(--mono); font-size: 12px; }
 
   $("token-form").addEventListener("submit", connect);
   $("disconnect-button").addEventListener("click", disconnect);
+  $("remember-token").addEventListener("change", (event) => setRemember(event.currentTarget.checked));
   $("refresh-button").addEventListener("click", () => refresh());
   $("auto-refresh").addEventListener("change", (event) => setAutoRefresh(event.currentTarget.checked));
   $("add-monitor-button").addEventListener("click", () => {
@@ -838,7 +964,10 @@ code { font-family: var(--mono); font-size: 12px; }
   const autoRefresh = sessionStorage.getItem(AUTO_REFRESH_KEY) !== "0";
   $("auto-refresh").checked = autoRefresh;
   setAutoRefresh(autoRefresh);
-  if (storedToken()) setConnection("connected", "Token saved for this tab");
+  $("remember-token").checked = tokenRemembered();
+  if (storedToken()) {
+    setConnection("connected", tokenRemembered() ? "Token remembered on this device" : "Token saved for this tab");
+  }
   refresh();
 })();
 </script>

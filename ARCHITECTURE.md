@@ -1,6 +1,7 @@
 # PulseOps Architecture
 
-> **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5) and web dashboard (§10.2).
+> **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5), web dashboard (§10.2) and
+> webhook alerts (§8.6).
 > This is the source of truth
 > for structure, data model, API contract and runtime rules. Code that disagrees with this
 > document is a bug **in one of them**: fix the code, or change this document in the same PR and
@@ -53,19 +54,22 @@ against a set of deterministic rules.
   new lines into an ordinary `AuditReport`, from the CLI or as worker jobs.
 - **v0.2:** a built-in web dashboard (§10.2) at `GET /dashboard`: one static page whose script
   reads and drives the public `/api/v1` routes with the operator's bearer token.
+- **v0.2:** outbound webhook alerts (§8.6): an optional `PULSEOPS_ALERT_WEBHOOK_URL` receives a
+  JSON alert (Discord- and Slack-ready) when an incident opens, reopens or resolves, and when a
+  live-watcher batch has warning or critical findings.
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
 
 **Non-goals (v0.1)**: deferred to the backlog icebox
 
-- Outbound notifications (email, Slack, webhooks). Incidents are visible through the API, CLI and
-  structured logs only.
+- Notifications beyond one generic webhook (§8.6): no email, several targets, per-monitor
+  routing, alert cooldowns, retries, signed payloads or a delivery log.
 - Non-HTTP probes (TCP, ICMP, DNS, TLS-expiry), custom request headers and bodies.
 - Multiple worker replicas or distributed locking. There is exactly one scheduler.
 - A log shipping or indexing pipeline. The audit engine analyses batches and stores aggregates
   only, never raw log lines. The live watcher (§12.5) only polls files and feeds each batch of
   new lines to that same engine.
 - A web UI beyond the built-in dashboard (§10.2): no user accounts, server-side sessions,
-  charts or history views. Also multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
+  charts or long-range history views (the dashboard shows each monitor's latest 10 checks only). Also multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
 
 ---
 
@@ -92,7 +96,7 @@ against a set of deterministic rules.
   ┌──────────────────────────────────────────────────────────────────────────────────┐
   │ Service layer: pulseops.services  (async, framework-free, unit-of-work per call) │
   │  MonitorService · ProbeService · IncidentService · UptimeService ·               │
-  │  AuditService · LogWatcher · RetentionService                                    │
+  │  AuditService · LogWatcher · RetentionService · AlertNotifier                    │
   └───────┬──────────────────────┬─────────────────────────┬─────────────────────────┘
           │                      │                         │
           ▼                      ▼                         ▼
@@ -122,7 +126,8 @@ against a set of deterministic rules.
 | Log audit | API multipart upload or CLI `audit run` → `AuditService` → `asyncio.to_thread(engine.run)` → persist `AuditReport` |
 | Live log watch | CLI `audit watch` loop or worker job `watch:<n>` → `LogWatcher.poll_once()` → `LogTailer.read()` (new complete lines) → `AuditService.run_audit()` → one `AuditReport` per non-empty batch (§12.5) |
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
-| Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` → the same routers and services as any API client (§10.2) |
+| Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL` (§8.6) |
+| Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` (or `localStorage` when remembered) → the same routers and services as any API client (§10.2) |
 
 ---
 
@@ -132,7 +137,7 @@ against a set of deterministic rules.
 |---|---|---|---|
 | CLI | `pulseops <cmd>` | Admin, local checks, audits, live log watches, migrations | ad hoc |
 | API | `pulseops serve` | HTTP API, health/readiness | 1..N (stateless) |
-| Worker | `pulseops worker` | Scheduling, probing, incident evaluation, retention, log watching (`PULSEOPS_WATCH_PATHS`) | **exactly 1** |
+| Worker | `pulseops worker` | Scheduling, probing, incident evaluation, retention, log watching (`PULSEOPS_WATCH_PATHS`), webhook alerts (`PULSEOPS_ALERT_WEBHOOK_URL`) | **exactly 1** |
 | Migrations | `pulseops db upgrade` | Alembic upgrade to `head` | once per deploy, before API and worker start |
 
 **Topologies**
@@ -264,7 +269,8 @@ pulseops/
 │   │   ├── audits.py                 # run_audit(stream, fmt, ...), list, get
 │   │   ├── log_watch.py              # LogTailer, LogWatcher, parse_watch_paths (§12.5)
 │   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
-│   │   └── retention.py              # prune probe_runs older than retention
+│   │   ├── retention.py              # prune probe_runs older than retention
+│   │   └── alerts.py                 # Alert, payload builders, Null/WebhookNotifier (§8.6)
 │   ├── probes/
 │   │   ├── result.py                 # ProbeSpec, ProbeResult (frozen dataclasses)
 │   │   └── http.py                   # HttpProber: execution, retries, classification
@@ -444,6 +450,13 @@ class Severity(enum.StrEnum):
     INFO = "info"
     WARNING = "warning"
     CRITICAL = "critical"
+
+
+class AlertEvent(enum.StrEnum):  # not persisted; the `event` of a webhook alert (§8.6)
+    INCIDENT_OPENED = "incident.opened"
+    INCIDENT_REOPENED = "incident.reopened"
+    INCIDENT_RESOLVED = "incident.resolved"
+    AUDIT_FINDINGS = "audit.findings"
 ```
 
 ```python
@@ -902,6 +915,81 @@ Applying a decision (`IncidentService.apply`, same transaction as the `ProbeRun`
 - `summarize` issues at most 3 SQL statements, whatever the history size: the monitor lookup,
   the window's scheduled runs and the overlapping incidents.
 
+### 8.6 Outbound alerts (`services/alerts.py`, v0.2)
+
+```text
+ProbeService.run_scheduled ── commit ─► incident_alert() ──┐
+  (OPEN, REOPEN, RESOLVE)                                  ├─► AlertNotifier.notify() ─► background task ─► POST webhook
+LogWatcher.poll_once ──── report ────► audit_alert() ──────┘    returns at once           ≤ 5 s, no retries
+  (completed, warning or critical)                                                      2xx: alert.sent · else: alert.failed
+```
+
+- **Opt-in.** `PULSEOPS_ALERT_WEBHOOK_URL` (§13) names one webhook. Empty, the default, means a
+  `NullNotifier` and no outbound request at all. A set value must be an absolute `http`/`https`
+  URL with a host and without userinfo; anything else fails settings validation
+  (`ConfigurationError`, exit 78) without echoing the value.
+- **Triggers.** Only these four:
+
+  | Source | `event` | `severity` | When |
+  |---|---|---|---|
+  | Scheduled probe | `incident.opened` | `critical` | the decision is `OPEN` (§8.3) |
+  | Scheduled probe | `incident.reopened` | `critical` | the decision is `REOPEN` |
+  | Scheduled probe | `incident.resolved` | `info` | the decision is `RESOLVE` |
+  | Live log watcher (§12.5) | `audit.findings` | the report's `max_severity` | a `completed` batch report whose `max_severity` is `warning` or `critical` |
+
+  `EXTEND` and `NONE` decisions, manual probes (ADR-5), `info`/`none` reports, rejected or failed
+  batches and uploaded audits (`audit run`, §10 row 16) never alert.
+- **After the commit, off the caller's path.** `ProbeService` builds the alert inside the probe
+  transaction (it reads the incident it just wrote) but hands it over only after the commit, so
+  a webhook never hears about state that could still roll back, and a notifier failure cannot
+  roll anything back. `notify()` is synchronous: it starts a background task and returns, so a
+  slow webhook never stretches a probe or watch job, holds a transaction open or delays the next
+  run.
+- **Delivery, best effort.** The notifier owns one `httpx.AsyncClient` (TLS verified, redirects
+  **not** followed, `User-Agent: pulseops/<version> (+alert-webhook)`). Each alert is one JSON
+  `POST` under a 5 s `asyncio.timeout`; the response body is never read. A 2xx answer logs
+  `alert.sent`. Any other status (3xx included), an `httpx.HTTPError`, an invalid URL or the
+  deadline logs `alert.failed` at WARNING with the status code or error class, and the alert is
+  dropped: no retries, no queue, no delivery log. At most 100 deliveries run at once; a new
+  alert beyond that logs `alert.dropped`. Closing the notifier waits up to 2 s for deliveries in
+  flight, then cancels them (`alert.cancelled`).
+- **Who sends.** The worker and the embedded worker open the notifier before the probe clients
+  and close it after the scheduler has stopped (§3), so alerts raised by the last jobs still get
+  their grace. `pulseops audit watch` opens its own for the watch. The API process itself, the
+  CLI's `monitor check` and `audit run` send none.
+- **Payload.** One JSON object:
+
+  ```json
+  {
+    "source": "pulseops",
+    "version": "0.2.0",
+    "event": "incident.opened",
+    "title": "payments-api is down: status_mismatch",
+    "severity": "critical",
+    "summary": "payments-api failed 3 consecutive scheduled probe(s). Last error: Unexpected status 503; expected 200.",
+    "timestamp": "2026-12-16T10:15:00Z",
+    "monitor": {"id": "…", "name": "payments-api", "url": "https://payments.example.com/health"},
+    "incident": {"id": "…", "status": "open", "title": "…", "opened_at": "…", "resolved_at": null,
+                 "acknowledged_at": null, "reopen_count": 0, "failed_probe_count": 3, "last_error": "…"},
+    "audit_report": null,
+    "content": "[PulseOps] CRITICAL: payments-api is down: status_mismatch\n…\nMonitor: payments-api (https://…)",
+    "text": "[PulseOps] CRITICAL: payments-api is down: status_mismatch\n…",
+    "allowed_mentions": {"parse": []}
+  }
+  ```
+
+  - `timestamp` is when it happened: the probe time, or the report's `completed_at`. All
+    timestamps are ISO-8601 UTC with `Z`, as in the API.
+  - `monitor` is `null` for a watched file with no monitor. For a watched file it is the monitor
+    as resolved when the watch started.
+  - `audit_report` (for `audit.findings`) holds `id`, `source_name`, `log_format`, `status`,
+    `max_severity`, the line counts, the window and `findings` as `rule_id`, `severity`, `title`
+    and `detail`. Finding `evidence` (client IPs, paths) and `summary` stay in the report (§15).
+  - `content` (Discord) and `text` (Slack) carry the same ready-to-read message: severity and
+    title, the summary, and the monitor. `content` is capped at 2000 characters; `text` escapes
+    `&`, `<` and `>` as Slack requires. `allowed_mentions` stops Discord from turning any text
+    into a ping. Any other receiver can ignore these three fields.
+
 ---
 
 ## 9. Error handling
@@ -1040,7 +1128,11 @@ dependency. The template is read once at import and shipped in the wheel.
   calls `/readyz` and the `/api/v1` routes with `fetch` (paths relative to the page, so it also
   works behind a path prefix) and sends `Authorization: Bearer <token>` on `/api/v1/*` calls.
   The operator types the token into the token bar; **Connect** keeps it in `sessionStorage`
-  (this tab only, gone when the tab closes) and **Disconnect** removes it and clears the panels.
+  (this tab only, gone when the tab closes), or in `localStorage` when **Remember token on this
+  device** is ticked (off by default; the token then survives reloads, new tabs and browser
+  restarts in that browser profile). Ticking or clearing the box moves a saved token between the
+  two stores at once. `localStorage` holds nothing else. **Disconnect** removes the token from
+  both stores, clears the box and clears the panels.
   A `401` asks for the token. `/api/v1/*` auth is unchanged: the dashboard can do exactly what
   its token can do through the API.
 - **Response headers.** `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`,
@@ -1059,9 +1151,9 @@ dependency. The template is read once at import and shipped in the wheel.
 
 | Panel | Data (rows of §10) | Actions |
 |---|---|---|
-| Token bar | n/a | Connect / Disconnect |
+| Token bar | n/a | Connect / Disconnect, **Remember token on this device** |
 | Summary cards | readiness (2); total, up, down and paused monitors (3); open incidents (13, `status=open`); latest audit severity (17) | n/a |
-| Monitors | all pages of row 3; 24 h uptime % and p50/p95 latency per monitor (12, `window=24h`); `last_probe_at` | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **+ Add monitor** (4; problem+json errors shown in the form) |
+| Monitors | all pages of row 3; 24 h uptime % and p50/p95 latency per monitor (12, `window=24h`); `last_probe_at`; **Recent checks** on demand (11, `limit=10`: the latest ten runs of any trigger, newest first, in an expandable row refreshed with the page) | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the recent checks), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **+ Add monitor** (4; problem+json errors shown in the form) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
 | Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info | Upload form (16: `file`, `log_format`, optional `monitor_id`) |
 
@@ -1076,7 +1168,8 @@ Derived values, computed in the browser only:
 **Auto-refresh** reloads every panel every 10 s. It is on by default, the choice is kept per tab,
 and a hidden tab skips its ticks. A refresh requested while one is running is queued, never
 dropped, so an action's result always shows. One refresh costs four list requests, one request
-per 200 monitors and one uptime request per monitor (each at most three SQL statements, §8.5).
+per 200 monitors, one uptime request per monitor (each at most three SQL statements, §8.5) and
+one probe-runs request per monitor whose recent checks are expanded.
 
 ---
 
@@ -1256,6 +1349,9 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   and one `AuditReport` with the usual lifecycle, reject ratio and rules (`source_name` is the
   basename, `monitor_id` is optional). Rules run per batch, so a rule with a minimum request count
   (AUD001, AUD005, AUD006) fires only on batches that large.
+- **Alerts.** A `completed` report whose `max_severity` is `warning` or `critical` is handed to
+  the alert notifier (§8.6) after it is persisted, as an `audit.findings` alert with the watch's
+  monitor. Delivery runs in the background and never delays the next poll.
 - **Failures never stop the watcher.** `AuditRejectedError` logs `watch.rejected` (the report is
   persisted `failed`), any other `PulseOpsError` logs `watch.failed` with its `code`, and an
   `OSError` reading the file logs `watch.read_error`, all at WARNING. The batch is not retried
@@ -1303,6 +1399,7 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | `PULSEOPS_AUDIT_TOP_N` | int 1–100 | `10` | |
 | `PULSEOPS_WATCH_PATHS` | str | `""` | Comma-separated `path:format[:monitor_name]` log files the worker tails (§12.5). Empty: no watching. |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | int 1–3600 | `5` | Poll interval of the worker's log-watch jobs |
+| `PULSEOPS_ALERT_WEBHOOK_URL` | `SecretStr` | `""` | Webhook that receives incident and live-audit alerts (§8.6). Empty: no alerts. When set: an absolute `http`/`https` URL with a host and no userinfo. Never logged. |
 
 ---
 
@@ -1317,11 +1414,13 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   `incident.opened|reopened|extended|resolved|acknowledged|conflict`,
   `audit.completed|failed|rejected`,
   `watch.started|audited|rejected|failed|read_error|rotated|truncated|stopped` (path, offset or
-  report_id, batch_bytes), `worker.started|stopped|reconciled|job_error`,
+  report_id, batch_bytes), `alert.sent|failed|dropped|cancelled` (alert_event, the webhook's
+  host only, status_code or error_class), `worker.started|stopped|reconciled|job_error`,
   `retention.pruned`, `api.request` (method, path template, status, duration_ms, request_id),
   `api.internal_error` (error_class, method, path, request_id, with traceback; §9.2 unhandled).
-- Secrets (`api_token`, DB password) are never logged. The DB URL is logged with the password
-  masked.
+- Secrets (`api_token`, DB password, the alert webhook URL) are never logged. The DB URL is
+  logged with the password masked, and the webhook only by its host; the configured token,
+  password and webhook URL are also scrubbed from every rendered line.
 
 ---
 
@@ -1334,10 +1433,17 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   non-loopback address without a token.
 - **Dashboard** (§10.2): `/dashboard` is open but static. It carries no data, token or cookie,
   and every action goes through `/api/v1` with the bearer token, which the browser keeps in
-  `sessionStorage` for that tab only. A nonce-based CSP allows only the page's own inline script
+  `sessionStorage` for that tab only, unless the operator ticks **Remember token on this device**:
+  then it stays in `localStorage` until **Disconnect**, readable by anyone who can use that
+  browser profile, so leave it unticked on shared machines. A nonce-based CSP allows only the page's own inline script
   and style, `connect-src 'self'`, no framing and no form posts. The script writes API values
   as text only. Anyone who can run script on the API's origin could read the token from
   `sessionStorage`, so serve nothing else from that origin.
+- **Alert webhook** (§8.6): the URL is a secret (chat webhook URLs carry their token in the
+  path): it is a `SecretStr`, never logged and scrubbed from log lines. Redirects are not
+  followed, so a webhook cannot bounce alerts to another host. Payloads carry no finding
+  evidence and disable chat mentions. Error text in an incident's `last_error` comes from the
+  probed service and is sent as is.
 - **Uploads**: size-capped, streamed, processed in a worker thread, never written to a permanent
   location and never executed. `source_name` stores the basename only.
 - **Data**: audit evidence can contain client IPs, which are personal data in some
@@ -1359,10 +1465,11 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | Prober | `tests/probes/` | respx, fake sleep | Every row of §7.2. No real network, ever (`respx.mock(assert_all_mocked=True)`). |
 | Persistence | `tests/db/`, `tests/repositories/` | real SQLite file in `tmp_path`; Postgres when `PULSEOPS_TEST_DATABASE_URL` is set | No mocking of SQLAlchemy. Migration test: upgrade → downgrade → upgrade on an empty DB, plus `alembic check` (no drift). |
 | Services | `tests/services/` | frozen `Clock`, respx | Full transaction semantics, invariants I1–I7 |
+| Alerts | `tests/services/test_alerts.py`, plus the probing, log-watch, worker and CLI tests | respx, recording notifiers, an `asyncio.Event` for a hanging webhook | Payload shape, triggers, hand-off after the commit, failure and hang resilience, no URL in logs, no real waits |
 | Log watcher | `tests/services/test_log_watch.py` | real files in `tmp_path`, fake `sleep` | Rotation, truncation, partial lines, rejection resilience, clean stop; no real waits |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
-| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI |
+| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token, `confirm()` before delete |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
 
@@ -1385,3 +1492,4 @@ deprecation warning is a failing test.
 | ADR-8 | The audit engine is synchronous and pure, run through `asyncio.to_thread` | Easy to test deterministically. CPU work never blocks the event loop. |
 | ADR-9 | The live log watcher polls with `os.fstat` identity and a byte offset, and audits each batch as an ordinary report | No new dependency and the same behaviour on Linux, Windows and bind mounts. Detection lags by up to one interval; offsets are not persisted across restarts. |
 | ADR-10 | The web dashboard is one static page with inline vanilla JS, served by the API and calling the public `/api/v1` routes from the browser with the operator's bearer token | No dependency, no build step, no server-side session and no second auth path: the page can do only what its token can do through the API. Inline code needs a per-response CSP nonce. Refreshing costs one uptime request per monitor. |
+| ADR-11 | Alerts go to one generic webhook. They are built in the probe or watch path, handed over after the commit and delivered from a background task with a 5 s deadline, no retries and no delivery log. The payload adds `content`/`text` for Discord and Slack. | No dependency and no schema change, and a slow or failing webhook can never delay or roll back probes, incidents or audits. Delivery is best effort: an alert lost to a webhook outage survives only as an `alert.failed` log line. |
