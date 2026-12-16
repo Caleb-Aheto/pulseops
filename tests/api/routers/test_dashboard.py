@@ -1,4 +1,4 @@
-"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, issue #38).
+"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, #38, #40).
 
 The page is static HTML with an inline script; these tests check what the server controls:
 the route, its auth stance, its security headers and nonce, and the safety and API contract
@@ -32,6 +32,7 @@ REQUIRED_IDS: Final = (
     "token-input",
     "connect-button",
     "disconnect-button",
+    "remember-token",
     "connection-status",
     "auto-refresh",
     "refresh-button",
@@ -221,7 +222,6 @@ def test_the_page_has_no_inline_event_handlers_or_style_attributes(page: PageIns
         "new Function",
         'setTimeout("',
         'setInterval("',
-        "localStorage",
     ],
 )
 def test_the_script_never_turns_strings_into_markup_or_code(page: PageInspector, sink: str):
@@ -236,6 +236,67 @@ def test_the_token_lives_in_session_storage_and_is_sent_as_a_bearer_header(page:
     # Only `/api/v1/*` calls carry the token (not `/readyz`), and never as a cookie.
     assert 'template.startsWith("api/v1/")' in script
     assert "document.cookie" not in script
+
+
+# One `localStorage` access in the dashboard script, e.g. `localStorage.getItem(TOKEN_KEY)`.
+LOCAL_STORAGE_CALL: Final = re.compile(r"localStorage\.(\w+)\(([^)]*)\)")
+
+
+def test_local_storage_holds_only_the_token_and_only_when_remember_is_checked(
+    page: PageInspector,
+):
+    script = page.script
+
+    calls = LOCAL_STORAGE_CALL.findall(script)
+    # Every access names the token key: nothing else is ever kept across browser restarts.
+    assert set(calls) == {
+        ("getItem", "TOKEN_KEY"),
+        ("removeItem", "TOKEN_KEY"),
+        ("setItem", "TOKEN_KEY, token"),
+    }
+    assert script.count("localStorage.") == len(calls)  # no access the regex missed
+    # The token is written to localStorage only on the "remember" branch, and to
+    # sessionStorage otherwise.
+    assert "if (remember) localStorage.setItem(TOKEN_KEY, token);" in script
+    assert "else sessionStorage.setItem(TOKEN_KEY, token);" in script
+    assert script.count("localStorage.setItem(") == 1
+    # Disconnect forgets the token in both stores.
+    assert (
+        "sessionStorage.removeItem(TOKEN_KEY);\n    localStorage.removeItem(TOKEN_KEY);" in script
+    )
+    assert "forgetToken();" in script.split("function disconnect()", 1)[1].split("}", 1)[0]
+
+
+def test_the_remember_checkbox_is_labelled_and_outside_the_form_data(page: PageInspector):
+    [(_, checkbox)] = [
+        (tag, attrs) for tag, attrs in page.tags if attrs.get("id") == "remember-token"
+    ]
+
+    assert checkbox["type"] == "checkbox"
+    assert "name" not in checkbox  # never submitted, never stored as a form value
+    assert "checked" not in checkbox  # remembering is opt-in
+    assert "Remember token on this device" in dashboard.render_dashboard("n")
+
+
+def test_delete_asks_for_confirmation_before_calling_the_api(page: PageInspector):
+    script = page.script
+    body = script.split("function deleteMonitor(monitor) {", 1)[1].split("\n  }\n", 1)[0]
+
+    confirm_at = body.index("window.confirm(")
+    assert body.index('api("DELETE", "api/v1/monitors/{monitor_id}"') > confirm_at
+    assert "if (!window.confirm(question)) return" in body
+    assert 'actionButton("Delete", () => deleteMonitor(monitor), "danger")' in script
+
+
+def test_recent_checks_load_the_ten_latest_probe_runs(page: PageInspector):
+    script = page.script
+
+    assert "const RECENT_CHECKS = 10;" in script
+    assert (
+        'api("GET", "api/v1/monitors/{monitor_id}/probe-runs", {\n'
+        "        params: { monitor_id: monitorId }, query: { limit: RECENT_CHECKS },"
+    ) in script
+    assert 'checksToggle.setAttribute("aria-expanded", String(checksOpen));' in script
 
 
 def test_the_script_auto_refreshes_every_ten_seconds(page: PageInspector):
@@ -273,6 +334,8 @@ def test_every_route_the_dashboard_calls_is_in_the_openapi_contract(
         ("GET", "/api/v1/monitors"),
         ("POST", "/api/v1/monitors"),
         ("GET", "/api/v1/monitors/{monitor_id}/uptime"),
+        ("GET", "/api/v1/monitors/{monitor_id}/probe-runs"),
+        ("DELETE", "/api/v1/monitors/{monitor_id}"),
         ("POST", "/api/v1/monitors/{monitor_id}/probe"),
         ("POST", "/api/v1/monitors/{monitor_id}/pause"),
         ("POST", "/api/v1/monitors/{monitor_id}/resume"),
