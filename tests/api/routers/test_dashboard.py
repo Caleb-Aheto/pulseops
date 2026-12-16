@@ -1,10 +1,11 @@
-"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, #38, #40).
+"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, #38, #40, #44).
 
 The page is static HTML with an inline script; these tests check what the server controls:
 the route, its auth stance, its security headers and nonce, and the safety and API contract
 of the shipped markup and script.
 """
 
+import inspect as source_inspect
 import re
 from html.parser import HTMLParser
 from typing import Final
@@ -19,7 +20,9 @@ from tests.conftest import FrozenClock
 from pulseops import __version__
 from pulseops.api.app import create_app
 from pulseops.api.routers import dashboard
+from pulseops.audit import rules
 from pulseops.core.config import Settings
+from pulseops.domain.enums import Severity, UptimeWindow
 from pulseops.schemas.monitors import MonitorCreate
 
 HTTP_METHODS: Final = frozenset({"get", "put", "post", "patch", "delete", "head", "options"})
@@ -49,6 +52,17 @@ REQUIRED_IDS: Final = (
     "incidents-table",
     "audits-table",
     "audit-form",
+    # #44: window switcher, p99 column, modal, audit filters, drop zone, toasts, tooltip.
+    "window-switcher",
+    "uptime-heading",
+    "p50-heading",
+    "p95-heading",
+    "p99-heading",
+    "monitor-dialog",
+    "severity-filter",
+    "audit-dropzone",
+    "toasts",
+    "tooltip",
 )
 
 
@@ -288,15 +302,58 @@ def test_delete_asks_for_confirmation_before_calling_the_api(page: PageInspector
     assert 'actionButton("Delete", () => deleteMonitor(monitor), "danger")' in script
 
 
-def test_recent_checks_load_the_ten_latest_probe_runs(page: PageInspector):
+def test_heartbeat_and_checks_share_the_thirty_latest_probe_runs(page: PageInspector):
     script = page.script
 
+    assert "const HEARTBEAT_TICKS = 30;" in script
     assert "const RECENT_CHECKS = 10;" in script
+    # One probe-runs page per monitor per refresh feeds both the heartbeat bar and the drawer.
     assert (
         'api("GET", "api/v1/monitors/{monitor_id}/probe-runs", {\n'
-        "        params: { monitor_id: monitorId }, query: { limit: RECENT_CHECKS },"
+        "        params: { monitor_id: monitorId }, query: { limit: HEARTBEAT_TICKS },"
     ) in script
+    assert "monitors.map((monitor) => loadProbeRuns(monitor.id))" in script
+    assert script.count('"api/v1/monitors/{monitor_id}/probe-runs"') == 1
+    # The drawer charts the 30 and lists the newest ten.
+    assert "data.items.slice(0, HEARTBEAT_TICKS).reverse()" in script
+    assert "const recent = data.items.slice(0, RECENT_CHECKS);" in script
     assert 'checksToggle.setAttribute("aria-expanded", String(checksOpen));' in script
+
+
+def test_the_heartbeat_bar_draws_one_tick_per_check_with_a_tooltip(page: PageInspector):
+    script = page.script
+    body = script.split("function heartbeat(monitor) {", 1)[1].split("\n  }\n", 1)[0]
+
+    # Missing checks pad the left, so the newest run is always the right-most tick.
+    assert "for (let index = runs.length; index < HEARTBEAT_TICKS; index += 1)" in body
+    assert '"data-outcome": run.outcome' in body
+    assert '"aria-label"' in body
+    # The tooltip names the time, the HTTP status and the latency, as text.
+    tip = script.split("function showRunTip(run, x, y) {", 1)[1].split("\n  }\n", 1)[0]
+    assert '["HTTP status", run.status_code ?? ' in tip
+    assert '["Latency", millis(run.duration_ms)]' in tip
+    assert "formatTime(run.started_at)" in tip
+    assert 'el("dd", { text: value })' in script
+
+
+def test_the_latency_chart_is_inline_svg_and_css_without_markup_strings(page: PageInspector):
+    script = page.script
+    rendered = dashboard.render_dashboard("n")
+
+    assert "document.createElementNS(SVG_NS, tag)" in script
+    assert 'svg("path", { class: "stroke", d: ' in script
+    assert "<canvas" not in rendered
+    # Gradient area: a CSS linear-gradient clipped to the series, set through the CSSOM.
+    assert "area.style.clipPath = `polygon(" in script
+    assert "node.style.setProperty(name, value)" in script
+    assert 'setAttribute("style"' not in script
+    assert "cssText" not in script
+    # Pills use the API's nearest-rank percentile rule (§8.5).
+    assert "sorted[Math.max(1, Math.ceil((p / 100) * sorted.length)) - 1]" in script
+    assert '["p50", "p95", "p99"]' in script
+    # Hover and keyboard inspection.
+    assert 'plot.addEventListener("pointermove"' in script
+    assert 'chart.addEventListener("keydown"' in script
 
 
 def test_the_script_auto_refreshes_every_ten_seconds(page: PageInspector):
@@ -385,3 +442,129 @@ def test_content_security_policy_names_the_nonce_for_script_and_style_only():
     assert "style-src 'nonce-xyz'" in policy
     assert "unsafe-inline" not in policy
     assert "unsafe-eval" not in policy
+
+
+def test_the_window_switcher_offers_every_uptime_window_and_defaults_to_24h(page: PageInspector):
+    buttons = [
+        (attrs["data-window"], attrs["aria-pressed"])
+        for tag, attrs in page.tags
+        if tag == "button" and attrs.get("data-window")
+    ]
+    script = page.script
+
+    assert [window for window, _ in buttons] == [window.value for window in UptimeWindow]
+    assert [window for window, pressed in buttons if pressed == "true"] == ["24h"]
+    assert 'const WINDOWS = ["1h", "24h", "7d", "30d"];' in script
+    assert 'const DEFAULT_WINDOW = "24h";' in script
+    assert "query: { window: state.window }" in script
+    # The choice is kept per tab, never in localStorage.
+    assert "sessionStorage.setItem(WINDOW_KEY, windowName);" in script
+    assert '$("uptime-heading").textContent = `Uptime ${state.window}`;' in script
+
+
+def test_the_monitors_table_shows_p50_p95_and_p99(page: PageInspector):
+    headings = {attrs["id"] for _, attrs in page.tags if attrs.get("id", "").endswith("-heading")}
+
+    assert {"p50-heading", "p95-heading", "p99-heading"} <= headings
+    for percentile in ("p50", "p95", "p99"):
+        assert f"millis(latency && latency.{percentile})" in page.script
+    assert "const MONITOR_COLUMNS = 9;" in page.script
+
+
+def test_the_token_bar_collapses_to_a_connected_pill_once_a_token_is_saved(page: PageInspector):
+    script = page.script
+    rendered = dashboard.render_dashboard("n")
+    [disconnect] = [attrs for _, attrs in page.tags if attrs.get("id") == "disconnect-button"]
+
+    assert (
+        '$("token-form").dataset.collapsed = '
+        'String(hasToken && state.connection !== "unauthorized");'
+    ) in script
+    assert '$("disconnect-button").hidden = !hasToken;' in script
+    assert 'form.token[data-collapsed="true"] .token-entry { display: none; }' in rendered
+    assert "hidden" in disconnect
+    # The placeholder fits: a wider input and a shorter placeholder than #38's.
+    assert 'placeholder="Paste PULSEOPS_API_TOKEN"' in rendered
+    assert '.token-entry input[type="password"] { width: 268px;' in rendered
+
+
+def test_add_monitor_opens_a_modal_with_three_presets(page: PageInspector):
+    rendered = dashboard.render_dashboard("n")
+    script = page.script
+    presets = [
+        attrs["data-preset"]
+        for tag, attrs in page.tags
+        if tag == "button" and "data-preset" in attrs
+    ]
+    filled = re.search(r"for \(const name of (\[[^\]]+\])\) \{\n\s+field\(form, name\)", script)
+
+    assert (
+        rendered.index("<dialog")
+        < rendered.index('id="monitor-form"')
+        < rendered.index("</dialog>")
+    )
+    assert presets == ["healthz", "web", "rest"]
+    for label in (">Healthz<", ">Web Page<", ">REST API<"):
+        assert label in rendered
+    assert "dialog.showModal();" in script
+    assert "backdrop-filter: blur(8px)" in rendered
+    # Presets only fill MonitorCreate fields.
+    assert filled is not None
+    assert set(re.findall(r'"(\w+)"', filled.group(1))) <= set(MonitorCreate.model_fields)
+
+
+def test_the_audit_panel_has_severity_pills_rule_badges_and_a_drop_zone(page: PageInspector):
+    rendered = dashboard.render_dashboard("n")
+    script = page.script
+    pills = [
+        attrs["data-severity"]
+        for tag, attrs in page.tags
+        if tag == "button" and "data-severity" in attrs
+    ]
+    rule_ids = set(re.findall(r'rule_id="(AUD\d{3})"', source_inspect.getsource(rules)))
+
+    assert pills == ["all", "critical", "warning", "info"]
+    assert set(pills) - {"all"} <= {severity.value for severity in Severity}
+    assert "report.max_severity === state.severity" in script
+    # Every rule the engine can emit has its own badge colour.
+    assert rule_ids == {f"AUD00{n}" for n in range(1, 8)}
+    for rule_id in rule_ids:
+        assert f'.rule[data-rule="{rule_id}"]' in rendered
+    assert '"data-rule": finding.rule_id, text: finding.rule_id' in script
+    # The drop zone wraps the form's real file input and accepts one dropped file.
+    zone = rendered.split('<label class="dropzone" id="audit-dropzone">', 1)[1].split(
+        "</label>", 1
+    )[0]
+    assert '<input type="file" name="file" id="audit-file" required>' in zone
+    assert 'zone.addEventListener("drop"' in script
+    assert "transfer.items.add(dropped[0]);" in script
+
+
+def test_notices_are_bottom_right_toasts_not_a_banner(page: PageInspector):
+    rendered = dashboard.render_dashboard("n")
+    script = page.script
+    [region] = [attrs for _, attrs in page.tags if attrs.get("id") == "toasts"]
+
+    assert "notice" not in page.ids
+    assert region["aria-live"] == "polite"
+    assert ".toasts { position: fixed; right: 20px; bottom: 20px;" in rendered
+    # Toasts dismiss themselves unless sticky (the 401 prompt), and one key is one toast.
+    assert "entry.timer = setTimeout(() => dismiss(key), life);" in script
+    assert '{ key: "auth", sticky: true }' in script
+    assert "while (toasts.size > MAX_TOASTS)" in script
+
+
+def test_motion_skeletons_beacons_and_numerals_follow_the_design_system():
+    rendered = dashboard.render_dashboard("n")
+
+    assert "--ease: cubic-bezier(0.16, 1, 0.3, 1);" in rendered
+    for keyframes in ("beacon", "ring", "shimmer", "toast-in", "toast-out", "modal-in"):
+        assert f"@keyframes {keyframes} " in rendered
+    assert ".badge[data-live]::before { animation: ring" in rendered
+    assert '.card[data-kind="status"]' in rendered
+    assert "font-variant-numeric: tabular-nums" in rendered
+    assert "function showSkeletons()" in rendered
+    # Every animation stops for users who ask for reduced motion.
+    reduced = rendered.split("@media (prefers-reduced-motion: reduce) {", 1)[1].split("\n}\n", 1)[0]
+    assert "animation-iteration-count: 1 !important;" in reduced
+    assert "transition-duration: 0.001ms !important;" in reduced
