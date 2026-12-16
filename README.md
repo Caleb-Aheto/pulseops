@@ -6,7 +6,7 @@
 One async service layer, three entry points: CLI, REST API, scheduler worker.</p>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Caleb-Aheto/pulseops/ci.yml?style=flat-square&labelColor=0d1117&label=CI&logo=githubactions&logoColor=white)](https://github.com/Caleb-Aheto/pulseops/actions/workflows/ci.yml)
-![Status](https://img.shields.io/badge/status-pre--alpha-f59e0b?style=flat-square&labelColor=0d1117)
+![Status](https://img.shields.io/badge/status-v0.2.0--beta-3b82f6?style=flat-square&labelColor=0d1117)
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&labelColor=0d1117&logo=python&logoColor=white)
 [![License](https://img.shields.io/github/license/Caleb-Aheto/pulseops?style=flat-square&labelColor=0d1117&color=22c55e)](LICENSE)
 
@@ -29,7 +29,7 @@ One async service layer, three entry points: CLI, REST API, scheduler worker.</p
 </div>
 
 > [!IMPORTANT]
-> **Alpha (v0.1.0).** Every issue in the v0.1.0 [`BACKLOG.md`](BACKLOG.md) is implemented: monitors, the HTTP prober, incidents, the worker, telemetry, the log audit engine, the HTTP API, the CLI and the CI-verified container image. Expect breaking changes before 1.0 (see [`CHANGELOG.md`](CHANGELOG.md)). Commands below are tagged with the issue that introduced them, e.g. `[#5]`.
+> **Beta (v0.2.0).** Every issue in the v0.1.0 and v0.2.0 [`BACKLOG.md`](BACKLOG.md) is implemented: monitors, the HTTP prober, incidents, the worker, telemetry, the log audit engine, the HTTP API, the CLI and the CI-verified container image, plus the live log watcher, the web dashboard and webhook alerts. Expect breaking changes before 1.0 (see [`CHANGELOG.md`](CHANGELOG.md)). Commands below are tagged with the issue that introduced them, e.g. `[#5]`.
 
 ---
 
@@ -247,7 +247,7 @@ docker compose down -v         # also drop the Postgres volume
 **Prebuilt image** (`linux/amd64`, published from `v*` tags with provenance and an SBOM):
 
 ```bash
-docker pull ghcr.io/caleb-aheto/pulseops:0.1.0                                          # [#14]
+docker pull ghcr.io/caleb-aheto/pulseops:0.2.0                                          # [#14]
 ```
 
 The image's default command is `pulseops serve --host 0.0.0.0`: without `PULSEOPS_API_TOKEN` it refuses to start and exits non-zero (ARCHITECTURE §15).
@@ -306,7 +306,7 @@ pulseops/
 ├── Dockerfile             multi-stage uv builder → slim non-root runtime
 ├── compose.yaml           postgres + api + worker
 ├── ARCHITECTURE.md        design, data model, API contract, decision log
-├── BACKLOG.md             sequenced issues #2–#14 to v0.1.0
+├── BACKLOG.md             sequenced issues #2–#14 (v0.1.0) and #36–#40 (v0.2.0)
 ├── CLAUDE.md              workflow and coding rules (agents and humans)
 ├── CONTRIBUTING.md · SECURITY.md · LICENSE
 ├── pyproject.toml         deps, scripts, ruff, pytest, coverage, alembic
@@ -341,9 +341,9 @@ pulseops/
 - [x] #14: Containerised stack verified in CI
 
 **v0.2.0**
-- [ ] #36: Automatic live log watcher and worker integration
-- [ ] #38: Built-in visual web dashboard for monitors, incidents and live log audits
-- [ ] #40: Outbound webhook alerts and dashboard monitor actions
+- [x] #36: Automatic live log watcher and worker integration
+- [x] #38: Built-in visual web dashboard for monitors, incidents and live log audits
+- [x] #40: Outbound webhook alerts and dashboard monitor actions → **v0.2.0**
 
 **Post-0.1 (icebox)**
 - [ ] Email notifications, multiple alert targets, per-monitor routing and alert cooldowns
