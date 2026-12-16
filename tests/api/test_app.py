@@ -27,9 +27,16 @@ async def test_openapi_sets_the_title_version_and_tags(client: httpx.AsyncClient
     spec = response.json()
     assert spec["info"]["title"] == "PulseOps"
     assert spec["info"]["version"] == __version__
-    assert [tag["name"] for tag in spec["tags"]] == ["health", "monitors", "incidents", "audits"]
+    assert [tag["name"] for tag in spec["tags"]] == [
+        "health",
+        "monitors",
+        "incidents",
+        "audits",
+        "dashboard",
+    ]
     assert spec["paths"]["/api/v1/monitors"]["post"]["tags"] == ["monitors"]
     assert spec["paths"]["/readyz"]["get"]["tags"] == ["health"]
+    assert spec["paths"]["/dashboard"]["get"]["tags"] == ["dashboard"]
 
 
 async def test_the_lifespan_creates_the_engine_and_session_factory(app: FastAPI):

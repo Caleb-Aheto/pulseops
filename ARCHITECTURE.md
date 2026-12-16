@@ -1,6 +1,7 @@
 # PulseOps Architecture
 
-> **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5). This is the source of truth
+> **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5) and web dashboard (§10.2).
+> This is the source of truth
 > for structure, data model, API contract and runtime rules. Code that disagrees with this
 > document is a bug **in one of them**: fix the code, or change this document in the same PR and
 > say why.
@@ -50,6 +51,8 @@ against a set of deterministic rules.
   one service layer.
 - **v0.2:** a live log watcher (§12.5) that tails access logs by polling and audits each batch of
   new lines into an ordinary `AuditReport`, from the CLI or as worker jobs.
+- **v0.2:** a built-in web dashboard (§10.2) at `GET /dashboard`: one static page whose script
+  reads and drives the public `/api/v1` routes with the operator's bearer token.
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
 
 **Non-goals (v0.1)**: deferred to the backlog icebox
@@ -61,7 +64,8 @@ against a set of deterministic rules.
 - A log shipping or indexing pipeline. The audit engine analyses batches and stores aggregates
   only, never raw log lines. The live watcher (§12.5) only polls files and feeds each batch of
   new lines to that same engine.
-- A web UI, multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
+- A web UI beyond the built-in dashboard (§10.2): no user accounts, server-side sessions,
+  charts or history views. Also multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
 
 ---
 
@@ -70,7 +74,7 @@ against a set of deterministic rules.
 ```text
   ┌──────────────┐              ┌──────────────────────────┐
   │   Operator   │              │  API consumers (curl,    │
-  │   (shell)    │              │  scripts, dashboards)    │
+  │   (shell)    │              │  scripts, /dashboard)    │
   └──────┬───────┘              └────────────┬─────────────┘
          │ argv                              │ HTTP/JSON  (Bearer token,
          │                                   │ RFC 9457 problem+json errors)
@@ -118,6 +122,7 @@ against a set of deterministic rules.
 | Log audit | API multipart upload or CLI `audit run` → `AuditService` → `asyncio.to_thread(engine.run)` → persist `AuditReport` |
 | Live log watch | CLI `audit watch` loop or worker job `watch:<n>` → `LogWatcher.poll_once()` → `LogTailer.read()` (new complete lines) → `AuditService.run_audit()` → one `AuditReport` per non-empty batch (§12.5) |
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
+| Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` → the same routers and services as any API client (§10.2) |
 
 ---
 
@@ -280,11 +285,14 @@ pulseops/
 │   │   ├── deps.py                   # SessionDep, SettingsDep, require_token
 │   │   ├── errors.py                 # exception handlers → application/problem+json
 │   │   ├── middleware.py             # X-Request-ID
+│   │   ├── static/
+│   │   │   └── dashboard.html        # the web dashboard: inline CSS + vanilla JS, no build (§10.2)
 │   │   └── routers/
 │   │       ├── health.py
 │   │       ├── monitors.py
 │   │       ├── incidents.py
-│   │       └── audits.py
+│   │       ├── audits.py
+│   │       └── dashboard.py          # GET /dashboard: the page, its CSP nonce and headers
 │   └── cli/
 │       ├── main.py                   # `app` (entry point), registers sub-apps
 │       ├── runtime.py                # run_async(), error → exit-code mapping
@@ -963,8 +971,8 @@ the probe outcome was not `success` (for scripting), `130` interrupted.
 
 Base path `/api/v1`. JSON only (except the multipart upload). UUIDs in paths. All timestamps
 are ISO-8601 with `Z`. When `PULSEOPS_API_TOKEN` is set, every `/api/v1/*` route requires
-`Authorization: Bearer <token>`, compared with `secrets.compare_digest`. Health routes are always
-open.
+`Authorization: Bearer <token>`, compared with `secrets.compare_digest`. Health routes and the
+dashboard page (row 19, §10.2) are always open.
 
 **Pagination**: list endpoints take `limit` (1–200, default 50) and `offset` (≥ 0, default 0) and
 return `{"items": [...], "total": int, "limit": int, "offset": int}`. Ordering is fixed per
@@ -994,6 +1002,7 @@ later than `until`, is a 422 `validation_error`.
 | 16 | POST | `/api/v1/audit-reports` | Upload a log file and run the audit synchronously | multipart: `file`, `log_format`, `monitor_id?` | `201 AuditReportRead` + `Location` | 401, 404 (monitor), 413, 422 (`audit_rejected` or validation) |
 | 17 | GET | `/api/v1/audit-reports` | List reports, without `findings`/`summary` (by `created_at` desc) | `monitor_id?`, `min_severity?`, `limit`, `offset` | `200 Page[AuditReportSummary]` | 401, 422 |
 | 18 | GET | `/api/v1/audit-reports/{report_id}` | Full report | n/a | `200 AuditReportRead` | 401, 404 |
+| 19 | GET | `/dashboard` | Web dashboard page (static HTML, no data; §10.2) | n/a | `200 text/html` | n/a |
 
 ### 10.1 Schema constraints (`schemas/monitors.py`)
 
@@ -1019,6 +1028,55 @@ cross-field rules against the merged state in the service, and returns 422 when 
 
 `UptimeRead`: `{monitor_id, window, start, end, total_probes, successful_probes, uptime_pct,
 latency_ms: {p50, p95, p99} | null, incident_count, downtime_seconds}`.
+
+### 10.2 Web dashboard (`GET /dashboard`, v0.2)
+
+`api/routers/dashboard.py` serves `api/static/dashboard.html`, one self-contained page with
+inline CSS and vanilla JavaScript. There is no build step, no third-party asset and no new
+dependency. The template is read once at import and shipped in the wheel.
+
+- **Auth stance.** The route is open, like `/healthz`, `/readyz` and `/docs`. The page is a
+  static shell: it renders no data server-side, holds no token and sets no cookie. Its script
+  calls `/readyz` and the `/api/v1` routes with `fetch` (paths relative to the page, so it also
+  works behind a path prefix) and sends `Authorization: Bearer <token>` on `/api/v1/*` calls.
+  The operator types the token into the token bar; **Connect** keeps it in `sessionStorage`
+  (this tab only, gone when the tab closes) and **Disconnect** removes it and clears the panels.
+  A `401` asks for the token. `/api/v1/*` auth is unchanged: the dashboard can do exactly what
+  its token can do through the API.
+- **Response headers.** `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`
+  and `Content-Security-Policy: default-src 'none'; script-src 'nonce-N'; style-src 'nonce-N';
+  connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none';
+  frame-ancestors 'none'`, where `N` is a fresh 128-bit nonce per response that tags the page's
+  one `<script>` and one `<style>`.
+- **XSS.** Every API value reaches the DOM through `textContent`, `createElement` or
+  `setAttribute`. The script never uses `innerHTML`, `outerHTML`, `insertAdjacentHTML`,
+  `document.write`, `eval` or `new Function`, the markup has no inline event handlers or `style`
+  attributes, and a monitor URL becomes a link only when it parses as `http:` or `https:`.
+- **Contract.** Every call site passes its method and path template as literals
+  (`api("POST", "api/v1/monitors/{monitor_id}/probe", ...)`), and a test checks each pair against
+  the generated OpenAPI.
+
+| Panel | Data (rows of §10) | Actions |
+|---|---|---|
+| Token bar | n/a | Connect / Disconnect |
+| Summary cards | readiness (2); total, up, down and paused monitors (3); open incidents (13, `status=open`); latest audit severity (17) | n/a |
+| Monitors | all pages of row 3; 24 h uptime % and p50/p95 latency per monitor (12, `window=24h`); `last_probe_at` | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **+ Add monitor** (4; problem+json errors shown in the form) |
+| Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
+| Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info | Upload form (16: `file`, `log_format`, optional `monitor_id`) |
+
+Derived values, computed in the browser only:
+
+- **Up / Down** count enabled monitors whose `status` is `up` / `down`. **Paused** counts
+  `enabled=false` monitors whatever their last status.
+- Incidents have no stored severity. The badge is **critical** for an open, unacknowledged
+  incident, **warning** for an open, acknowledged one and **ok** once resolved.
+- **Latest audit severity** is the `max_severity` of the newest report.
+
+**Auto-refresh** reloads every panel every 10 s. It is on by default, the choice is kept per tab,
+and a hidden tab skips its ticks. A refresh requested while one is running is queued, never
+dropped, so an action's result always shows. One refresh costs four list requests, one request
+per 200 monitors and one uptime request per monitor (each at most three SQL statements, §8.5).
 
 ---
 
@@ -1274,6 +1332,12 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   Operators expose the API only behind authentication (bearer token, loopback default).
 - **Auth**: a static bearer token for v0.1, compared in constant time. `serve` refuses to bind a
   non-loopback address without a token.
+- **Dashboard** (§10.2): `/dashboard` is open but static. It carries no data, token or cookie,
+  and every action goes through `/api/v1` with the bearer token, which the browser keeps in
+  `sessionStorage` for that tab only. A nonce-based CSP allows only the page's own inline script
+  and style, `connect-src 'self'`, no framing and no form posts. The script writes API values
+  as text only. Anyone who can run script on the API's origin could read the token from
+  `sessionStorage`, so serve nothing else from that origin.
 - **Uploads**: size-capped, streamed, processed in a worker thread, never written to a permanent
   location and never executed. `source_name` stores the basename only.
 - **Data**: audit evidence can contain client IPs, which are personal data in some
@@ -1298,6 +1362,7 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | Log watcher | `tests/services/test_log_watch.py` | real files in `tmp_path`, fake `sleep` | Rotation, truncation, partial lines, rejection resilience, clean stop; no real waits |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
+| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
 
@@ -1319,3 +1384,4 @@ deprecation warning is a failing test.
 | ADR-7 | No `from __future__ import annotations` | FastAPI, Pydantic, Typer and SQLAlchemy evaluate annotations at runtime. Python 3.12 syntax (PEP 604/695) makes it unnecessary. |
 | ADR-8 | The audit engine is synchronous and pure, run through `asyncio.to_thread` | Easy to test deterministically. CPU work never blocks the event loop. |
 | ADR-9 | The live log watcher polls with `os.fstat` identity and a byte offset, and audits each batch as an ordinary report | No new dependency and the same behaviour on Linux, Windows and bind mounts. Detection lags by up to one interval; offsets are not persisted across restarts. |
+| ADR-10 | The web dashboard is one static page with inline vanilla JS, served by the API and calling the public `/api/v1` routes from the browser with the operator's bearer token | No dependency, no build step, no server-side session and no second auth path: the page can do only what its token can do through the API. Inline code needs a per-response CSP nonce. Refreshing costs one uptime request per monitor. |

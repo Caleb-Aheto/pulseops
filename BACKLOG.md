@@ -613,6 +613,43 @@ change notifications.
 
 ---
 
+### #38: Built-in visual web dashboard for monitors, incidents and live log audits
+
+**Labels:** `enhancement` `area:api`
+**Depends on:** #12, #13, #36
+**Branch:** `feat/38-web-dashboard`
+**Refs:** ARCHITECTURE §1, §2, §5, §10 (row 19), §10.2, §15, §16, ADR-10.
+
+**Scope**
+- No new dependency and no Node/npm build: one self-contained HTML page (inline CSS + vanilla
+  JS) in `api/static/dashboard.html`, shipped in the wheel and served with `HTMLResponse`.
+- `api/routers/dashboard.py`: `GET /dashboard`, unauthenticated like `/healthz` and `/docs`; a
+  static shell with a per-response CSP nonce, `nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. `/api/v1/*` auth is unchanged.
+- The page: a token bar (`sessionStorage`, Connect / Disconnect, sent as a bearer header);
+  summary cards (readiness, total / up / down / paused monitors, open incidents, latest audit
+  severity); a monitors table with 24 h uptime, p50/p95 latency, last check, **Check now**,
+  **Pause / Resume** and **+ Add monitor**; an incidents panel with status and derived severity
+  badges and **Acknowledge**; a live audit reports panel with expandable findings by severity
+  and an upload form; a 10 s auto-refresh toggle. All dynamic text is written as text.
+
+**Out of scope:** server-side sessions or cookies, accounts/RBAC, charts or history views,
+WebSocket/SSE push, editing or deleting monitors from the page.
+
+**Acceptance criteria**
+- [ ] No new runtime or dev dependency; no Node/npm tooling.
+- [ ] `GET /dashboard` returns 200 `text/html; charset=utf-8` with every panel and control.
+- [ ] `/dashboard` is open with a token configured; `/api/v1/*` still gives 401 without it.
+- [ ] CSP with a fresh nonce per response on every `<script>`/`<style>`, plus `nosniff`,
+      `X-Frame-Options`, `Referrer-Policy`, `Cache-Control` and `X-Request-ID`.
+- [ ] No external resource, inline handler, `style` attribute or HTML-from-string sink.
+- [ ] Every scripted `(method, path)` is in the generated OpenAPI.
+- [ ] The OpenAPI contract test covers §10 rows 1–19; `/dashboard` is `text/html` with no security
+      requirement.
+- [ ] The wheel ships `pulseops/api/static/dashboard.html`.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
 - Notifications: webhook and Slack channels with a per-monitor alert cooldown and delivery log.
@@ -622,4 +659,4 @@ change notifications.
 - A `pulseops status` live dashboard (`rich.live`) and `DELETE /api/v1/audit-reports/{id}`.
 - Configurable audit rule thresholds per monitor, and additional formats (Apache, Caddy JSON).
 - Multi-arch (arm64) images and a Helm chart.
-- A read-only web UI.
+- Charts and probe history views in the web dashboard (#38 ships the status page).
