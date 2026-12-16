@@ -5,6 +5,7 @@ No test waits for wall-clock time: jobs are fired by hand on a paused scheduler,
 """
 
 import asyncio
+import json
 import logging
 import random
 import signal
@@ -20,10 +21,11 @@ import pytest
 import respx
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, JobExecutionEvent
 from apscheduler.schedulers.base import STATE_RUNNING
+from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from tests.conftest import FROZEN_START, FrozenClock, sqlite_url
-from tests.worker.conftest import create_monitor, fire_due, log_records
+from tests.worker.conftest import create_monitor, fire_due, log_records, url_of
 
 from pulseops.core.clock import SystemClock, utcnow
 from pulseops.core.config import Settings
@@ -438,7 +440,7 @@ async def test_watch_paths_add_one_guarded_watch_job_per_file_alongside_probe_jo
             assert jobs[job_id].max_instances == 1
         assert [watcher.target for watcher in worker.watchers] == [
             WatchTarget(app_log, LogFormat.JSONL, None),
-            WatchTarget(access_log, LogFormat.NGINX_COMBINED, monitor.id),
+            WatchTarget(access_log, LogFormat.NGINX_COMBINED, monitor.id, "edge", monitor.url),
         ]
         # The worker starts at the end of each file: existing lines are not audited.
         assert worker.watchers[0].tailer.offset == len(JSONL_LINE)
@@ -547,3 +549,161 @@ async def test_malformed_watch_paths_stop_the_worker_before_it_starts(
     with pytest.raises(ConfigurationError, match="PULSEOPS_WATCH_PATHS entry 1"):
         async with worker_scope(watching, session_factory, frozen_clock, paused=True):
             pytest.fail("the worker must not start")
+
+
+# --- alerts (§8.6) ---------------------------------------------------------------------------
+
+WEBHOOK_URL = "https://hooks.example.test/worker/secret-token"
+
+
+def _alerting(settings: Settings, **values: object) -> Settings:
+    return settings.model_copy(update={"alert_webhook_url": SecretStr(WEBHOOK_URL), **values})
+
+
+def _error_burst(count: int = 20) -> bytes:
+    """``count`` 5xx JSONL lines in one minute: AUD002 fires (critical)."""
+    return b"".join(
+        json.dumps({"ts": f"2026-12-01T10:00:{i:02d}Z", "status": 500}).encode() + b"\n"
+        for i in range(count)
+    )
+
+
+async def test_a_probe_job_that_opens_an_incident_alerts_the_webhook(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+):
+    webhook = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(204))
+    # Every monitored URL answers 200, so expecting 204 fails at once.
+    monitor = await create_monitor(
+        monitors, "checkout", expected_status_codes=[204], failure_threshold=1
+    )
+
+    async with worker_scope(
+        _alerting(settings), session_factory, frozen_clock, paused=True
+    ) as worker:
+        await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+        await worker.scheduler.get_job(probe_job_id(monitor.id)).func()  # EXTEND: no alert
+    # Leaving the scope drained the delivery.
+
+    assert webhook.call_count == 1
+    payload = json.loads(webhook.calls.last.request.content)
+    assert payload["event"] == "incident.opened"
+    assert payload["monitor"] == {
+        "id": str(monitor.id),
+        "name": "checkout",
+        "url": url_of("checkout"),
+    }
+    assert payload["text"].startswith("[PulseOps] CRITICAL: checkout is down: status_mismatch")
+
+
+async def test_a_watch_job_with_a_critical_batch_alerts_the_webhook(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    webhook = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(200))
+    monitor = await create_monitor(monitors, "edge")
+    app_log = _log(tmp_path / "app.jsonl")
+    watching = _alerting(settings, watch_paths=f"{app_log}:jsonl:edge")
+
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        _append(app_log, _error_burst())
+        await worker.scheduler.get_job(watch_job_id(0)).func()
+        _append(app_log, JSONL_LINE)
+        await worker.scheduler.get_job(watch_job_id(0)).func()  # a clean batch: no alert
+
+    assert webhook.call_count == 1
+    payload = json.loads(webhook.calls.last.request.content)
+    assert payload["event"] == "audit.findings"
+    assert payload["severity"] == "critical"
+    assert payload["monitor"]["name"] == "edge"
+    assert payload["monitor"]["id"] == str(monitor.id)
+    assert payload["audit_report"]["source_name"] == "app.jsonl"
+    assert [f["rule_id"] for f in payload["audit_report"]["findings"]] == ["AUD002"]
+
+
+async def test_a_failing_webhook_does_not_fail_the_probe_job(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO)
+    router.post(WEBHOOK_URL).mock(side_effect=httpx.ConnectError("refused"))
+    monitor = await create_monitor(
+        monitors, "checkout", expected_status_codes=[204], failure_threshold=1
+    )
+
+    async with worker_scope(
+        _alerting(settings), session_factory, frozen_clock, paused=True
+    ) as worker:
+        await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+
+    assert log_records(caplog, "worker.job_error") == []
+    assert log_records(caplog, "alert.failed") == [
+        {
+            "alert_event": "incident.opened",
+            "host": "hooks.example.test",
+            "error_class": "ConnectError",
+        }
+    ]
+    assert (await monitors.get(monitor.id)).status.value == "down"
+
+
+async def test_without_a_webhook_url_the_worker_sends_no_alert(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    monitor = await create_monitor(
+        monitors, "checkout", expected_status_codes=[204], failure_threshold=1
+    )
+    app_log = _log(tmp_path / "app.jsonl")
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:jsonl"})
+
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+        _append(app_log, _error_burst())
+        await worker.scheduler.get_job(watch_job_id(0)).func()
+
+    assert (await monitors.get(monitor.id)).status.value == "down"
+    assert {call.request.method for call in router.calls} == {"GET"}
+
+
+async def test_the_embedded_worker_alerts_the_webhook(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+):
+    webhook = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(204))
+    # A daily interval: the running scheduler will not fire the job during the test.
+    monitor = await create_monitor(
+        monitors,
+        "checkout",
+        expected_status_codes=[204],
+        failure_threshold=1,
+        interval_seconds=86400,
+    )
+    app_state = SimpleNamespace(settings=_alerting(settings), session_factory=session_factory)
+
+    # The real clock, as in production: every job's first run lies in the future.
+    worker = await start_embedded(app_state)
+    try:
+        await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+    finally:
+        await stop_embedded(app_state)
+
+    assert webhook.call_count == 1
+    assert json.loads(webhook.calls.last.request.content)["event"] == "incident.opened"
