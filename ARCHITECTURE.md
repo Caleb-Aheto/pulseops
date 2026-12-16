@@ -1145,17 +1145,29 @@ dependency. The template is read once at import and shipped in the wheel.
   `setAttribute`. The script never uses `innerHTML`, `outerHTML`, `insertAdjacentHTML`,
   `document.write`, `eval` or `new Function`, the markup has no inline event handlers or `style`
   attributes, and a monitor URL becomes a link only when it parses as `http:` or `https:`.
+  Charts are inline SVG built with `createElementNS` plus CSS (no library, no `<canvas>`, no
+  `url(...)` reference). Geometry computed from data (meter widths, the latency chart's
+  `clip-path: polygon(...)`, tooltip position) is written through the CSSOM
+  (`style.setProperty`, `style.clipPath`), which a nonce-only `style-src` allows; never as a
+  `style` attribute string.
+- **Look and motion** (#44). One page, dark first (obsidian/slate surfaces with specular top
+  borders and ambient glows) with a `prefers-color-scheme: light` variant. Metrics and
+  timestamps use tabular numerals. Transitions use `cubic-bezier(0.16, 1, 0.3, 1)`; live
+  status beacons pulse, tables and cards show shimmer skeletons until the first load, and
+  notices are bottom-right toasts that dismiss themselves (the 401 prompt stays until the
+  next successful load). `prefers-reduced-motion: reduce` stops every animation.
 - **Contract.** Every call site passes its method and path template as literals
   (`api("POST", "api/v1/monitors/{monitor_id}/probe", ...)`), and a test checks each pair against
   the generated OpenAPI.
 
 | Panel | Data (rows of §10) | Actions |
 |---|---|---|
-| Token bar | n/a | Connect / Disconnect, **Remember token on this device** |
+| Token bar | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status pill, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect |
+| Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), auto-refresh switch, Refresh |
 | Summary cards | readiness (2); total, up, down and paused monitors (3); open incidents (13, `status=open`); latest audit severity (17) | n/a |
-| Monitors | all pages of row 3; 24 h uptime % and p50/p95 latency per monitor (12, `window=24h`); `last_probe_at`; **Recent checks** on demand (11, `limit=10`: the latest ten runs of any trigger, newest first, in an expandable row refreshed with the page) | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the recent checks), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **+ Add monitor** (4; problem+json errors shown in the form) |
+| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **+ Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
-| Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info | Upload form (16: `file`, `log_format`, optional `monitor_id`) |
+| Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
 
 Derived values, computed in the browser only:
 
@@ -1164,12 +1176,21 @@ Derived values, computed in the browser only:
 - Incidents have no stored severity. The badge is **critical** for an open, unacknowledged
   incident, **warning** for an open, acknowledged one and **ok** once resolved.
 - **Latest audit severity** is the `max_severity` of the newest report.
+- The **severity filter** keeps the loaded reports whose `max_severity` equals the pill (no extra
+  request); an expanded report then shows only that severity's findings.
+- The drawer's **p50/p95/p99 pills** use the §8.5 nearest-rank rule over the *successful* runs
+  among the 30 charted (any trigger), so they can differ from the table's window percentiles,
+  which count scheduled runs only.
+- Card meters: total = up / down / unknown / paused shares; up, down and paused = their share of
+  all monitors; open incidents = unacknowledged vs acknowledged among the open ones listed;
+  audit = a three-step info → warning → critical scale.
 
 **Auto-refresh** reloads every panel every 10 s. It is on by default, the choice is kept per tab,
 and a hidden tab skips its ticks. A refresh requested while one is running is queued, never
 dropped, so an action's result always shows. One refresh costs four list requests, one request
 per 200 monitors, one uptime request per monitor (each at most three SQL statements, §8.5) and
-one probe-runs request per monitor whose recent checks are expanded.
+one probe-runs request (`limit=30`) per monitor, which feeds both its heartbeat bar and its
+drawer. Changing the time window triggers an immediate refresh.
 
 ---
 

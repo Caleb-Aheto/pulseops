@@ -7,6 +7,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Dashboard visual overhaul** (#44): `GET /dashboard` gets an obsidian/slate look (with a
+  light variant), live status beacons, skeleton loaders and bottom-right toasts instead of the
+  top banner. New: a `1h | 24h | 7d | 30d` time window for uptime and p50/p95/p99, a 30-check
+  heartbeat bar per monitor with tooltips, a response-time chart in the **Checks** drawer, an
+  **Add monitor** modal with presets, audit severity filters, colour-coded `AUD001`–`AUD007`
+  badges and a drag-and-drop upload zone. Each refresh now loads `probe-runs?limit=30` for
+  every monitor (previously only for expanded ones, with `limit=10`). Still one self-contained
+  page: no new dependency, no external asset, same CSP and XSS rules.
+
 ## [0.2.0] - 2026-12-16
 
 The second release, and the first beta: PulseOps now watches live log files, serves a built-in
