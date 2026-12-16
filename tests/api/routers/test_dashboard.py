@@ -1,4 +1,4 @@
-"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, #38, #40, #44).
+"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, #38, #40, #44, #46).
 
 The page is static HTML with an inline script; these tests check what the server controls:
 the route, its auth stance, its security headers and nonce, and the safety and API contract
@@ -63,6 +63,8 @@ REQUIRED_IDS: Final = (
     "audit-dropzone",
     "toasts",
     "tooltip",
+    # #46: header theme switch.
+    "theme-toggle",
 )
 
 
@@ -256,24 +258,35 @@ def test_the_token_lives_in_session_storage_and_is_sent_as_a_bearer_header(page:
 LOCAL_STORAGE_CALL: Final = re.compile(r"localStorage\.(\w+)\(([^)]*)\)")
 
 
-def test_local_storage_holds_only_the_token_and_only_when_remember_is_checked(
-    page: PageInspector,
-):
+def test_local_storage_holds_only_the_opted_in_token_and_the_theme(page: PageInspector):
     script = page.script
 
     calls = LOCAL_STORAGE_CALL.findall(script)
-    # Every access names the token key: nothing else is ever kept across browser restarts.
+    # Every access names the token key or the theme key: nothing else is ever kept across
+    # browser restarts.
     assert set(calls) == {
         ("getItem", "TOKEN_KEY"),
         ("removeItem", "TOKEN_KEY"),
         ("setItem", "TOKEN_KEY, token"),
+        ("getItem", "THEME_KEY"),
+        ("setItem", "THEME_KEY, theme"),
     }
     assert script.count("localStorage.") == len(calls)  # no access the regex missed
+    assert 'const TOKEN_KEY = "pulseops.apiToken";' in script
+    assert 'const THEME_KEY = "pulseops.theme";' in script
     # The token is written to localStorage only on the "remember" branch, and to
     # sessionStorage otherwise.
     assert "if (remember) localStorage.setItem(TOKEN_KEY, token);" in script
     assert "else sessionStorage.setItem(TOKEN_KEY, token);" in script
-    assert script.count("localStorage.setItem(") == 1
+    assert script.count("localStorage.setItem(") == 2
+    assert script.count("localStorage.setItem(TOKEN_KEY, token)") == 1
+    assert script.count("localStorage.setItem(THEME_KEY, theme)") == 1
+    # The theme is stored only as one of the two known values, checked first.
+    set_theme = script.split("function setTheme(theme) {", 1)[1].split("\n  }\n", 1)[0]
+    assert set_theme.index("if (!THEMES.includes(theme)) return;") < set_theme.index(
+        "localStorage.setItem(THEME_KEY, theme);"
+    )
+    assert 'const THEMES = ["dark", "light"];' in script
     # Disconnect forgets the token in both stores.
     assert (
         "sessionStorage.removeItem(TOKEN_KEY);\n    localStorage.removeItem(TOKEN_KEY);" in script
@@ -554,13 +567,16 @@ def test_notices_are_bottom_right_toasts_not_a_banner(page: PageInspector):
     assert "while (toasts.size > MAX_TOASTS)" in script
 
 
-def test_motion_skeletons_beacons_and_numerals_follow_the_design_system():
+def test_motion_skeletons_and_numerals_follow_the_design_system():
     rendered = dashboard.render_dashboard("n")
 
     assert "--ease: cubic-bezier(0.16, 1, 0.3, 1);" in rendered
-    for keyframes in ("beacon", "ring", "shimmer", "toast-in", "toast-out", "modal-in"):
+    for keyframes in ("shimmer", "spin", "toast-in", "toast-out", "modal-in"):
         assert f"@keyframes {keyframes} " in rendered
-    assert ".badge[data-live]::before { animation: ring" in rendered
+    # #46: status indicators are static squares; nothing pulses, rings or glows.
+    for keyframes in ("beacon", "ring"):
+        assert f"@keyframes {keyframes} " not in rendered
+    assert "data-live]::before" not in rendered
     assert '.card[data-kind="status"]' in rendered
     assert "font-variant-numeric: tabular-nums" in rendered
     assert "function showSkeletons()" in rendered
@@ -568,3 +584,185 @@ def test_motion_skeletons_beacons_and_numerals_follow_the_design_system():
     reduced = rendered.split("@media (prefers-reduced-motion: reduce) {", 1)[1].split("\n}\n", 1)[0]
     assert "animation-iteration-count: 1 !important;" in reduced
     assert "transition-duration: 0.001ms !important;" in reduced
+
+
+# --- #46: precision telemetry look, theme switch, header and empty-state cleanup -----------
+
+STYLE_BLOCK: Final = re.compile(r"<style[^>]*>(.*?)</style>", re.DOTALL)
+CSS_RADIUS: Final = re.compile(r"border-radius:\s*([^;}]+)")
+# Each `--radius*` token the stylesheet defines, e.g. `--radius-sm: 4px`.
+RADIUS_TOKEN: Final = re.compile(r"--radius[\w-]*:\s*(\d+(?:\.\d+)?)px")
+
+
+def stylesheet() -> str:
+    """The page's one inline stylesheet."""
+    match = STYLE_BLOCK.search(dashboard.render_dashboard("n"))
+    assert match is not None
+    return match.group(1)
+
+
+def test_geometry_is_hairline_and_square_with_no_pills_or_glows():
+    css = stylesheet()
+
+    assert "999px" not in css
+    assert "radial-gradient" not in css
+    assert "drop-shadow" not in css
+    # Radius tokens stay between 3 and 6 px; every literal radius is at most 6 px, apart from
+    # the round chart focus dot.
+    assert sorted(float(px) for px in RADIUS_TOKEN.findall(css)) == [3.0, 4.0, 6.0]
+    for value in CSS_RADIUS.findall(css):
+        if value.startswith("var(--radius") or value in {"0", "50%"}:
+            continue
+        assert re.fullmatch(r"\d+(\.\d+)?px", value), value
+        assert float(value.removesuffix("px")) <= 6, value
+    assert re.findall(r"\n([^{}\n]+) \{[^}]*border-radius: 50%", css) == [".focus-dot"]
+    # Status indicators are 6px squares (labels, badges, panel headings, the connection tag).
+    for selector in (
+        ".card .label::before",
+        ".badge::before",
+        "section.panel h2::before",
+        ".conn::before",
+    ):
+        rule = css.split(selector + " {", 1)[1].split("}", 1)[0]
+        assert "width: 6px; height: 6px;" in rule, selector
+        assert "border-radius" not in rule, selector
+
+
+def test_kpi_cards_are_flat_cells_with_monospace_labels_and_no_meters(page: PageInspector):
+    css = stylesheet()
+    labels = re.findall(
+        r'<div class="card" id="card-[a-z]+"[^>]*><div class="label">([^<]+)</div>',
+        dashboard.render_dashboard("n"),
+    )
+
+    assert [label.upper() for label in labels] == [
+        "SYSTEM READINESS",
+        "MONITORS",
+        "UP",
+        "DOWN",
+        "PAUSED",
+        "INCIDENTS",
+        "LAST AUDIT",
+    ]
+    label_rule = css.split(".card .label {", 1)[1].split("}", 1)[0]
+    assert "var(--mono)" in label_rule
+    assert "text-transform: uppercase" in label_rule
+    value_rule = css.split(".card .value {", 1)[1].split("}", 1)[0]
+    assert "var(--mono)" in value_rule
+    assert "font-variant-numeric: tabular-nums" in value_rule
+    # No meter bars, glows or beacons on the cards.
+    assert not [attrs for _, attrs in page.tags if attrs.get("data-field") == "meter"]
+    for gone in (".meter", ".beacon", ".card::before", "--card-glow", "function setMeter("):
+        assert gone not in dashboard.render_dashboard("n"), gone
+    assert "function setCard(id, value, sub, tone) {" in page.script
+
+
+def test_primary_actions_are_monochrome_and_colour_marks_only_telemetry():
+    css = stylesheet()
+
+    # Dark: a #f8fafc button with #09090b text; light: #09090b with #ffffff text.
+    assert "--primary: light-dark(#09090b, #f8fafc);" in css
+    assert "--primary-ink: light-dark(#ffffff, #09090b);" in css
+    primary = css.split("button.primary {", 1)[1].split("}", 1)[0]
+    assert "background: var(--primary);" in primary
+    assert "color: var(--primary-ink);" in primary
+    assert ".switch input:checked { background: var(--primary);" in css
+    # The indigo accent of #44 is gone.
+    for indigo in (
+        "#7c89ff",
+        "#5e6cf2",
+        "#5160e0",
+        "#4150d0",
+        "#3f2bd6",
+        "124, 137, 255",
+        "--accent",
+    ):
+        assert indigo not in css, indigo
+    # Emerald, amber and crimson are telemetry tokens only.
+    assert "--good-solid: light-dark(#059669, #10b981);" in css
+    assert "--warning-solid: light-dark(#d97706, #f59e0b);" in css
+    assert "--critical-solid: light-dark(#e11d48, #f43f5e);" in css
+
+
+def test_section_headers_read_as_technical_breadcrumbs(page: PageInspector):
+    css = stylesheet()
+    script = page.script
+    metas = [attrs["id"] for tag, attrs in page.tags if attrs.get("class") == "meta"]
+
+    assert metas == ["monitors-count", "monitors-window", "incidents-count"]
+    assert not [attrs for _, attrs in page.tags if attrs.get("class") == "chip"]
+    # MONITORS · 1 TOTAL · 24H and INCIDENTS · 0 OPEN: the CSS adds the dots and the case.
+    assert '.meta::before { content: "·";' in css
+    heading = css.split("section.panel h2 {", 1)[1].split("}", 1)[0]
+    assert "text-transform: uppercase" in heading
+    assert "var(--mono)" in heading
+    assert "text-transform: uppercase" in css.split(".meta {", 1)[1].split("}", 1)[0]
+    assert '$("monitors-count").textContent = `${monitors.length} total`;' in script
+    assert '$("monitors-window").textContent = state.window;' in script
+    assert '$("incidents-count").textContent = `${openTotal} open`;' in script
+
+
+def test_theme_toggle_follows_the_os_until_pressed_then_pins_the_choice(page: PageInspector):
+    css = stylesheet()
+    script = page.script
+    [toggle] = [attrs for tag, attrs in page.tags if attrs.get("id") == "theme-toggle"]
+
+    assert toggle["type"] == "button"
+    assert {"icon-sun", "icon-moon"} <= {
+        attrs.get("class") for tag, attrs in page.tags if tag == "svg"
+    }
+    assert "theme-label" in page.ids
+    # First visit: the OS preference drives every light-dark() token, with no script involved.
+    assert ":root {\n  color-scheme: dark light;" in css
+    assert css.count("light-dark(") >= 20
+    assert ':root[data-theme="dark"] { color-scheme: dark; }' in css
+    assert ':root[data-theme="light"] { color-scheme: light; }' in css
+    assert 'window.matchMedia("(prefers-color-scheme: light)")' in script
+    # A stored choice is applied before anything renders; pressing the toggle switches at once.
+    assert "if (pinnedTheme) document.documentElement.dataset.theme = pinnedTheme;" in script
+    assert script.index("const pinnedTheme = storedTheme();") < script.index("const state = {")
+    assert "document.documentElement.dataset.theme = theme;" in script
+    assert (
+        '$("theme-toggle").addEventListener("click", () => '
+        'setTheme(currentTheme() === "dark" ? "light" : "dark"));'
+    ) in script
+    assert 'prefersLight.addEventListener("change", renderThemeToggle);' in script
+
+
+def test_refresh_is_a_compact_icon_button_that_spins_while_loading(page: PageInspector):
+    css = stylesheet()
+    script = page.script
+    rendered = dashboard.render_dashboard("n")
+    button = rendered.split('<button type="button" id="refresh-button"', 1)[1].split(
+        "</button>", 1
+    )[0]
+
+    assert '<svg class="refresh-icon"' in button
+    assert button.endswith(">Refresh")
+    assert "--control-h: 28px;" in css
+    assert "height: var(--control-h);" in css.split("\nbutton {", 1)[1].split("}", 1)[0]
+    assert "height: var(--control-h);" in css.split(".segmented {", 1)[1].split("}", 1)[0]
+    assert '.refresh-icon[data-spin="true"] { animation: spin' in css
+    # The spin starts with the fetch and ends on a full turn once it lands.
+    body = script.split("function refresh() {", 1)[1].split("\n  }\n", 1)[0]
+    assert body.index("setRefreshing(true);") < body.index("await refreshOnce();")
+    assert body.index("await refreshOnce();") < body.index("setRefreshing(false);")
+    assert 'button.setAttribute("aria-busy", String(busy));' in script
+    assert 'icon.addEventListener("animationiteration", stop, { once: true });' in script
+    # The minimal auto-refresh switch.
+    assert (
+        '<input type="checkbox" id="auto-refresh"> Auto <span class="unit">10s</span>' in rendered
+    )
+
+
+def test_empty_tables_show_one_full_width_line_without_a_placeholder_box(page: PageInspector):
+    css = stylesheet()
+    empty = css.split(".empty {", 1)[1].split("}", 1)[0]
+
+    assert ".empty::before" not in css
+    assert "white-space: nowrap" in empty
+    assert "display: grid" not in empty
+    assert '$("incidents-empty").textContent = "No incidents recorded";' in page.script
+    for table in ("monitors", "incidents", "audits"):
+        rendered = dashboard.render_dashboard("n")
+        assert rendered.index(f'id="{table}-table"') < rendered.index(f'id="{table}-empty"')

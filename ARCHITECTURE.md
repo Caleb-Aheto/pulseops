@@ -1131,8 +1131,10 @@ dependency. The template is read once at import and shipped in the wheel.
   (this tab only, gone when the tab closes), or in `localStorage` when **Remember token on this
   device** is ticked (off by default; the token then survives reloads, new tabs and browser
   restarts in that browser profile). Ticking or clearing the box moves a saved token between the
-  two stores at once. `localStorage` holds nothing else. **Disconnect** removes the token from
-  both stores, clears the box and clears the panels.
+  two stores at once. Apart from that opt-in token, `localStorage` holds only the display
+  theme (`pulseops.theme`: `dark` or `light`), written when the operator presses the header
+  theme toggle (#46). **Disconnect** removes the token from both stores, clears the box and
+  clears the panels.
   A `401` asks for the token. `/api/v1/*` auth is unchanged: the dashboard can do exactly what
   its token can do through the API.
 - **Response headers.** `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`,
@@ -1146,26 +1148,33 @@ dependency. The template is read once at import and shipped in the wheel.
   `document.write`, `eval` or `new Function`, the markup has no inline event handlers or `style`
   attributes, and a monitor URL becomes a link only when it parses as `http:` or `https:`.
   Charts are inline SVG built with `createElementNS` plus CSS (no library, no `<canvas>`, no
-  `url(...)` reference). Geometry computed from data (meter widths, the latency chart's
+  `url(...)` reference). Geometry computed from data (the latency chart's
   `clip-path: polygon(...)`, tooltip position) is written through the CSSOM
   (`style.setProperty`, `style.clipPath`), which a nonce-only `style-src` allows; never as a
   `style` attribute string.
-- **Look and motion** (#44). One page, dark first (obsidian/slate surfaces with specular top
-  borders and ambient glows) with a `prefers-color-scheme: light` variant. Metrics and
-  timestamps use tabular numerals. Transitions use `cubic-bezier(0.16, 1, 0.3, 1)`; live
-  status beacons pulse, tables and cards show shimmer skeletons until the first load, and
-  notices are bottom-right toasts that dismiss themselves (the 401 prompt stays until the
-  next successful load). `prefers-reduced-motion: reduce` stops every animation.
+- **Look and motion** (#44, #46). A precision console: flat zinc surfaces, 1 px hairline
+  borders, 3–6 px radii (no pill shapes, glows or gradient blobs), uppercase monospace labels
+  and section headers (`MONITORS · 1 TOTAL · 24H`, `INCIDENTS · 0 OPEN`), and tabular
+  monospace metrics. Primary actions and switches are monochrome (`#f8fafc` with `#09090b`
+  text in dark, `#09090b` with `#ffffff` text in light); emerald, amber and crimson mark
+  telemetry state only, through static 6 px square indicators. Every colour token is a CSS
+  `light-dark()` pair: the page follows `prefers-color-scheme` until the header **Dark /
+  Light** toggle pins a theme on `<html data-theme>` (kept in `localStorage`, above).
+  Transitions use `cubic-bezier(0.16, 1, 0.3, 1)`; tables and cards show shimmer skeletons
+  until the first load, the Refresh icon spins while a fetch is in flight, and notices are
+  bottom-right toasts that dismiss themselves (the 401 prompt stays until the next successful
+  load). An empty table shows one full-width line of text under its header.
+  `prefers-reduced-motion: reduce` stops every animation.
 - **Contract.** Every call site passes its method and path template as literals
   (`api("POST", "api/v1/monitors/{monitor_id}/probe", ...)`), and a test checks each pair against
   the generated OpenAPI.
 
 | Panel | Data (rows of §10) | Actions |
 |---|---|---|
-| Token bar | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status pill, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect |
-| Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), auto-refresh switch, Refresh |
-| Summary cards | readiness (2); total, up, down and paused monitors (3); open incidents (13, `status=open`); latest audit severity (17) | n/a |
-| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **+ Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
+| Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. **Dark / Light** theme toggle |
+| Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
+| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17) | n/a |
+| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
 | Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
 
@@ -1181,9 +1190,6 @@ Derived values, computed in the browser only:
 - The drawer's **p50/p95/p99 pills** use the §8.5 nearest-rank rule over the *successful* runs
   among the 30 charted (any trigger), so they can differ from the table's window percentiles,
   which count scheduled runs only.
-- Card meters: total = up / down / unknown / paused shares; up, down and paused = their share of
-  all monitors; open incidents = unacknowledged vs acknowledged among the open ones listed;
-  audit = a three-step info → warning → critical scale.
 
 **Auto-refresh** reloads every panel every 10 s. It is on by default, the choice is kept per tab,
 and a hidden tab skips its ticks. A refresh requested while one is running is queued, never
@@ -1456,7 +1462,8 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   and every action goes through `/api/v1` with the bearer token, which the browser keeps in
   `sessionStorage` for that tab only, unless the operator ticks **Remember token on this device**:
   then it stays in `localStorage` until **Disconnect**, readable by anyone who can use that
-  browser profile, so leave it unticked on shared machines. A nonce-based CSP allows only the page's own inline script
+  browser profile, so leave it unticked on shared machines. The only other `localStorage`
+  value is the chosen theme (`dark` or `light`), which is not sensitive. A nonce-based CSP allows only the page's own inline script
   and style, `connect-src 'self'`, no framing and no form posts. The script writes API values
   as text only. Anyone who can run script on the API's origin could read the token from
   `sessionStorage`, so serve nothing else from that origin.
@@ -1490,7 +1497,7 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | Log watcher | `tests/services/test_log_watch.py` | real files in `tmp_path`, fake `sleep` | Rotation, truncation, partial lines, rejection resilience, clean stop; no real waits |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
-| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token, `confirm()` before delete |
+| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states) |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
 

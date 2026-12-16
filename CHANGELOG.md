@@ -9,6 +9,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Dashboard precision telemetry look** (#46): `GET /dashboard` drops pill shapes, glows and
+  card meters for flat hairline panels with 3–6 px radii, uppercase monospace labels and
+  section headers (`MONITORS · 1 TOTAL · 24H`), static 6 px square status indicators and
+  monochrome primary buttons; emerald, amber and crimson now mark telemetry state only. New
+  **Dark / Light** toggle in the header (follows the OS until pressed; the choice is kept in
+  `localStorage` under `pulseops.theme`, the only value there besides an opted-in token). A
+  compact **Refresh** whose icon spins while loading and an **Auto 10s** switch. Empty tables
+  show one line of text instead of a placeholder box. Same CSP and XSS rules.
+
 - **Dashboard visual overhaul** (#44): `GET /dashboard` gets an obsidian/slate look (with a
   light variant), live status beacons, skeleton loaders and bottom-right toasts instead of the
   top banner. New: a `1h | 24h | 7d | 30d` time window for uptime and p50/p95/p99, a 30-check
