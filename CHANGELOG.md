@@ -15,6 +15,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   byte offset), survives rotation and truncation, buffers partial lines, and keeps watching after
   a rejected batch. `PULSEOPS_WATCH_PATHS` and `PULSEOPS_WATCH_INTERVAL_SECONDS` make the worker
   (and the embedded worker) watch files alongside its probe jobs.
+- **Web dashboard** (#38): `GET /dashboard` serves a self-contained status page (inline CSS and
+  vanilla JS, no new dependency and no build step). It shows readiness, monitor counts, open
+  incidents and the latest audit severity; a monitors table with 24 h uptime, p50/p95 latency
+  and **Check now**, **Pause / Resume** and **+ Add monitor**; incidents with **Acknowledge**;
+  and audit reports, including live-watcher batches, with findings by severity and an upload
+  form. It refreshes every 10 s. The page itself is unauthenticated and holds no data: the
+  browser sends the API token, kept in `sessionStorage`, as a bearer header on `/api/v1` calls.
+  A per-response CSP nonce, `nosniff`, `X-Frame-Options: DENY` and `no-store` protect it.
 
 ## [0.1.0] - 2026-12-14
 

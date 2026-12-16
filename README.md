@@ -48,6 +48,7 @@ PulseOps is a single self-hosted process group that probes endpoints, stores eve
 | **Telemetry** | Uptime %, p50/p95/p99 latency, incident count and downtime over `1h` / `24h` / `7d` / `30d`. |
 | **Log audit** | nginx `combined` or JSON Lines uploads → status/latency aggregates + rule findings (5xx rate, error bursts, slow p95, sensitive-path scans, noisy clients, auth failures). Streaming, memory-bounded, and raw lines are never stored. |
 | **Live log watcher** | `pulseops audit watch` or `PULSEOPS_WATCH_PATHS` in the worker tails log files by polling (no extra dependency; works on Linux, Windows and Docker bind mounts), survives rotation and truncation, never splits a line, and audits each batch of new lines into a normal report. |
+| **Web dashboard** | `GET /dashboard`: a self-contained status page (no extra dependency, no build step) with monitor, incident and audit panels, one-click probe, pause/resume, acknowledge and log upload, and a 10 s auto-refresh. The page is open, but it reads and acts only through `/api/v1` with your bearer token. |
 | **Three entry points** | Typer CLI, FastAPI REST API (bearer auth, RFC 9457 `problem+json` errors), singleton APScheduler worker. All three call the same service layer in-process. |
 | **Portable persistence** | SQLAlchemy 2.x async over `aiosqlite` or `asyncpg`. Alembic migrations ship inside the package. |
 
@@ -132,6 +133,8 @@ uv run pulseops audit watch access.log --format nginx_combined --interval 5  # C
 curl -s http://127.0.0.1:8000/healthz                                                  # [#12]
 ```
 
+Then open <http://127.0.0.1:8000/dashboard> in a browser [#38].
+
 Without `PULSEOPS_API_TOKEN` the API is unauthenticated and binds to loopback only. `serve` refuses a non-loopback `--host` unless a token is set.
 
 ### Live log watching
@@ -177,6 +180,19 @@ curl -s -H "$AUTH" -X POST "$API/audit-reports" \
 curl -s -H "$AUTH" "$API/audit-reports?min_severity=warning"
 ```
 
+### Web dashboard
+
+`pulseops serve` also serves a status page at <http://127.0.0.1:8000/dashboard>. It needs no Node, npm or extra package: the API serves one HTML file with inline CSS and vanilla JavaScript.
+
+- **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. **Disconnect** forgets it and clears the panels. Without a configured token the API is open and the page loads straight away.
+- **Summary cards.** Readiness (`/readyz`), total monitors, up, down, paused, open incidents and the latest audit severity.
+- **Monitors.** Status, URL, 24 h uptime %, p50/p95 latency and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume** and **+ Add monitor**.
+- **Incidents.** Open first, then the most recent, with status badges, a derived severity (critical while open and unacknowledged) and **Acknowledge**.
+- **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, findings AUD001–AUD007 grouped by severity on demand, and an upload form for a one-off log check.
+- **Auto-refresh** every 10 s, toggled per tab.
+
+The page itself is unauthenticated, like `/healthz` and `/docs`, but holds no data. Everything it shows or changes goes through the bearer-protected API, under a strict nonce-based Content-Security-Policy. Details: [ARCHITECTURE §10.2](ARCHITECTURE.md#102-web-dashboard-get-dashboard-v02).
+
 ## Docker Compose
 
 One image runs every role. Startup order: `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then serves; healthy when `/readyz` returns 200) → `worker`.
@@ -198,6 +214,8 @@ curl -s -H "Authorization: Bearer $PULSEOPS_API_TOKEN" \
 
 # 4. CLI inside the stack
 docker compose exec api pulseops monitor list
+
+# 5. Dashboard: open http://127.0.0.1:8000/dashboard and paste PULSEOPS_API_TOKEN       # [#38]
 
 # Operate
 docker compose logs -f api worker
@@ -304,12 +322,13 @@ pulseops/
 
 **v0.2.0**
 - [ ] #36: Automatic live log watcher and worker integration
+- [ ] #38: Built-in visual web dashboard for monitors, incidents and live log audits
 
 **Post-0.1 (icebox)**
 - [ ] Outbound notifications (email, Slack, webhooks)
 - [ ] TCP / DNS / TLS-expiry probes, custom headers and bodies
 - [ ] Prometheus `/metrics` endpoint
-- [ ] Web UI
+- [ ] Charts and probe history in the web dashboard
 
 ## Security
 
