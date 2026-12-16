@@ -693,6 +693,37 @@ email, signed payloads, alerts for uploaded audits, monitor editing from the das
 
 ---
 
+### #44: Dashboard visual telemetry overhaul (heartbeat bars, latency charts, UX polish)
+
+**Labels:** `enhancement` `area:api` `area:telemetry` `accessibility`
+**Depends on:** #38, #40
+**Branch:** `feat/44-dashboard-visual-overhaul`
+**Refs:** ARCHITECTURE §8.5, §10 (rows 11, 12), §10.2, §15.
+
+**Scope**
+- Restyle `api/static/dashboard.html`: obsidian/slate surfaces (light variant), tabular numerals,
+  `cubic-bezier(0.16, 1, 0.3, 1)` motion, pulsing beacons, skeleton loaders, bottom-right toasts.
+- Token bar collapses to a Connected pill; `1h | 24h | 7d | 30d` window switcher (row 12) with
+  p50/p95/p99; balanced summary cards with meters.
+- Heartbeat bar per monitor and a response-time chart in the Checks drawer from one
+  `probe-runs?limit=30` page per monitor per refresh (row 11). Inline SVG and CSS only.
+- Add-monitor modal with Healthz, Web Page and REST API presets; audit severity filter pills,
+  `AUD001`–`AUD007` rule badges and a drag-and-drop upload zone.
+
+**Out of scope:** new API routes or schemas, long-range history, a theme toggle, monitor editing.
+
+**Acceptance criteria**
+- [ ] No new dependency; one nonce-tagged `<script>` and `<style>`; no external resource or `url(`.
+- [ ] CSP, headers, XSS rules and the token storage rules unchanged.
+- [ ] Connected pill with Disconnect; window switcher with exactly the `UptimeWindow` values.
+- [ ] 30-tick heartbeat bar with tooltips; drawer chart with p50/p95/p99 above the 10 latest checks.
+- [ ] Modal with three presets; severity pills, rule badges and drop zone; the forms still post
+      the documented fields.
+- [ ] Toasts, skeletons, beacons; motion off under `prefers-reduced-motion`.
+- [ ] ARCHITECTURE §10.2, README and CHANGELOG updated.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
 - Notifications beyond the #40 webhook: email, several targets, per-monitor routing and alert
@@ -703,4 +734,4 @@ email, signed payloads, alerts for uploaded audits, monitor editing from the das
 - A `pulseops status` live dashboard (`rich.live`) and `DELETE /api/v1/audit-reports/{id}`.
 - Configurable audit rule thresholds per monitor, and additional formats (Apache, Caddy JSON).
 - Multi-arch (arm64) images and a Helm chart.
-- Charts and long-range probe history in the web dashboard (#40 shows the latest 10 checks).
+- Long-range probe history in the web dashboard (#44 charts the latest 30 checks).

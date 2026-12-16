@@ -4,234 +4,723 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark light">
 <title>PulseOps dashboard</title>
 <link rel="icon" href="data:,">
 <style nonce="__CSP_NONCE__">
+/* Obsidian/slate surfaces, dark first, with a light variant (ARCHITECTURE §10.2). Geometry that
+   depends on data (meter widths, chart clip paths, tooltip position) is set by the script through
+   the CSSOM as custom properties; the markup carries no style attribute. */
 :root {
-  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
-  --hairline: #e7e7e7; --border: rgba(11, 11, 11, 0.10); --accent: #2563eb; --accent-ink: #ffffff;
-  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d; --neutral: #9c9c9c;
-  --good-wash: rgba(10, 172, 35, 0.10); --warning-wash: rgba(251, 179, 21, 0.16);
-  --critical-wash: rgba(220, 60, 61, 0.10); --neutral-wash: rgba(102, 102, 102, 0.10);
-  --info: #2563eb; --info-wash: rgba(37, 99, 235, 0.10);
-  --radius: 8px; --font: system-ui, -apple-system, "Segoe UI", sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: dark;
+  --bg: #06080b; --surface-0: #090c11; --surface-1: #0d1117; --surface-2: #121820; --surface-3: #19212b;
+  --raised: #202a36; --header-bg: rgba(9, 12, 17, 0.72); --tooltip-bg: rgba(14, 18, 25, 0.97);
+  --border: rgba(148, 163, 184, 0.11); --border-strong: rgba(148, 163, 184, 0.21);
+  --specular: rgba(255, 255, 255, 0.065); --row-hover: rgba(148, 163, 184, 0.045);
+  --ink: #e6ebf2; --ink-2: #9ba8b9; --ink-3: #657389;
+  --accent: #7c89ff; --accent-strong: #5e6cf2; --accent-wash: rgba(124, 137, 255, 0.14);
+  --accent-glow: rgba(124, 137, 255, 0.10);
+  --good: #4ade9b; --good-solid: #10b981; --good-wash: rgba(16, 185, 129, 0.13); --good-ring: rgba(16, 185, 129, 0.6);
+  --critical: #fb7c90; --critical-solid: #f43f5e; --critical-wash: rgba(244, 63, 94, 0.13); --critical-ring: rgba(244, 63, 94, 0.65);
+  --warning: #fbc44a; --warning-solid: #f59e0b; --warning-wash: rgba(245, 158, 11, 0.13); --warning-ring: rgba(245, 158, 11, 0.6);
+  --info: #7dd3fc; --info-solid: #38bdf8; --info-wash: rgba(56, 189, 248, 0.12); --info-ring: rgba(56, 189, 248, 0.6);
+  --neutral: #8391a5; --neutral-solid: #64748b; --neutral-wash: rgba(131, 145, 165, 0.13);
+  --track: rgba(148, 163, 184, 0.13); --sk-a: rgba(148, 163, 184, 0.07); --sk-b: rgba(148, 163, 184, 0.17);
+  --backdrop: rgba(3, 5, 9, 0.6);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 30px -18px rgba(0, 0, 0, 0.7);
+  --shadow-pop: 0 28px 70px -20px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(148, 163, 184, 0.08);
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --radius: 14px; --radius-sm: 9px;
+  --font: "Inter var", Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
 }
-@media (prefers-color-scheme: dark) {
+@media (prefers-color-scheme: light) {
   :root {
-    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
-    --hairline: #303030; --border: rgba(255, 255, 255, 0.10); --accent: #60a5fa; --accent-ink: #0b0b0b;
-    --good-wash: rgba(10, 172, 35, 0.18); --warning-wash: rgba(251, 179, 21, 0.18);
-    --critical-wash: rgba(220, 60, 61, 0.22); --neutral-wash: rgba(156, 156, 156, 0.16);
-    --info: #60a5fa; --info-wash: rgba(96, 165, 250, 0.18);
+    color-scheme: light;
+    --bg: #f3f5f8; --surface-0: #f7f8fa; --surface-1: #ffffff; --surface-2: #ffffff; --surface-3: #f1f4f8;
+    --raised: #e8edf3; --header-bg: rgba(255, 255, 255, 0.78); --tooltip-bg: rgba(255, 255, 255, 0.98);
+    --border: rgba(15, 23, 42, 0.08); --border-strong: rgba(15, 23, 42, 0.16);
+    --specular: rgba(255, 255, 255, 0.9); --row-hover: rgba(15, 23, 42, 0.025);
+    --ink: #0f172a; --ink-2: #475569; --ink-3: #7b8799;
+    --accent: #5160e0; --accent-strong: #4150d0; --accent-wash: rgba(81, 96, 224, 0.10); --accent-glow: rgba(81, 96, 224, 0.07);
+    --good: #047857; --good-wash: rgba(16, 185, 129, 0.12);
+    --critical: #be123c; --critical-wash: rgba(244, 63, 94, 0.10);
+    --warning: #a16207; --warning-wash: rgba(245, 158, 11, 0.14);
+    --info: #0369a1; --info-wash: rgba(56, 189, 248, 0.14);
+    --neutral: #64748b; --neutral-wash: rgba(100, 116, 139, 0.11);
+    --track: rgba(15, 23, 42, 0.08); --sk-a: rgba(15, 23, 42, 0.05); --sk-b: rgba(15, 23, 42, 0.11);
+    --backdrop: rgba(15, 23, 42, 0.32);
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 10px 30px -18px rgba(15, 23, 42, 0.25);
+    --shadow-pop: 0 28px 70px -20px rgba(15, 23, 42, 0.35), 0 0 0 1px rgba(15, 23, 42, 0.06);
   }
 }
+
+/* --- Base ------------------------------------------------------------------------------ */
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 var(--font); }
-header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 14px 24px;
-  background: var(--surface); border-bottom: 1px solid var(--border); }
-.brand { font-size: 18px; font-weight: 600; margin: 0; }
-.brand small { color: var(--ink-2); font-weight: 400; font-size: 12px; margin-left: 6px; }
-form.token { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
-main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 20px; }
-.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: var(--ink-2); }
-.toolbar .spacer { flex: 1; }
-input, select, button { font: inherit; color: inherit; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; min-height: 100vh; color: var(--ink); font: 14px/1.5 var(--font);
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+  background:
+    radial-gradient(1100px 520px at 8% -12%, var(--accent-glow), transparent 62%),
+    radial-gradient(900px 420px at 100% -6%, rgba(16, 185, 129, 0.05), transparent 58%),
+    var(--bg);
+  background-attachment: fixed;
+}
+.num, td.num, time, .tabular { font-variant-numeric: tabular-nums; }
+a { color: var(--accent); text-decoration: none; transition: color 0.25s var(--ease); }
+a:hover { text-decoration: underline; text-underline-offset: 3px; }
+code { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border-radius: 6px; background: var(--surface-3);
+  border: 1px solid var(--border); }
+.muted { color: var(--ink-2); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* --- Controls -------------------------------------------------------------------------- */
+input, select, button, textarea { font: inherit; color: inherit; }
 input[type="text"], input[type="password"], input[type="url"], input[type="number"], select {
-  background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; min-width: 0; }
-input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible {
-  outline: 2px solid var(--accent); outline-offset: 1px; }
-button { border: 1px solid var(--border); background: var(--surface); border-radius: 6px; padding: 5px 10px;
-  cursor: pointer; white-space: nowrap; }
-button:hover:not(:disabled) { border-color: var(--ink-2); }
-button:disabled { opacity: 0.55; cursor: progress; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  min-width: 0; padding: 8px 11px; border-radius: var(--radius-sm); background: var(--surface-0);
+  border: 1px solid var(--border-strong); color: var(--ink); font-variant-numeric: tabular-nums;
+  transition: border-color 0.3s var(--ease), box-shadow 0.3s var(--ease), background-color 0.3s var(--ease);
+}
+input::placeholder { color: var(--ink-3); opacity: 1; }
+input:hover, select:hover { border-color: rgba(148, 163, 184, 0.32); }
+input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-wash); }
+input:user-invalid { border-color: var(--critical-solid); }
+select {
+  appearance: none; padding-right: 30px; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-3) 50%), linear-gradient(135deg, var(--ink-3) 50%, transparent 50%);
+  background-position: calc(100% - 16px) 52%, calc(100% - 11px) 52%; background-size: 5px 5px; background-repeat: no-repeat;
+}
+button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 12px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--surface-3);
+  box-shadow: inset 0 1px 0 var(--specular); color: var(--ink); font-weight: 500; cursor: pointer; white-space: nowrap;
+  transition: background-color 0.3s var(--ease), border-color 0.3s var(--ease), color 0.3s var(--ease),
+    transform 0.3s var(--ease), box-shadow 0.3s var(--ease), opacity 0.3s var(--ease);
+}
+button:hover:not(:disabled) { background: var(--raised); border-color: rgba(148, 163, 184, 0.34); }
+button:active:not(:disabled) { transform: translateY(1px) scale(0.99); }
+button:disabled { opacity: 0.5; cursor: progress; }
+button:focus-visible, a:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary {
+  border-color: transparent; color: #ffffff;
+  background: linear-gradient(180deg, var(--accent), var(--accent-strong));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 8px 22px -10px var(--accent);
+}
+button.primary:hover:not(:disabled) { background: linear-gradient(180deg, var(--accent), var(--accent)); border-color: transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 10px 26px -10px var(--accent); }
+button.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--ink-2); }
+button.ghost:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border); color: var(--ink); }
 button.danger { color: var(--critical); }
-button.danger:hover:not(:disabled) { border-color: var(--critical); }
-label.remember { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
-.conn { font-size: 12px; color: var(--ink-2); }
-.conn[data-state="connected"], .conn[data-state="open"] { color: var(--ink); }
-.notice { padding: 10px 14px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); }
-.notice[data-kind="error"] { background: var(--critical-wash); }
-.notice[data-kind="ok"] { background: var(--good-wash); }
-.notice[data-kind="warn"] { background: var(--warning-wash); }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; }
-.card .label { color: var(--ink-2); font-size: 12px; }
-.card .value { font-size: 26px; font-weight: 600; margin-top: 4px; display: flex; align-items: center; gap: 8px; }
-.card .sub { color: var(--ink-2); font-size: 12px; margin-top: 2px; min-height: 1em; overflow-wrap: anywhere; }
-section.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
-section.panel > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px;
-  border-bottom: 1px solid var(--hairline); }
-section.panel h2 { font-size: 15px; margin: 0; }
-section.panel > header .actions { margin-left: auto; display: flex; gap: 8px; }
+button.danger:hover:not(:disabled) { background: var(--critical-wash); border-color: rgba(244, 63, 94, 0.4); }
+.switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); cursor: pointer;
+  white-space: nowrap; user-select: none; }
+.switch input {
+  appearance: none; position: relative; flex: none; width: 30px; height: 18px; margin: 0; border-radius: 999px;
+  background: var(--surface-3); border: 1px solid var(--border-strong); cursor: pointer;
+  transition: background-color 0.35s var(--ease), border-color 0.35s var(--ease);
+}
+.switch input::before {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--ink-2); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35); transition: transform 0.45s var(--ease), background-color 0.3s var(--ease);
+}
+.switch input:checked { background: var(--accent-strong); border-color: transparent; }
+.switch input:checked::before { transform: translateX(12px); background: #ffffff; }
+.switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- Header and token bar -------------------------------------------------------------- */
+header.top {
+  position: sticky; top: 0; z-index: 40; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px;
+  padding: 12px 28px; background: var(--header-bg); border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(16px) saturate(140%); -webkit-backdrop-filter: blur(16px) saturate(140%);
+}
+.brand-wrap { display: flex; align-items: center; gap: 11px; }
+.logo { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; color: #ffffff;
+  background: linear-gradient(140deg, var(--accent), var(--accent-strong) 60%, #3f2bd6);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 6px 18px -6px var(--accent); }
+.logo svg { width: 18px; height: 18px; }
+.brand { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; display: flex; align-items: baseline; gap: 8px; }
+.brand small { color: var(--ink-3); font-weight: 500; font-size: 11.5px; font-variant-numeric: tabular-nums; letter-spacing: 0; }
+form.token { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px 14px; margin-left: auto; }
+.token-entry {
+  display: flex; align-items: center; gap: 4px; padding: 3px; border-radius: 11px; background: var(--surface-0);
+  border: 1px solid var(--border-strong); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: border-color 0.3s var(--ease), box-shadow 0.3s var(--ease);
+}
+.token-entry:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-wash); }
+.token-entry input[type="password"] { width: 268px; border: 0; background: transparent; box-shadow: none; padding: 6px 10px; }
+.token-entry input[type="password"]:focus { box-shadow: none; }
+.token-entry button { padding: 5px 14px; border-radius: 8px; }
+form.token[data-collapsed="true"] .token-entry { display: none; }
+.conn {
+  display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; color: var(--ink-2); background: var(--neutral-wash);
+  border: 1px solid var(--border); white-space: nowrap; --beacon: var(--neutral-solid);
+  transition: background-color 0.4s var(--ease), color 0.4s var(--ease), border-color 0.4s var(--ease);
+}
+.conn::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--beacon); flex: none; }
+.conn[data-state="connected"] { color: var(--good); background: var(--good-wash); border-color: rgba(16, 185, 129, 0.28); --beacon: var(--good-solid); --ring: var(--good-ring); }
+.conn[data-state="open"] { color: var(--info); background: var(--info-wash); border-color: rgba(56, 189, 248, 0.28); --beacon: var(--info-solid); --ring: var(--info-ring); }
+.conn[data-state="unauthorized"] { color: var(--warning); background: var(--warning-wash); border-color: rgba(245, 158, 11, 0.3); --beacon: var(--warning-solid); }
+.conn[data-state="error"] { color: var(--critical); background: var(--critical-wash); border-color: rgba(244, 63, 94, 0.3); --beacon: var(--critical-solid); }
+.conn[data-state="connected"]::before, .conn[data-state="open"]::before { animation: ring 2.2s var(--ease) infinite; }
+form.token[data-collapsed="true"] { gap: 10px; }
+
+/* --- Layout and toolbar ---------------------------------------------------------------- */
+main { max-width: 1480px; margin: 0 auto; padding: 22px 28px 64px; display: grid; gap: 18px; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; color: var(--ink-2); }
+.toolbar .spacer { flex: 1; }
+.toolbar-label { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
+.segmented {
+  display: inline-flex; padding: 3px; gap: 2px; border-radius: 11px; background: var(--surface-0);
+  border: 1px solid var(--border); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.segmented button {
+  padding: 4px 13px; border-radius: 8px; border-color: transparent; background: transparent; box-shadow: none;
+  color: var(--ink-2); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.segmented button:hover:not(:disabled) { background: var(--surface-3); border-color: transparent; color: var(--ink); }
+.segmented button[aria-pressed="true"] {
+  background: var(--surface-3); color: var(--ink); border-color: var(--border-strong);
+  box-shadow: inset 0 1px 0 var(--specular), 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+.updated { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.updated::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--neutral-solid); }
+.updated[data-live="true"]::before { background: var(--good-solid); --ring: var(--good-ring); animation: ring 2.4s var(--ease) infinite; }
+.refresh-icon { display: inline-block; width: 12px; height: 12px; border-radius: 50%; border: 1.6px solid currentColor;
+  border-top-color: transparent; }
+#refresh-button:disabled .refresh-icon { animation: spin 0.8s linear infinite; }
+
+/* --- Summary cards --------------------------------------------------------------------- */
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: 12px; }
+@media (min-width: 1240px) { .cards { grid-template-columns: repeat(7, minmax(0, 1fr)); } }
+.card {
+  position: relative; overflow: hidden; display: grid; grid-template-rows: auto auto auto auto; padding: 14px 16px 13px;
+  border-radius: var(--radius); background: linear-gradient(180deg, var(--surface-2), var(--surface-1));
+  border: 1px solid var(--border); box-shadow: inset 0 1px 0 var(--specular), var(--shadow);
+  --card-accent: var(--neutral-solid); --card-glow: transparent; --card-ink: var(--ink-2); --card-wash: var(--neutral-wash);
+  transition: border-color 0.45s var(--ease), transform 0.45s var(--ease), box-shadow 0.45s var(--ease);
+}
+.card::before {
+  content: ""; position: absolute; top: -70px; right: -50px; width: 170px; height: 150px; border-radius: 50%;
+  background: radial-gradient(closest-side, var(--card-glow), transparent); pointer-events: none;
+  transition: background 0.6s var(--ease);
+}
+.card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+.card[data-tone="good"] { --card-accent: var(--good-solid); --card-glow: rgba(16, 185, 129, 0.16); --card-ink: var(--good); --card-wash: var(--good-wash); --ring: var(--good-ring); }
+.card[data-tone="critical"] { --card-accent: var(--critical-solid); --card-glow: rgba(244, 63, 94, 0.18); --card-ink: var(--critical); --card-wash: var(--critical-wash); --ring: var(--critical-ring); }
+.card[data-tone="warning"] { --card-accent: var(--warning-solid); --card-glow: rgba(245, 158, 11, 0.15); --card-ink: var(--warning); --card-wash: var(--warning-wash); --ring: var(--warning-ring); }
+.card[data-tone="info"] { --card-accent: var(--info-solid); --card-glow: rgba(56, 189, 248, 0.14); --card-ink: var(--info); --card-wash: var(--info-wash); --ring: var(--info-ring); }
+.card[data-tone="accent"] { --card-accent: var(--accent); --card-glow: rgba(124, 137, 255, 0.16); --card-ink: var(--accent); --card-wash: var(--accent-wash); }
+.card[data-tone="paused"] { --card-accent: var(--neutral); --card-glow: rgba(148, 163, 184, 0.12); }
+.card .label { display: flex; align-items: center; gap: 7px; white-space: nowrap; font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--ink-3); }
+.card .label::before { content: ""; width: 6px; height: 6px; border-radius: 2px; background: var(--card-accent);
+  transition: background-color 0.4s var(--ease); }
+.card .value { display: flex; align-items: center; min-height: 36px; margin-top: 8px; font-size: 30px; line-height: 1.1;
+  font-weight: 650; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.card[data-kind="status"] .value { font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase; }
+.status-label { display: inline-flex; align-items: center; gap: 9px; padding: 5px 12px 5px 10px; border-radius: 999px;
+  color: var(--card-ink); background: var(--card-wash); border: 1px solid var(--border); font-weight: 700; }
+.card .meter { display: flex; height: 4px; margin-top: 12px; border-radius: 999px; overflow: hidden; background: var(--track); gap: 2px; }
+.meter > span { width: var(--w, 0%); min-width: 0; background: var(--card-accent); border-radius: 999px;
+  transition: width 0.9s var(--ease), background-color 0.4s var(--ease); }
+@starting-style { .meter > span { width: 0; } }
+.meter > span[data-tone="good"] { background: var(--good-solid); }
+.meter > span[data-tone="critical"] { background: var(--critical-solid); }
+.meter > span[data-tone="warning"] { background: var(--warning-solid); }
+.meter > span[data-tone="info"] { background: var(--info-solid); }
+.meter > span[data-tone="neutral"] { background: var(--neutral-solid); }
+.meter > span[data-tone="paused"] { background: var(--neutral); opacity: 0.55; }
+.card .sub { margin-top: 8px; min-height: 18px; font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+
+/* --- Beacons, badges, skeletons -------------------------------------------------------- */
+.beacon { position: relative; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--card-accent, var(--neutral-solid));
+  box-shadow: 0 0 10px var(--card-accent, transparent); }
+.beacon::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: inherit;
+  animation: beacon 2.2s var(--ease) infinite; }
+.card[data-tone="critical"] .beacon::after { animation-duration: 1.3s; }
+.badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; letter-spacing: 0.05em; white-space: nowrap; font-variant-numeric: tabular-nums;
+  color: var(--tone-ink, var(--ink-2)); background: var(--tone-wash, var(--neutral-wash));
+  border: 1px solid var(--tone-border, var(--border));
+}
+.badge::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tone-solid, var(--neutral-solid)); }
+.badge[data-tone="good"] { --tone-ink: var(--good); --tone-wash: var(--good-wash); --tone-solid: var(--good-solid); --tone-border: rgba(16, 185, 129, 0.25); --ring: var(--good-ring); }
+.badge[data-tone="critical"] { --tone-ink: var(--critical); --tone-wash: var(--critical-wash); --tone-solid: var(--critical-solid); --tone-border: rgba(244, 63, 94, 0.28); --ring: var(--critical-ring); }
+.badge[data-tone="warning"] { --tone-ink: var(--warning); --tone-wash: var(--warning-wash); --tone-solid: var(--warning-solid); --tone-border: rgba(245, 158, 11, 0.28); --ring: var(--warning-ring); }
+.badge[data-tone="serious"] { --tone-ink: var(--warning); --tone-wash: var(--warning-wash); --tone-solid: #f97316; }
+.badge[data-tone="info"] { --tone-ink: var(--info); --tone-wash: var(--info-wash); --tone-solid: var(--info-solid); --tone-border: rgba(56, 189, 248, 0.25); }
+.badge[data-tone="paused"]::before { width: 7px; height: 8px; border-radius: 1px;
+  background: linear-gradient(90deg, var(--ink-2) 0 34%, transparent 34% 66%, var(--ink-2) 66%); }
+.badge[data-live]::before { animation: ring 2.2s var(--ease) infinite; }
+.badge[data-live][data-tone="critical"]::before { animation-duration: 1.2s; }
+.badge + .badge { margin-left: 5px; }
+.skeleton { display: block; width: 100%; height: 12px; border-radius: 6px; background: linear-gradient(90deg, var(--sk-a) 0%, var(--sk-b) 45%, var(--sk-a) 90%);
+  background-size: 220% 100%; animation: shimmer 1.5s linear infinite; }
+.skeleton.sk-value { width: 72px; height: 28px; border-radius: 8px; }
+.skeleton.sk-pill { width: 54px; height: 18px; border-radius: 999px; }
+.skeleton.sk-strip { width: 178px; height: 18px; border-radius: 4px; }
+tr.skeleton-row td { padding-top: 16px; padding-bottom: 16px; }
+tr.skeleton-row td:nth-child(2) .skeleton { width: 78%; }
+tr.skeleton-row td:nth-child(4n) .skeleton { width: 58%; }
+tr.skeleton-row:nth-child(2) .skeleton { animation-delay: 0.12s; }
+tr.skeleton-row:nth-child(3) .skeleton { animation-delay: 0.24s; }
+
+/* --- Panels and tables ----------------------------------------------------------------- */
+section.panel {
+  position: relative; overflow: hidden; border-radius: var(--radius); border: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface-2), var(--surface-1) 160px);
+  box-shadow: inset 0 1px 0 var(--specular), var(--shadow); --panel-glow: var(--accent-glow);
+}
+section.panel > header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 15px 18px; border-bottom: 1px solid var(--border);
+  background: radial-gradient(55% 190% at 0% 0%, var(--panel-glow), transparent 72%);
+  transition: background 0.8s var(--ease);
+}
+section.panel[data-health="good"] { --panel-glow: rgba(16, 185, 129, 0.11); }
+section.panel[data-health="critical"] { --panel-glow: rgba(244, 63, 94, 0.13); }
+section.panel[data-health="warning"] { --panel-glow: rgba(245, 158, 11, 0.11); }
+section.panel h2 { margin: 0; font-size: 14.5px; font-weight: 650; letter-spacing: -0.005em; }
+section.panel > header .actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chip { display: inline-flex; align-items: center; padding: 1px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  color: var(--ink-2); background: var(--surface-3); border: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+.chip:empty { display: none; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
-th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--hairline); vertical-align: top; }
-th { font-size: 12px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
-td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-th.num { text-align: right; }
-td.nowrap { white-space: nowrap; }
-td.url { max-width: 320px; overflow-wrap: anywhere; }
-td.actions { white-space: nowrap; }
-td.actions button + button { margin-left: 6px; }
+th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th:first-child, td:first-child { padding-left: 18px; }
+th:last-child, td:last-child { padding-right: 18px; }
+th { font-size: 10.5px; font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3);
+  white-space: nowrap; background: rgba(0, 0, 0, 0.08); }
+tbody > tr { transition: background-color 0.3s var(--ease); }
+tbody > tr:not(.detail):not(.skeleton-row):hover { background: var(--row-hover); }
+tbody[data-reveal="true"] > tr { animation: rise 0.6s var(--ease) both; }
+tbody[data-reveal="true"] > tr:nth-child(2) { animation-delay: 0.04s; }
+tbody[data-reveal="true"] > tr:nth-child(3) { animation-delay: 0.08s; }
+tbody[data-reveal="true"] > tr:nth-child(n + 4) { animation-delay: 0.12s; }
+td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+td.num { color: var(--ink); }
+td.nowrap { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+td.actions { white-space: nowrap; text-align: right; }
+td.actions button { padding: 3px 9px; font-size: 11.5px; border-radius: 7px; }
+td.actions button + button { margin-left: 4px; }
 tr:last-child > td { border-bottom: 0; }
-.muted { color: var(--ink-2); }
-.empty { padding: 18px 16px; color: var(--ink-2); }
-a { color: var(--accent); }
-.badge { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px;
-  font-size: 12px; font-weight: 600; background: var(--neutral-wash); white-space: nowrap; }
-.badge::before { content: "\25CF"; color: var(--neutral); font-size: 10px; }
-.badge[data-tone="good"] { background: var(--good-wash); }
-.badge[data-tone="good"]::before { content: "\25B2"; color: var(--good); }
-.badge[data-tone="critical"] { background: var(--critical-wash); }
-.badge[data-tone="critical"]::before { content: "\25BC"; color: var(--critical); }
-.badge[data-tone="warning"] { background: var(--warning-wash); }
-.badge[data-tone="warning"]::before { content: "\25C6"; color: var(--warning); }
-.badge[data-tone="serious"]::before { content: "\25C6"; color: var(--serious); }
-.badge[data-tone="info"] { background: var(--info-wash); }
-.badge[data-tone="info"]::before { content: "\25CF"; color: var(--info); }
-.badge[data-tone="paused"]::before { content: "\2016"; color: var(--ink-2); }
-.badge + .badge { margin-left: 4px; }
-.indicator { font-size: 14px; }
-.indicator::before { content: "\25CF"; color: var(--neutral); }
-.indicator[data-tone="good"]::before { content: "\25B2"; color: var(--good); }
-.indicator[data-tone="critical"]::before { content: "\25BC"; color: var(--critical); }
-.indicator[data-tone="warning"]::before { content: "\25C6"; color: var(--warning); }
-.indicator[data-tone="info"]::before { color: var(--info); }
-.indicator[data-tone="paused"]::before { content: "\2016"; color: var(--ink-2); }
-form.inline { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 12px;
-  padding: 14px 16px; border-bottom: 1px solid var(--hairline); align-items: end; }
-form.inline label { display: grid; gap: 4px; font-size: 12px; color: var(--ink-2); }
-form.inline label.check { display: flex; align-items: center; gap: 6px; }
-form.inline .form-actions { display: flex; gap: 8px; align-items: center; }
-.form-error { color: var(--critical); font-size: 12px; grid-column: 1 / -1; }
-.findings { padding: 4px 4px 10px; display: grid; gap: 10px; }
-.findings h3 { font-size: 13px; margin: 6px 0 2px; display: flex; gap: 8px; align-items: center; }
-.finding { border: 1px solid var(--hairline); border-radius: 6px; padding: 8px 10px; }
-.finding .rule { font-family: var(--mono); font-size: 12px; font-weight: 600; margin-right: 6px; }
-.finding p { margin: 4px 0 0; }
-.finding pre { margin: 6px 0 0; font: 12px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
-  background: var(--page); padding: 8px; border-radius: 6px; max-height: 260px; overflow: auto; }
-.finding summary { cursor: pointer; color: var(--ink-2); font-size: 12px; margin-top: 4px; }
-tr.detail > td { background: var(--page); }
-.checks { padding: 4px 4px 8px; display: grid; gap: 6px; }
-.checks table th, .checks table td { padding: 4px 10px; }
-.checks td.error { max-width: 420px; overflow-wrap: anywhere; color: var(--ink-2); }
-code { font-family: var(--mono); font-size: 12px; }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+td.monitor { min-width: 170px; max-width: 250px; }
+td.status { white-space: nowrap; }
+td.status .badge { display: flex; width: max-content; }
+td.status .badge + .badge { margin: 5px 0 0; }
+.m-name { font-weight: 600; letter-spacing: -0.005em; }
+.m-url { margin-top: 2px; font-size: 12px; color: var(--ink-3); overflow-wrap: anywhere; }
+.m-url a { color: var(--ink-3); }
+.m-url a:hover { color: var(--accent); }
+td[data-tone="good"] { color: var(--good); }
+td[data-tone="warning"] { color: var(--warning); }
+td[data-tone="critical"] { color: var(--critical); }
+table[data-stale="true"] td.num { opacity: 0.45; transition: opacity 0.3s var(--ease); }
+.empty { display: grid; justify-items: center; gap: 10px; padding: 34px 16px 36px; color: var(--ink-3); text-align: center; font-size: 13px; }
+.empty::before { content: ""; width: 38px; height: 38px; border-radius: 11px; border: 1px dashed var(--border-strong);
+  background: radial-gradient(circle, var(--accent-wash), transparent 70%); }
+
+/* --- Heartbeat bar --------------------------------------------------------------------- */
+.heartbeat { display: flex; align-items: center; gap: 2px; height: 26px; width: max-content; }
+.heartbeat[data-paused] { opacity: 0.5; }
+.tick { flex: none; width: 4px; height: 20px; border-radius: 2px; background: var(--track);
+  transition: transform 0.35s var(--ease), filter 0.35s var(--ease), box-shadow 0.35s var(--ease); }
+.tick[data-outcome="success"] { background: var(--good-solid); }
+.tick[data-outcome="timeout"] { background: var(--warning-solid); }
+.tick[data-outcome="failure"], .tick[data-outcome="error"] { background: var(--critical-solid); }
+.tick[data-latest] { box-shadow: 0 0 9px -1px var(--good-ring); }
+.tick[data-latest][data-outcome="failure"], .tick[data-latest][data-outcome="error"] { box-shadow: 0 0 9px -1px var(--critical-ring); }
+.tick[data-latest][data-outcome="timeout"] { box-shadow: 0 0 9px -1px var(--warning-ring); }
+.tick:not([data-outcome="none"]) { cursor: crosshair; }
+.tick:not([data-outcome="none"]):hover { transform: scaleY(1.28); filter: brightness(1.2) saturate(1.1); }
+
+/* --- Tooltip --------------------------------------------------------------------------- */
+.tooltip {
+  position: fixed; left: 0; top: 0; z-index: 80; min-width: 176px; max-width: 280px; padding: 10px 12px;
+  border-radius: 11px; background: var(--tooltip-bg); border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop);
+  font-size: 12px; pointer-events: none; opacity: 0; transform: translateY(4px) scale(0.98);
+  transition: opacity 0.18s var(--ease), transform 0.3s var(--ease);
+}
+.tooltip[data-visible="true"] { opacity: 1; transform: none; }
+.tt-title { display: flex; align-items: center; gap: 7px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tt-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--neutral-solid); flex: none; }
+.tt-dot[data-tone="good"] { background: var(--good-solid); }
+.tt-dot[data-tone="critical"] { background: var(--critical-solid); }
+.tt-dot[data-tone="warning"] { background: var(--warning-solid); }
+.tooltip dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 8px 0 0; }
+.tooltip dt { color: var(--ink-3); }
+.tooltip dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* --- Checks drawer and latency chart --------------------------------------------------- */
+tr.detail > td { padding: 16px 18px 20px; background: var(--surface-0); box-shadow: inset 0 1px 0 var(--border); }
+.drawer { display: grid; gap: 14px; }
+.drawer[data-enter] { animation: drawer-in 0.55s var(--ease) both; }
+.drawer .table-wrap { border: 1px solid var(--border); border-radius: 11px; background: var(--surface-1); }
+.drawer table th { background: transparent; }
+.drawer td.error { max-width: 420px; overflow-wrap: anywhere; color: var(--ink-3); }
+.chart-card { padding: 14px 16px 12px; border-radius: 12px; border: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface-2), var(--surface-1)); box-shadow: inset 0 1px 0 var(--specular); }
+.chart-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 14px; }
+.chart-head h3 { margin: 0; font-size: 13px; font-weight: 650; }
+.chart-head .muted { font-size: 12px; }
+.chart-head .pills { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.pill { display: inline-flex; align-items: baseline; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 11px;
+  background: var(--surface-3); border: 1px solid var(--border); color: var(--ink-3); font-weight: 600; }
+.pill b { color: var(--ink); font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; color: var(--ink-3); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend span::before { content: ""; width: 14px; height: 2px; border-radius: 2px; background: var(--accent); }
+.legend .lg-ref::before { background: linear-gradient(90deg, var(--warning-solid) 0 40%, transparent 40% 60%, var(--warning-solid) 60%); }
+.legend .lg-fail::before { width: 7px; height: 7px; border-radius: 50%; background: var(--critical-solid); }
+.chart { position: relative; height: 156px; margin: 0 4px 0 52px; border-radius: 4px; }
+.chart:focus-visible { outline-offset: 6px; }
+.plot { position: absolute; inset: 0; cursor: crosshair; }
+.gridline { position: absolute; left: 0; right: 0; top: var(--y); border-top: 1px dashed var(--border); }
+.gridline > span { position: absolute; right: calc(100% + 9px); top: 0; transform: translateY(-50%); font-size: 10.5px;
+  color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.area { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(124, 137, 255, 0.42), rgba(124, 137, 255, 0.10) 55%, rgba(124, 137, 255, 0) 100%); }
+svg.line { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+svg.line .stroke { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 2px 6px rgba(124, 137, 255, 0.45)); }
+svg.line .ref { stroke: var(--warning-solid); stroke-width: 1; stroke-dasharray: 5 5; opacity: 0.75; vector-effect: non-scaling-stroke; }
+.marker { position: absolute; left: var(--x); top: var(--y); width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%;
+  background: var(--critical-solid); box-shadow: 0 0 0 2px var(--surface-1), 0 0 10px var(--critical-ring); pointer-events: none; }
+.marker[data-outcome="timeout"] { background: var(--warning-solid); box-shadow: 0 0 0 2px var(--surface-1), 0 0 10px var(--warning-ring); }
+.guide { position: absolute; top: 0; bottom: 0; left: var(--x, 0); width: 1px; background: var(--border-strong); opacity: 0; pointer-events: none;
+  transition: opacity 0.2s var(--ease), left 0.2s var(--ease); }
+.focus-dot { position: absolute; left: var(--x, 0); top: var(--y, 0); width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 3px var(--surface-1), 0 0 14px var(--accent); opacity: 0; pointer-events: none;
+  transition: opacity 0.2s var(--ease), left 0.2s var(--ease), top 0.2s var(--ease); }
+.focus-dot[data-outcome="failure"], .focus-dot[data-outcome="error"] { background: var(--critical-solid); }
+.focus-dot[data-outcome="timeout"] { background: var(--warning-solid); }
+.chart[data-active="true"] .guide, .chart[data-active="true"] .focus-dot { opacity: 1; }
+.chart-axis { display: flex; justify-content: space-between; margin: 8px 4px 0 52px; font-size: 10.5px; color: var(--ink-3);
+  font-variant-numeric: tabular-nums; }
+.drawer-note { font-size: 12px; color: var(--ink-3); }
+
+/* --- Toasts ---------------------------------------------------------------------------- */
+.toasts { position: fixed; right: 20px; bottom: 20px; z-index: 90; display: flex; flex-direction: column; align-items: flex-end;
+  gap: 10px; width: min(390px, calc(100vw - 40px)); pointer-events: none; }
+.toast {
+  position: relative; overflow: hidden; width: 100%; display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: 11px;
+  padding: 12px 10px 13px 14px; border-radius: 13px; pointer-events: auto; background: var(--tooltip-bg);
+  border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop), inset 0 1px 0 var(--specular);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); --tone-solid: var(--accent);
+  animation: toast-in 0.55s var(--ease) both;
+}
+.toast[data-kind="ok"] { --tone-solid: var(--good-solid); }
+.toast[data-kind="warn"] { --tone-solid: var(--warning-solid); }
+.toast[data-kind="error"] { --tone-solid: var(--critical-solid); }
+.toast[data-kind="info"] { --tone-solid: var(--info-solid); }
+.toast[data-leaving] { animation: toast-out 0.28s cubic-bezier(0.7, 0, 0.84, 0) forwards; }
+.toast-icon { width: 9px; height: 9px; margin-top: 6px; border-radius: 50%; background: var(--tone-solid); box-shadow: 0 0 12px var(--tone-solid); }
+.toast-body { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.toast-close { padding: 0 7px; height: 22px; border: 0; background: transparent; box-shadow: none; color: var(--ink-3); font-size: 14px; }
+.toast-close:hover:not(:disabled) { background: var(--surface-3); color: var(--ink); }
+.toast::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--tone-solid); opacity: 0.55;
+  transform-origin: left; animation: toast-life-a var(--life, 5s) linear forwards; }
+.toast[data-cycle="b"]::after { animation-name: toast-life-b; }
+.toast[data-sticky]::after { display: none; }
+.toast:hover::after { animation-play-state: paused; }
+
+/* --- Modal ----------------------------------------------------------------------------- */
+dialog.modal {
+  width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; overflow: auto; color: var(--ink);
+  border-radius: 18px; border: 1px solid var(--border-strong); background: linear-gradient(180deg, var(--surface-2), var(--surface-1));
+  box-shadow: var(--shadow-pop), inset 0 1px 0 var(--specular);
+}
+dialog.modal[open] { animation: modal-in 0.5s var(--ease) both; }
+dialog.modal[data-closing] { animation: modal-out 0.18s cubic-bezier(0.7, 0, 0.84, 0) forwards; }
+dialog.modal::backdrop { background: var(--backdrop); backdrop-filter: blur(8px) saturate(120%); -webkit-backdrop-filter: blur(8px) saturate(120%);
+  animation: fade-in 0.4s var(--ease) both; }
+dialog.modal[data-closing]::backdrop { animation: fade-out 0.18s ease-in forwards; }
+.modal-head { display: flex; align-items: flex-start; gap: 12px; padding: 20px 22px 6px; }
+.modal-head h2 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+.modal-head p { margin: 3px 0 0; font-size: 12.5px; }
+.modal-head .icon-button { margin-left: auto; width: 30px; height: 30px; padding: 0; border-radius: 9px; }
+.presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 22px 4px; }
+.presets-label { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); margin-right: 2px; }
+.presets button { padding: 5px 12px; border-radius: 999px; font-size: 12.5px; }
+.presets button::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--preset, var(--accent)); }
+.presets button[data-preset="healthz"] { --preset: var(--good-solid); }
+.presets button[data-preset="web"] { --preset: var(--info-solid); }
+.presets button[data-preset="rest"] { --preset: var(--accent); }
+.presets button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-wash); }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; padding: 16px 22px 8px; }
+.form-grid .span-2 { grid-column: 1 / -1; }
+@media (max-width: 560px) { .form-grid { grid-template-columns: 1fr; } }
+.field { display: grid; gap: 6px; font-size: 12px; font-weight: 550; color: var(--ink-2); }
+.form-error { color: var(--critical); font-size: 12.5px; }
+.form-error:empty { display: none; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 22px 20px; margin-top: 8px; border-top: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.06); }
+
+/* --- Audit panel ----------------------------------------------------------------------- */
+.filters { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.filters button { padding: 3px 11px 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--ink-2);
+  background: transparent; box-shadow: none; border-color: var(--border); --tone-solid: var(--accent); }
+.filters button::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--tone-solid); }
+.filters button[data-severity="critical"] { --tone-solid: var(--critical-solid); --tone-wash: var(--critical-wash); --tone-ink: var(--critical); }
+.filters button[data-severity="warning"] { --tone-solid: var(--warning-solid); --tone-wash: var(--warning-wash); --tone-ink: var(--warning); }
+.filters button[data-severity="info"] { --tone-solid: var(--info-solid); --tone-wash: var(--info-wash); --tone-ink: var(--info); }
+.filters button[aria-pressed="true"] { color: var(--tone-ink, var(--ink)); background: var(--tone-wash, var(--accent-wash));
+  border-color: var(--tone-solid); }
+.filters .n { color: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.filters .n:empty { display: none; }
+form.upload { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(220px, 1fr); gap: 14px 18px; padding: 16px 18px;
+  border-bottom: 1px solid var(--border); }
+@media (max-width: 780px) { form.upload { grid-template-columns: 1fr; } }
+.dropzone {
+  position: relative; display: grid; justify-items: center; align-content: center; gap: 6px; min-height: 132px; padding: 18px;
+  border-radius: 13px; border: 1.5px dashed var(--border-strong); text-align: center; cursor: pointer;
+  background: radial-gradient(85% 130% at 50% 0%, var(--accent-wash), transparent 70%), var(--surface-0);
+  transition: border-color 0.35s var(--ease), transform 0.45s var(--ease), background-color 0.35s var(--ease), box-shadow 0.35s var(--ease);
+}
+.dropzone:hover { border-color: rgba(124, 137, 255, 0.6); }
+.dropzone:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-wash); }
+.dropzone[data-drag="true"] { border-color: var(--accent); background-color: var(--accent-wash); transform: scale(1.012); }
+.dropzone[data-has-file="true"] { border-style: solid; border-color: rgba(16, 185, 129, 0.5); }
+.dropzone input[type="file"] { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.dropzone > span { pointer-events: none; }
+.dz-icon { position: relative; width: 36px; height: 36px; border-radius: 11px; background: var(--surface-3); border: 1px solid var(--border-strong);
+  box-shadow: inset 0 1px 0 var(--specular); transition: transform 0.45s var(--ease); }
+.dz-icon::before { content: ""; position: absolute; left: 50%; top: 11px; width: 8px; height: 8px; border-left: 2px solid var(--accent);
+  border-top: 2px solid var(--accent); transform: translateX(-50%) rotate(45deg); }
+.dz-icon::after { content: ""; position: absolute; left: 50%; top: 12px; width: 2px; height: 13px; border-radius: 1px; background: var(--accent);
+  transform: translateX(-50%); }
+.dropzone[data-drag="true"] .dz-icon { transform: translateY(-3px); }
+.dropzone[data-has-file="true"] .dz-icon::before, .dropzone[data-has-file="true"] .dz-icon::after { border-color: var(--good-solid); background-color: transparent; }
+.dropzone[data-has-file="true"] .dz-icon::after { background: var(--good-solid); }
+.dz-title { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.dz-hint { font-size: 12px; color: var(--ink-3); }
+.upload-side { display: grid; align-content: space-between; gap: 12px; }
+.upload-side button { width: 100%; padding: 9px 12px; }
+form.upload .form-error { grid-column: 1 / -1; }
+.findings { display: grid; gap: 10px; }
+.findings-meta { font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.findings h3 { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.finding { padding: 11px 13px; border-radius: 11px; border: 1px solid var(--border); border-left: 3px solid var(--tone-solid, var(--neutral-solid));
+  background: var(--surface-1); }
+.finding[data-tone="critical"] { --tone-solid: var(--critical-solid); }
+.finding[data-tone="warning"] { --tone-solid: var(--warning-solid); }
+.finding[data-tone="info"] { --tone-solid: var(--info-solid); }
+.finding-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.finding p { margin: 6px 0 0; color: var(--ink-2); }
+.finding pre { margin: 8px 0 0; padding: 10px; max-height: 260px; overflow: auto; border-radius: 8px; background: var(--surface-0);
+  border: 1px solid var(--border); font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.finding summary { margin-top: 6px; font-size: 12px; color: var(--ink-3); cursor: pointer; }
+.rule {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 6px; font: 700 11px/1.4 var(--mono); letter-spacing: 0.02em;
+  --rule: 148 163 184; color: color-mix(in srgb, rgb(var(--rule)) 72%, var(--ink)); background: rgb(var(--rule) / 0.13);
+  border: 1px solid rgb(var(--rule) / 0.32);
+}
+.rule[data-rule="AUD001"] { --rule: 244 63 94; }
+.rule[data-rule="AUD002"] { --rule: 249 115 22; }
+.rule[data-rule="AUD003"] { --rule: 234 179 8; }
+.rule[data-rule="AUD004"] { --rule: 168 85 247; }
+.rule[data-rule="AUD005"] { --rule: 14 165 233; }
+.rule[data-rule="AUD006"] { --rule: 217 70 239; }
+.rule[data-rule="AUD007"] { --rule: 20 184 166; }
+
+/* --- Motion ---------------------------------------------------------------------------- */
+@keyframes beacon { 0% { transform: scale(1); opacity: 0.6; } 70%, 100% { transform: scale(3.2); opacity: 0; } }
+@keyframes ring { 0% { box-shadow: 0 0 0 0 var(--ring, rgba(148, 163, 184, 0.5)); } 75%, 100% { box-shadow: 0 0 0 6px rgba(0, 0, 0, 0); } }
+@keyframes shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes drawer-in { from { opacity: 0; transform: translateY(-8px); } }
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes modal-in { from { opacity: 0; transform: translateY(14px) scale(0.97); } }
+@keyframes modal-out { to { opacity: 0; transform: translateY(8px) scale(0.98); } }
+@keyframes toast-in { from { opacity: 0; transform: translateX(28px) scale(0.97); } }
+@keyframes toast-out { to { opacity: 0; transform: translateX(18px) scale(0.98); } }
+@keyframes toast-life-a { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@keyframes toast-life-b { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important; }
+}
+@media (max-width: 720px) {
+  header.top, main { padding-left: 16px; padding-right: 16px; }
+  .token-entry input[type="password"] { width: 100%; }
+  .token-entry { flex: 1 1 100%; }
+}
 </style>
 </head>
 <body>
 <header class="top">
-  <h1 class="brand">PulseOps<small>v__PULSEOPS_VERSION__ dashboard</small></h1>
-  <form class="token" id="token-form" autocomplete="off">
-    <label for="token-input" class="sr-only">API token</label>
-    <input type="password" id="token-input" name="token" placeholder="API token (PULSEOPS_API_TOKEN)" autocomplete="off" spellcheck="false">
-    <button type="submit" class="primary" id="connect-button">Connect</button>
-    <button type="button" id="disconnect-button">Disconnect</button>
-    <label class="remember" title="Keep the token in this browser's localStorage until you press Disconnect. Unchecked, it lives in this tab only (sessionStorage)."><input type="checkbox" id="remember-token"> Remember token on this device</label>
+  <div class="brand-wrap">
+    <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l2.5-6 4.5 12 2.5-6H22"/></svg></span>
+    <h1 class="brand">PulseOps<small>v__PULSEOPS_VERSION__ dashboard</small></h1>
+  </div>
+  <form class="token" id="token-form" autocomplete="off" data-collapsed="false">
+    <span class="token-entry">
+      <label for="token-input" class="sr-only">API token</label>
+      <input type="password" id="token-input" name="token" placeholder="Paste PULSEOPS_API_TOKEN" autocomplete="off" spellcheck="false">
+      <button type="submit" class="primary" id="connect-button">Connect</button>
+    </span>
     <span class="conn" id="connection-status" data-state="idle" role="status">Not connected</span>
+    <label class="switch remember" title="Keep the token in this browser's localStorage until you press Disconnect. Unchecked, it lives in this tab only (sessionStorage)."><input type="checkbox" id="remember-token"> Remember token on this device</label>
+    <button type="button" class="ghost" id="disconnect-button" hidden>Disconnect</button>
   </form>
 </header>
 <main>
   <div class="toolbar">
-    <label><input type="checkbox" id="auto-refresh"> Auto-refresh every 10 s</label>
-    <button type="button" id="refresh-button">Refresh now</button>
+    <span class="toolbar-label" id="window-label">Window</span>
+    <div class="segmented" id="window-switcher" role="group" aria-labelledby="window-label">
+      <button type="button" data-window="1h" aria-pressed="false">1h</button>
+      <button type="button" data-window="24h" aria-pressed="true">24h</button>
+      <button type="button" data-window="7d" aria-pressed="false">7d</button>
+      <button type="button" data-window="30d" aria-pressed="false">30d</button>
+    </div>
     <span class="spacer"></span>
-    <span id="last-updated" class="muted">Not loaded yet</span>
+    <span class="updated" id="last-updated" data-live="false">Not loaded yet</span>
+    <label class="switch"><input type="checkbox" id="auto-refresh"> Auto-refresh every 10 s</label>
+    <button type="button" id="refresh-button"><span class="refresh-icon" aria-hidden="true"></span>Refresh</button>
   </div>
 
-  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
-
   <section class="cards" aria-label="Summary">
-    <div class="card" id="card-readiness"><div class="label">System readiness</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-total"><div class="label">Total monitors</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-up"><div class="label">Up</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">enabled, last status up</div></div>
-    <div class="card" id="card-down"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">enabled, open incident</div></div>
-    <div class="card" id="card-paused"><div class="label">Paused</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">not probed on schedule</div></div>
-    <div class="card" id="card-incidents"><div class="label">Open incidents</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-audit"><div class="label">Latest audit severity</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-readiness" data-kind="status"><div class="label">System readiness</div><div class="value" data-field="value">–</div><div class="meter" data-field="meter" aria-hidden="true"></div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-total" data-kind="count"><div class="label">Total monitors</div><div class="value" data-field="value">–</div><div class="meter" data-field="meter" aria-hidden="true"></div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-up" data-kind="count"><div class="label">Up</div><div class="value" data-field="value">–</div><div class="meter" data-field="meter" aria-hidden="true"></div><div class="sub" data-field="sub">enabled, last status up</div></div>
+    <div class="card" id="card-down" data-kind="count"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="meter" data-field="meter" aria-hidden="true"></div><div class="sub" data-field="sub">enabled, open incident</div></div>
+    <div class="card" id="card-paused" data-kind="count"><div class="label">Paused</div><div class="value" data-field="value">–</div><div class="meter" data-field="meter" aria-hidden="true"></div><div class="sub" data-field="sub">not probed on schedule</div></div>
+    <div class="card" id="card-incidents" data-kind="count"><div class="label">Open incidents</div><div class="value" data-field="value">–</div><div class="meter" data-field="meter" aria-hidden="true"></div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-audit" data-kind="status" title="Maximum severity of the newest audit report"><div class="label">Audit severity</div><div class="value" data-field="value">–</div><div class="meter" data-field="meter" aria-hidden="true"></div><div class="sub" data-field="sub"></div></div>
   </section>
 
   <section class="panel" id="monitors-panel" aria-labelledby="monitors-heading">
     <header>
       <h2 id="monitors-heading">Monitors</h2>
-      <span class="muted" id="monitors-count"></span>
-      <div class="actions"><button type="button" id="add-monitor-button">+ Add monitor</button></div>
+      <span class="chip" id="monitors-count"></span>
+      <span class="chip" id="monitors-window"></span>
+      <div class="actions"><button type="button" class="primary" id="add-monitor-button">+ Add monitor</button></div>
     </header>
-    <form class="inline" id="monitor-form" autocomplete="off" hidden>
-      <label>Name (slug)<input type="text" name="name" required maxlength="64" pattern="[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?" placeholder="payments-api"></label>
-      <label>URL<input type="url" name="url" required maxlength="2048" placeholder="https://example.com/healthz"></label>
-      <label>Method<select name="method"><option value="GET">GET</option><option value="HEAD">HEAD</option></select></label>
-      <label>Interval (s)<input type="number" name="interval_seconds" min="10" max="86400" value="60" required></label>
-      <label>Timeout (s)<input type="number" name="timeout_seconds" min="0.1" max="60" step="0.1" value="10" required></label>
-      <label>Expected status codes<input type="text" name="expected_status_codes" value="200" placeholder="200, 204"></label>
-      <label>Keyword (optional)<input type="text" name="keyword" maxlength="256"></label>
-      <div class="form-actions">
-        <button type="submit" class="primary">Create monitor</button>
-        <button type="button" id="cancel-monitor-button">Cancel</button>
-      </div>
-      <div class="form-error" data-field="error" role="alert"></div>
-    </form>
     <div class="table-wrap">
       <table id="monitors-table">
-        <thead><tr><th>Status</th><th>Name</th><th>URL</th><th class="num">24 h uptime</th><th class="num">p50</th><th class="num">p95</th><th>Last check</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Status</th><th>Monitor</th><th>Last 30 checks</th><th class="num" id="uptime-heading">Uptime 24h</th><th class="num" id="p50-heading">p50</th><th class="num" id="p95-heading">p95</th><th class="num" id="p99-heading">p99</th><th>Last check</th><th class="num">Actions</th></tr></thead>
         <tbody id="monitors-body"></tbody>
       </table>
     </div>
-    <div class="empty" id="monitors-empty">No monitors loaded.</div>
+    <div class="empty" id="monitors-empty" hidden>No monitors loaded.</div>
   </section>
 
   <section class="panel" id="incidents-panel" aria-labelledby="incidents-heading">
     <header>
       <h2 id="incidents-heading">Incidents</h2>
+      <span class="chip" id="incidents-count"></span>
       <span class="muted">open first, then most recent</span>
     </header>
     <div class="table-wrap">
       <table id="incidents-table">
-        <thead><tr><th>Severity</th><th>Status</th><th>Monitor</th><th>Title</th><th>Opened</th><th>Resolved</th><th class="num">Failed probes</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Severity</th><th>Status</th><th>Monitor</th><th>Title</th><th>Opened</th><th>Resolved</th><th class="num">Failed probes</th><th class="num">Actions</th></tr></thead>
         <tbody id="incidents-body"></tbody>
       </table>
     </div>
-    <div class="empty" id="incidents-empty">No incidents loaded.</div>
+    <div class="empty" id="incidents-empty" hidden>No incidents loaded.</div>
   </section>
 
   <section class="panel" id="audits-panel" aria-labelledby="audits-heading">
     <header>
       <h2 id="audits-heading">Live audit reports</h2>
       <span class="muted">uploads and live log watcher batches</span>
+      <div class="actions">
+        <div class="filters" id="severity-filter" role="group" aria-label="Filter reports by maximum severity">
+          <button type="button" data-severity="all" aria-pressed="true">All <span class="n" data-count="all"></span></button>
+          <button type="button" data-severity="critical" aria-pressed="false">Critical <span class="n" data-count="critical"></span></button>
+          <button type="button" data-severity="warning" aria-pressed="false">Warning <span class="n" data-count="warning"></span></button>
+          <button type="button" data-severity="info" aria-pressed="false">Info <span class="n" data-count="info"></span></button>
+        </div>
+      </div>
     </header>
-    <form class="inline" id="audit-form" autocomplete="off">
-      <label>Log file<input type="file" name="file" required></label>
-      <label>Format<select name="log_format"><option value="nginx_combined">nginx_combined</option><option value="jsonl">jsonl</option></select></label>
-      <label>Monitor (optional)<select name="monitor_id" id="audit-monitor-select"><option value="">None</option></select></label>
-      <div class="form-actions"><button type="submit" class="primary">Upload and audit</button></div>
+    <form class="upload" id="audit-form" autocomplete="off">
+      <label class="dropzone" id="audit-dropzone">
+        <input type="file" name="file" id="audit-file" required>
+        <span class="dz-icon" aria-hidden="true"></span>
+        <span class="dz-title" id="audit-file-name">Drop a log file here, or click to browse</span>
+        <span class="dz-hint">nginx combined or JSON lines · checked against rules AUD001–AUD007</span>
+      </label>
+      <div class="upload-side">
+        <label class="field">Format<select name="log_format"><option value="nginx_combined">nginx_combined</option><option value="jsonl">jsonl</option></select></label>
+        <label class="field">Monitor (optional)<select name="monitor_id" id="audit-monitor-select"><option value="">None</option></select></label>
+        <button type="submit" class="primary">Upload and audit</button>
+      </div>
       <div class="form-error" data-field="error" role="alert"></div>
     </form>
     <div class="table-wrap">
       <table id="audits-table">
-        <thead><tr><th>Severity</th><th>Status</th><th>Source</th><th>Format</th><th>Monitor</th><th class="num">Lines parsed / total</th><th>Created</th><th>Findings</th></tr></thead>
+        <thead><tr><th>Severity</th><th>Status</th><th>Source</th><th>Format</th><th>Monitor</th><th class="num">Lines parsed / total</th><th>Created</th><th class="num">Findings</th></tr></thead>
         <tbody id="audits-body"></tbody>
       </table>
     </div>
-    <div class="empty" id="audits-empty">No audit reports loaded.</div>
+    <div class="empty" id="audits-empty" hidden>No audit reports loaded.</div>
   </section>
 </main>
+
+<dialog class="modal" id="monitor-dialog" aria-labelledby="monitor-dialog-title">
+  <form id="monitor-form" autocomplete="off">
+    <div class="modal-head">
+      <div>
+        <h2 id="monitor-dialog-title">Add monitor</h2>
+        <p class="muted">An HTTP check the worker probes on its interval.</p>
+      </div>
+      <button type="button" class="ghost icon-button" id="close-monitor-button" aria-label="Close">✕</button>
+    </div>
+    <div class="presets" role="group" aria-label="Quick fill">
+      <span class="presets-label">Quick fill</span>
+      <button type="button" data-preset="healthz" aria-pressed="false">Healthz</button>
+      <button type="button" data-preset="web" aria-pressed="false">Web Page</button>
+      <button type="button" data-preset="rest" aria-pressed="false">REST API</button>
+    </div>
+    <div class="form-grid">
+      <label class="field">Name (slug)<input type="text" name="name" required maxlength="64" pattern="[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?" placeholder="payments-api"></label>
+      <label class="field">Method<select name="method"><option value="GET">GET</option><option value="HEAD">HEAD</option></select></label>
+      <label class="field span-2">URL<input type="url" name="url" required maxlength="2048" placeholder="https://example.com/healthz"></label>
+      <label class="field">Interval (s)<input type="number" name="interval_seconds" min="10" max="86400" value="60" required></label>
+      <label class="field">Timeout (s)<input type="number" name="timeout_seconds" min="0.1" max="60" step="0.1" value="10" required></label>
+      <label class="field">Expected status codes<input type="text" name="expected_status_codes" value="200" placeholder="200, 204"></label>
+      <label class="field">Keyword (optional)<input type="text" name="keyword" maxlength="256"></label>
+      <div class="form-error span-2" data-field="error" role="alert"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="cancel-monitor-button">Cancel</button>
+      <button type="submit" class="primary">Create monitor</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="tooltip" id="tooltip" role="tooltip" data-visible="false" aria-hidden="true"></div>
+<div class="toasts" id="toasts" aria-live="polite" aria-label="Notifications"></div>
 <script nonce="__CSP_NONCE__">
 (() => {
   "use strict";
 
-  // Every dynamic value reaches the DOM through textContent, createElement or setAttribute:
-  // this script never builds HTML from strings (ARCHITECTURE §15, dashboard).
+  // Every dynamic value reaches the DOM through textContent, createElement(NS) or
+  // setAttribute; computed geometry goes through the CSSOM (style.setProperty). This script
+  // never builds HTML from strings (ARCHITECTURE §15, dashboard).
   const TOKEN_KEY = "pulseops.apiToken";
   const AUTO_REFRESH_KEY = "pulseops.autoRefresh";
+  const WINDOW_KEY = "pulseops.window";
   const REFRESH_MS = 10000;
   const PAGE_LIMIT = 200;
   const RECENT_CHECKS = 10;
+  const HEARTBEAT_TICKS = 30;
+  const WINDOWS = ["1h", "24h", "7d", "30d"];
+  const DEFAULT_WINDOW = "24h";
   const SEVERITY_ORDER = ["critical", "warning", "info", "none"];
+  const SEVERITY_FILTERS = ["all", "critical", "warning", "info"];
+  const MONITOR_COLUMNS = 9;
+  const TOAST_MS = { ok: 4500, info: 5000, warn: 7000, error: 9000 };
+  const MAX_TOASTS = 4;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   const state = {
     monitors: [],
@@ -240,9 +729,13 @@ code { font-family: var(--mono); font-size: 12px; }
     reports: new Map(),
     uptimes: [],
     checksOpen: new Set(),
+    entering: new Set(),
     probeRuns: new Map(),
     lastReports: null,
-    authNotice: false,
+    window: DEFAULT_WINDOW,
+    severity: "all",
+    connection: "idle",
+    loaded: false,
     timer: null,
     inflight: null,
     again: false,
@@ -265,8 +758,20 @@ code { font-family: var(--mono); font-size: 12px; }
     return node;
   }
 
-  function badge(text, tone, title) {
-    return el("span", { class: "badge", "data-tone": tone, title, text });
+  function svg(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
+    return node;
+  }
+
+  // CSS custom properties through the CSSOM, which the nonce-only style-src allows.
+  function setVars(node, vars) {
+    for (const [name, value] of Object.entries(vars)) node.style.setProperty(name, value);
+    return node;
+  }
+
+  function badge(text, tone, title, live) {
+    return el("span", { class: "badge", "data-tone": tone, "data-live": live, title, text });
   }
 
   const MONITOR_TONES = { up: "good", down: "critical", unknown: "neutral" };
@@ -359,6 +864,12 @@ code { font-family: var(--mono); font-size: 12px; }
     return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
   }
 
+  function formatClock(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return String(iso);
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
   function ago(iso) {
     if (!iso) return "never";
     const seconds = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
@@ -379,7 +890,13 @@ code { font-family: var(--mono); font-size: 12px; }
   }
 
   function millis(value) {
-    return value === null || value === undefined ? "–" : `${value} ms`;
+    return value === null || value === undefined ? "–" : `${Number(value).toLocaleString()} ms`;
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
   }
 
   function monitorName(id) {
@@ -387,33 +904,133 @@ code { font-family: var(--mono); font-size: 12px; }
     return state.monitorNames.get(id) || String(id).slice(0, 8);
   }
 
-  // --- Notices and connection state -------------------------------------------------------
+  // Nearest-rank percentile, as the API computes it (§8.5): rank ⌈p/100 × n⌉ of the sorted values.
+  function percentile(sorted, p) {
+    if (!sorted.length) return null;
+    return sorted[Math.max(1, Math.ceil((p / 100) * sorted.length)) - 1];
+  }
 
-  function notify(message, kind = "info") {
-    const notice = $("notice");
-    notice.textContent = message;
-    notice.dataset.kind = kind;
-    notice.hidden = false;
-    state.authNotice = false;
+  function niceCeil(value) {
+    const magnitude = 10 ** Math.floor(Math.log10(Math.max(value, 1)));
+    for (const step of [1, 2, 2.5, 5, 10]) if (step * magnitude >= value) return step * magnitude;
+    return 10 * magnitude;
+  }
+
+  function fraction(part, whole) {
+    return whole ? part / whole : 0;
+  }
+
+  // --- Toasts and connection state ------------------------------------------------------
+
+  const toasts = new Map();
+
+  // Bottom-right toasts replace the old banner: same key → one toast, its timer restarted.
+  function notify(message, kind = "info", options = {}) {
+    const key = options.key || message;
+    let entry = toasts.get(key);
+    if (!entry) {
+      const close = el("button", { type: "button", class: "toast-close", "aria-label": "Dismiss", text: "✕" });
+      const node = el("div", { class: "toast" }, el("span", { class: "toast-icon", "aria-hidden": "true" }),
+        el("div", { class: "toast-body" }), close);
+      entry = { node, timer: null, deadline: 0 };
+      close.addEventListener("click", () => dismiss(key));
+      node.addEventListener("mouseenter", () => pauseToast(entry));
+      node.addEventListener("mouseleave", () => resumeToast(key, entry));
+      toasts.set(key, entry);
+      $("toasts").append(node);
+      while (toasts.size > MAX_TOASTS) dismiss(toasts.keys().next().value);
+    }
+    entry.node.dataset.kind = kind;
+    entry.node.querySelector(".toast-body").textContent = message;
+    entry.node.dataset.cycle = entry.node.dataset.cycle === "a" ? "b" : "a";
+    clearTimeout(entry.timer);
+    entry.timer = null;
+    if (options.sticky) {
+      entry.node.dataset.sticky = "";
+      return;
+    }
+    delete entry.node.dataset.sticky;
+    const life = TOAST_MS[kind] || TOAST_MS.info;
+    setVars(entry.node, { "--life": `${life}ms` });
+    entry.deadline = Date.now() + life;
+    entry.timer = setTimeout(() => dismiss(key), life);
+  }
+
+  function pauseToast(entry) {
+    if (entry.timer === null) return;
+    clearTimeout(entry.timer);
+    entry.timer = null;
+    entry.remaining = Math.max(entry.deadline - Date.now(), 1200);
+  }
+
+  function resumeToast(key, entry) {
+    if (!entry.remaining || toasts.get(key) !== entry) return;
+    entry.deadline = Date.now() + entry.remaining;
+    entry.timer = setTimeout(() => dismiss(key), entry.remaining);
+    entry.remaining = 0;
+  }
+
+  function dismiss(key) {
+    const entry = toasts.get(key);
+    if (!entry) return;
+    toasts.delete(key);
+    clearTimeout(entry.timer);
+    entry.node.dataset.leaving = "";
+    setTimeout(() => entry.node.remove(), reducedMotion.matches ? 0 : 280);
   }
 
   function clearNotice() {
-    $("notice").hidden = true;
-    state.authNotice = false;
+    dismiss("auth");
+    dismiss("load");
   }
 
   function setConnection(stateName, text) {
+    state.connection = stateName;
     const status = $("connection-status");
     status.dataset.state = stateName;
     status.textContent = text;
+    syncTokenBar();
   }
 
-  function setCard(id, value, sub, tone) {
+  // With a saved token the bar collapses to the status pill, the Remember switch and
+  // Disconnect; it opens again when the token is rejected or forgotten.
+  function syncTokenBar() {
+    const hasToken = Boolean(storedToken());
+    $("token-form").dataset.collapsed = String(hasToken && state.connection !== "unauthorized");
+    $("disconnect-button").hidden = !hasToken;
+  }
+
+  // --- Summary cards --------------------------------------------------------------------
+
+  function setCard(id, value, sub, tone, meter) {
     const card = $(id);
+    card.dataset.tone = tone || "neutral";
     const valueNode = card.querySelector('[data-field="value"]');
-    const indicator = tone ? el("span", { class: "indicator", "data-tone": tone, "aria-hidden": "true" }) : null;
-    valueNode.replaceChildren(...(indicator ? [indicator] : []), String(value));
+    if (card.dataset.kind === "status" && value !== "–") {
+      valueNode.replaceChildren(el("span", { class: "status-label" },
+        el("span", { class: "beacon", "aria-hidden": "true" }), String(value)));
+    } else {
+      valueNode.replaceChildren(String(value));
+    }
     if (sub !== undefined) card.querySelector('[data-field="sub"]').textContent = sub;
+    if (meter !== undefined) setMeter(card, meter);
+  }
+
+  // `parts` is a list of [tone, fraction of the bar]; existing segments are reused so their
+  // widths transition.
+  function setMeter(card, parts) {
+    const meter = card.querySelector('[data-field="meter"]');
+    const segments = [...meter.children];
+    parts.forEach(([tone, share], index) => {
+      let segment = segments[index];
+      if (!segment) {
+        segment = el("span", {});
+        meter.append(segment);
+      }
+      segment.dataset.tone = tone;
+      setVars(segment, { "--w": `${(Math.min(Math.max(share, 0), 1) * 100).toFixed(2)}%` });
+    });
+    for (const extra of segments.slice(parts.length)) extra.remove();
   }
 
   // --- Loading --------------------------------------------------------------------------
@@ -430,16 +1047,27 @@ code { font-family: var(--mono); font-size: 12px; }
   async function loadReadiness() {
     try {
       const ready = await api("GET", "readyz");
-      setCard("card-readiness", "Ready", ready.revision ? `revision ${ready.revision}` : "", "good");
+      setCard("card-readiness", "Ready", ready.revision ? `revision ${ready.revision}` : "", "good", [["good", 1]]);
     } catch (error) {
-      setCard("card-readiness", "Not ready", error.code || error.message, "critical");
+      setCard("card-readiness", "Not ready", error.code || error.message, "critical", [["critical", 1]]);
     }
   }
 
   async function loadUptime(monitor) {
     try {
       return await api("GET", "api/v1/monitors/{monitor_id}/uptime", {
-        params: { monitor_id: monitor.id }, query: { window: "24h" },
+        params: { monitor_id: monitor.id }, query: { window: state.window },
+      });
+    } catch (error) {
+      return { error: error.message };
+    }
+  }
+
+  // The heartbeat bar and the Checks drawer share one page of the latest runs per monitor.
+  async function loadProbeRuns(monitorId) {
+    try {
+      return await api("GET", "api/v1/monitors/{monitor_id}/probe-runs", {
+        params: { monitor_id: monitorId }, query: { limit: HEARTBEAT_TICKS },
       });
     } catch (error) {
       return { error: error.message };
@@ -455,38 +1083,55 @@ code { font-family: var(--mono); font-size: 12px; }
     ]);
     const ids = new Set(monitors.map((monitor) => monitor.id));
     for (const id of state.checksOpen) if (!ids.has(id)) state.checksOpen.delete(id);
-    for (const id of state.probeRuns.keys()) if (!state.checksOpen.has(id)) state.probeRuns.delete(id);
-    const [uptimes] = await Promise.all([
+    const [uptimes, runs] = await Promise.all([
       Promise.all(monitors.map(loadUptime)),
-      Promise.all([...state.checksOpen].map(loadProbeRuns)),
+      Promise.all(monitors.map((monitor) => loadProbeRuns(monitor.id))),
     ]);
     state.monitors = monitors;
     state.uptimes = uptimes;
+    state.probeRuns = new Map(monitors.map((monitor, index) => [monitor.id, runs[index]]));
     state.monitorNames = new Map(monitors.map((monitor) => [monitor.id, monitor.name]));
+    // Rows rise in once, on the first load after the skeletons.
+    const bodies = ["monitors-body", "incidents-body", "audits-body"].map($);
+    for (const body of bodies) body.dataset.reveal = String(!state.loaded);
     renderMonitors(monitors, uptimes);
     renderMonitorOptions(monitors);
     renderIncidents(incidents, openIncidents.total);
     await renderReports(reports);
+    if (!state.loaded) setTimeout(() => { for (const body of bodies) body.dataset.reveal = "false"; }, 900);
   }
 
-  async function loadProbeRuns(monitorId) {
-    try {
-      const page = await api("GET", "api/v1/monitors/{monitor_id}/probe-runs", {
-        params: { monitor_id: monitorId }, query: { limit: RECENT_CHECKS },
-      });
-      state.probeRuns.set(monitorId, page);
-    } catch (error) {
-      state.probeRuns.set(monitorId, { error: error.message });
+  function skeletonRows(columns, count) {
+    return Array.from({ length: count }, () => el("tr", { class: "skeleton-row", "aria-hidden": "true" },
+      ...Array.from({ length: columns }, (_, index) => el("td", {},
+        el("span", { class: index === 0 ? "skeleton sk-pill" : index === 2 && columns === MONITOR_COLUMNS ? "skeleton sk-strip" : "skeleton" })))));
+  }
+
+  // Shimmer placeholders until the first load answers.
+  function showSkeletons() {
+    $("monitors-body").replaceChildren(...skeletonRows(MONITOR_COLUMNS, 3));
+    $("incidents-body").replaceChildren(...skeletonRows(8, 2));
+    $("audits-body").replaceChildren(...skeletonRows(8, 2));
+    for (const id of ["monitors-empty", "incidents-empty", "audits-empty"]) $(id).hidden = true;
+    for (const card of document.querySelectorAll(".card")) {
+      card.querySelector('[data-field="value"]').replaceChildren(el("span", { class: "skeleton sk-value", "aria-hidden": "true" }));
     }
+    $("monitors-table").setAttribute("aria-busy", "true");
   }
 
   function clearData() {
     for (const id of ["monitors-body", "incidents-body", "audits-body"]) $(id).replaceChildren();
-    for (const id of ["monitors-empty", "incidents-empty", "audits-empty"]) $(id).hidden = false;
-    for (const id of ["card-total", "card-up", "card-down", "card-paused", "card-incidents", "card-audit"]) {
-      $(id).querySelector('[data-field="value"]').textContent = "–";
+    for (const id of ["monitors-empty", "incidents-empty", "audits-empty"]) {
+      $(id).hidden = false;
+      $(id).textContent = "Not loaded: connect with an API token.";
     }
-    $("monitors-count").textContent = "";
+    for (const id of ["card-total", "card-up", "card-down", "card-paused", "card-incidents", "card-audit"]) {
+      setCard(id, "–", undefined, "neutral", []);
+    }
+    if ($("card-readiness").querySelector(".skeleton")) setCard("card-readiness", "–", "", "neutral", []);
+    for (const id of ["monitors-count", "incidents-count", "monitors-window"]) $(id).textContent = "";
+    for (const node of document.querySelectorAll("#severity-filter [data-count]")) node.textContent = "";
+    $("monitors-table").removeAttribute("aria-busy");
     state.reports.clear();
     state.expanded.clear();
     state.lastReports = null;
@@ -494,6 +1139,8 @@ code { font-family: var(--mono); font-size: 12px; }
     state.uptimes = [];
     state.checksOpen.clear();
     state.probeRuns.clear();
+    state.loaded = false;
+    hideTip();
   }
 
   // A refresh requested while one runs is queued, never dropped, so an action's result shows.
@@ -512,6 +1159,7 @@ code { font-family: var(--mono); font-size: 12px; }
       } finally {
         state.inflight = null;
         $("refresh-button").disabled = false;
+        $("monitors-table").dataset.stale = "false";
       }
     })();
     return state.inflight;
@@ -521,27 +1169,215 @@ code { font-family: var(--mono); font-size: 12px; }
     const readiness = loadReadiness();
     try {
       await loadData();
+      state.loaded = true;
+      $("monitors-table").removeAttribute("aria-busy");
       setConnection(storedToken() ? "connected" : "open",
         storedToken() ? "Connected" : "Connected (API has no token)");
-      if (state.authNotice) clearNotice();
+      clearNotice();
     } catch (error) {
       if (error.status === 401) {
         clearData();
         setConnection("unauthorized", storedToken() ? "Token rejected" : "Token required");
-        notify("The API requires a bearer token: paste PULSEOPS_API_TOKEN above and press Connect.", "warn");
-        state.authNotice = true;
+        notify("The API requires a bearer token: paste PULSEOPS_API_TOKEN above and press Connect.", "warn",
+          { key: "auth", sticky: true });
       } else {
+        if (!state.loaded) clearData();
         setConnection("error", "Unreachable");
-        notify(`Could not load data: ${error.message}`, "error");
+        notify(`Could not load data: ${error.message}`, "error", { key: "load" });
       }
     }
     await readiness;
     $("last-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   }
 
+  // --- Time window ----------------------------------------------------------------------
+
+  function renderWindow() {
+    for (const button of $("window-switcher").querySelectorAll("button[data-window]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.window === state.window));
+    }
+    $("uptime-heading").textContent = `Uptime ${state.window}`;
+    for (const p of ["p50", "p95", "p99"]) {
+      $(`${p}-heading`).title = `${p} latency of successful scheduled checks over the last ${state.window} (nearest rank)`;
+    }
+    if (state.loaded) $("monitors-window").textContent = `${state.window} window`;
+  }
+
+  function setWindow(windowName) {
+    if (!WINDOWS.includes(windowName) || windowName === state.window) return;
+    state.window = windowName;
+    sessionStorage.setItem(WINDOW_KEY, windowName);
+    renderWindow();
+    $("monitors-table").dataset.stale = "true";
+    refresh();
+  }
+
+  // --- Tooltip --------------------------------------------------------------------------
+
+  function showTip(x, y, title, tone, rows) {
+    const tip = $("tooltip");
+    const list = el("dl", {});
+    for (const [term, value] of rows) list.append(el("dt", { text: term }), el("dd", { text: value }));
+    tip.replaceChildren(el("div", { class: "tt-title" },
+      el("span", { class: "tt-dot", "data-tone": tone, "aria-hidden": "true" }), el("span", { text: title })), list);
+    tip.dataset.visible = "true";
+    const box = tip.getBoundingClientRect();
+    const margin = 8;
+    const left = Math.min(Math.max(margin, x - box.width / 2), window.innerWidth - box.width - margin);
+    let top = y - box.height - 12;
+    if (top < margin) top = y + 16;
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }
+
+  function hideTip() {
+    $("tooltip").dataset.visible = "false";
+  }
+
+  function showRunTip(run, x, y) {
+    const rows = [
+      ["Outcome", run.outcome],
+      ["HTTP status", run.status_code ?? "–"],
+      ["Latency", millis(run.duration_ms)],
+      ["Trigger", run.trigger],
+    ];
+    if (run.error_type) rows.push(["Error", run.error_type]);
+    showTip(x, y, formatTime(run.started_at), OUTCOME_TONES[run.outcome] || "neutral", rows);
+  }
+
+  // --- Heartbeat bar --------------------------------------------------------------------
+
+  const tickRuns = new WeakMap();
+
+  function heartbeat(monitor) {
+    const data = state.probeRuns.get(monitor.id);
+    const runs = data && Array.isArray(data.items) ? data.items.slice(0, HEARTBEAT_TICKS).reverse() : [];
+    const strip = el("div", { class: "heartbeat", role: "img", "data-paused": !monitor.enabled });
+    for (let index = runs.length; index < HEARTBEAT_TICKS; index += 1) {
+      strip.append(el("span", { class: "tick", "data-outcome": "none" }));
+    }
+    runs.forEach((run, index) => {
+      const tick = el("span", { class: "tick", "data-outcome": run.outcome, "data-latest": index === runs.length - 1 });
+      tickRuns.set(tick, run);
+      strip.append(tick);
+    });
+    const failed = runs.filter((run) => run.outcome !== "success").length;
+    let label = `Last ${runs.length} checks, oldest to newest: ${runs.length - failed} succeeded, ${failed} did not`;
+    if (!data) label = "Loading recent checks";
+    else if (data.error) label = `Recent checks unavailable: ${data.error}`;
+    else if (!runs.length) label = "No checks yet";
+    strip.setAttribute("aria-label", label);
+    if (data && data.error) strip.title = label;
+    return strip;
+  }
+
+  // --- Latency chart (inline SVG line over a CSS gradient area) ---------------------------
+
+  function latencyPanel(runs) {
+    const successes = runs.filter((run) => run.outcome === "success").map((run) => run.duration_ms).sort((a, b) => a - b);
+    const pills = el("div", { class: "pills" }, ...["p50", "p95", "p99"].map((p) =>
+      el("span", { class: "pill", title: `Nearest-rank ${p} of the successful checks shown` },
+        p, el("b", { text: millis(percentile(successes, Number(p.slice(1)))) }))));
+    return el("div", { class: "chart-card" },
+      el("div", { class: "chart-head" },
+        el("h3", { text: "Response time" }),
+        el("span", { class: "muted", text: `last ${runs.length} check(s), any trigger` }),
+        pills),
+      latencyChart(runs, percentile(successes, 95)),
+      el("div", { class: "chart-axis" },
+        el("span", { text: formatClock(runs[0].started_at) }),
+        el("span", { class: "legend" },
+          el("span", { text: "duration" }), el("span", { class: "lg-ref", text: "p95" }), el("span", { class: "lg-fail", text: "failed check" })),
+        el("span", { text: formatClock(runs[runs.length - 1].started_at) })));
+  }
+
+  function latencyChart(runs, p95) {
+    const count = runs.length;
+    const top = niceCeil(Math.max(...runs.map((run) => run.duration_ms), 1) * 1.15);
+    const round = (value) => Number(value.toFixed(2));
+    const points = runs.map((run, index) => ({
+      run,
+      x: round(count === 1 ? 50 : (index / (count - 1)) * 100),
+      y: round(100 - (run.duration_ms / top) * 100),
+    }));
+    const line = count === 1 ? [{ x: 0, y: points[0].y }, { x: 100, y: points[0].y }] : points;
+
+    const plot = el("div", { class: "plot" });
+    for (const share of [1, 0.5, 0]) {
+      plot.append(setVars(el("div", { class: "gridline" }, el("span", { text: millis(Math.round(top * share)) })),
+        { "--y": `${(1 - share) * 100}%` }));
+    }
+    const area = el("div", { class: "area" });
+    const outline = line.map((point) => `${point.x}% ${point.y}%`);
+    area.style.clipPath = `polygon(${[`${line[0].x}% 100%`, ...outline, `${line[line.length - 1].x}% 100%`].join(", ")})`;
+    const chartSvg = svg("svg", { class: "line", viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true", focusable: "false" });
+    if (p95 !== null) {
+      const y = round(100 - (p95 / top) * 100);
+      chartSvg.append(svg("line", { class: "ref", x1: 0, x2: 100, y1: y, y2: y }));
+    }
+    chartSvg.append(svg("path", { class: "stroke", d: line.map((point, index) => `${index ? "L" : "M"}${point.x} ${point.y}`).join(" ") }));
+    plot.append(area, chartSvg);
+    for (const point of points) {
+      if (point.run.outcome === "success") continue;
+      plot.append(setVars(el("span", { class: "marker", "data-outcome": point.run.outcome }),
+        { "--x": `${point.x}%`, "--y": `${point.y}%` }));
+    }
+    const guide = el("span", { class: "guide" });
+    const dot = el("span", { class: "focus-dot" });
+    plot.append(guide, dot);
+
+    const slowest = Math.max(...runs.map((run) => run.duration_ms));
+    const chart = el("div", {
+      class: "chart", tabindex: "0", role: "img", "data-active": "false",
+      "aria-label": `Response time of the last ${count} checks, up to ${millis(slowest)}. Use the arrow keys to inspect each check.`,
+    }, plot);
+    let active = -1;
+    const inspect = (index) => {
+      const next = Math.min(Math.max(index, 0), count - 1);
+      const point = points[next];
+      const rect = plot.getBoundingClientRect();
+      chart.dataset.active = "true";
+      if (next !== active) {
+        setVars(guide, { "--x": `${point.x}%` });
+        setVars(dot, { "--x": `${point.x}%`, "--y": `${point.y}%` });
+        dot.dataset.outcome = point.run.outcome;
+      }
+      active = next;
+      showRunTip(point.run, rect.left + (point.x / 100) * rect.width, rect.top + (point.y / 100) * rect.height);
+    };
+    const release = () => {
+      active = -1;
+      chart.dataset.active = "false";
+      hideTip();
+    };
+    plot.addEventListener("pointermove", (event) => {
+      const rect = plot.getBoundingClientRect();
+      inspect(Math.round((rect.width ? (event.clientX - rect.left) / rect.width : 1) * (count - 1)));
+    });
+    plot.addEventListener("pointerleave", release);
+    chart.addEventListener("blur", release);
+    chart.addEventListener("keydown", (event) => {
+      const moves = { ArrowLeft: -1, ArrowRight: 1 };
+      if (event.key in moves) inspect(active < 0 ? count - 1 : active + moves[event.key]);
+      else if (event.key === "Home") inspect(0);
+      else if (event.key === "End") inspect(count - 1);
+      else if (event.key === "Escape") release();
+      else return;
+      event.preventDefault();
+    });
+    return chart;
+  }
+
   // --- Rendering ------------------------------------------------------------------------
 
+  function uptimeTone(uptime) {
+    if (uptime.error || uptime.uptime_pct === null || uptime.uptime_pct === undefined) return undefined;
+    if (uptime.uptime_pct >= 99.9) return "good";
+    return uptime.uptime_pct >= 99 ? "warning" : "critical";
+  }
+
   function renderMonitors(monitors, uptimes) {
+    hideTip();
     const counts = { up: 0, down: 0, paused: 0 };
     const rows = [];
     monitors.forEach((monitor, index) => {
@@ -550,20 +1386,27 @@ code { font-family: var(--mono); font-size: 12px; }
       else if (monitor.status === "down") counts.down += 1;
       const uptime = uptimes[index] || {};
       const latency = uptime.latency_ms || null;
-      const statusCell = el("td", { class: "nowrap" },
-        badge(monitor.status.toUpperCase(), MONITOR_TONES[monitor.status] || "neutral"));
+      const live = monitor.enabled && (monitor.status === "up" || monitor.status === "down");
+      const statusCell = el("td", { class: "status" },
+        badge(monitor.status.toUpperCase(), MONITOR_TONES[monitor.status] || "neutral", undefined, live));
       if (!monitor.enabled) statusCell.append(badge("PAUSED", "paused", "Paused: not probed on schedule"));
       const checksOpen = state.checksOpen.has(monitor.id);
       const checksToggle = actionButton(checksOpen ? "Checks ▾" : "Checks ▸", () => toggleChecks(monitor.id));
       checksToggle.setAttribute("aria-expanded", String(checksOpen));
-      checksToggle.title = `Show the latest ${RECENT_CHECKS} checks`;
+      checksToggle.title = `Response-time chart and the latest ${RECENT_CHECKS} checks`;
+      const latencyTitle = `over the last ${state.window}, successful scheduled checks`;
       rows.push(el("tr", { "data-monitor-id": monitor.id },
         statusCell,
-        el("td", { text: monitor.name }),
-        el("td", { class: "url" }, monitorLink(monitor)),
-        el("td", { class: "num", title: uptime.error || `${uptime.successful_probes ?? 0} / ${uptime.total_probes ?? 0} scheduled probes`, text: uptime.error ? "error" : percent(uptime.uptime_pct) }),
-        el("td", { class: "num", text: millis(latency && latency.p50) }),
-        el("td", { class: "num", text: millis(latency && latency.p95) }),
+        el("td", { class: "monitor" }, el("div", { class: "m-name", text: monitor.name }), el("div", { class: "m-url" }, monitorLink(monitor))),
+        el("td", {}, heartbeat(monitor)),
+        el("td", {
+          class: "num", "data-tone": uptimeTone(uptime),
+          title: uptime.error || `${uptime.successful_probes ?? 0} / ${uptime.total_probes ?? 0} scheduled probes over ${state.window}`,
+          text: uptime.error ? "error" : percent(uptime.uptime_pct),
+        }),
+        el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p50) }),
+        el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p95) }),
+        el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p99) }),
         timeCell(monitor.last_probe_at, true),
         el("td", { class: "actions" },
           actionButton("Check now", () => checkNow(monitor)),
@@ -577,10 +1420,16 @@ code { font-family: var(--mono); font-size: 12px; }
     $("monitors-empty").hidden = rows.length > 0;
     $("monitors-empty").textContent = "No monitors yet: use + Add monitor.";
     $("monitors-count").textContent = `${monitors.length} total`;
-    setCard("card-total", monitors.length);
-    setCard("card-up", counts.up, undefined, counts.up ? "good" : undefined);
-    setCard("card-down", counts.down, undefined, counts.down ? "critical" : undefined);
-    setCard("card-paused", counts.paused, undefined, counts.paused ? "paused" : undefined);
+    $("monitors-window").textContent = `${state.window} window`;
+    $("monitors-panel").dataset.health = counts.down ? "critical" : monitors.length ? "good" : "";
+    const total = monitors.length;
+    const unknown = total - counts.up - counts.down - counts.paused;
+    setCard("card-total", total, `${total - counts.paused} enabled`, total ? "accent" : "neutral",
+      [["good", fraction(counts.up, total)], ["critical", fraction(counts.down, total)],
+        ["neutral", fraction(unknown, total)], ["paused", fraction(counts.paused, total)]].filter(([, share]) => share > 0));
+    setCard("card-up", counts.up, undefined, counts.up ? "good" : "neutral", [["good", fraction(counts.up, total)]]);
+    setCard("card-down", counts.down, undefined, counts.down ? "critical" : "neutral", [["critical", fraction(counts.down, total)]]);
+    setCard("card-paused", counts.paused, undefined, counts.paused ? "paused" : "neutral", [["paused", fraction(counts.paused, total)]]);
   }
 
   function monitorLink(monitor) {
@@ -594,18 +1443,21 @@ code { font-family: var(--mono); font-size: 12px; }
 
   function checksRow(monitor) {
     const data = state.probeRuns.get(monitor.id);
-    const cell = el("td", { colspan: 8 });
-    const container = el("div", { class: "checks" });
-    cell.append(container);
+    const cell = el("td", { colspan: MONITOR_COLUMNS });
+    const drawer = el("div", { class: "drawer", "data-enter": state.entering.has(monitor.id) });
+    state.entering.delete(monitor.id);
+    cell.append(drawer);
     if (!data) {
-      container.append(el("div", { class: "muted", text: "Loading recent checks…" }));
+      drawer.append(el("span", { class: "skeleton", "aria-hidden": "true" }), el("div", { class: "drawer-note", text: "Loading recent checks…" }));
     } else if (data.error) {
-      container.append(el("div", { class: "muted", text: `Could not load recent checks: ${data.error}` }));
+      drawer.append(el("div", { class: "drawer-note", text: `Could not load recent checks: ${data.error}` }));
     } else if (!data.items.length) {
-      container.append(el("div", { class: "muted", text: "No checks yet: the first scheduled probe runs within one interval, or use Check now." }));
+      drawer.append(el("div", { class: "drawer-note", text: "No checks yet: the first scheduled probe runs within one interval, or use Check now." }));
     } else {
-      container.append(el("div", { class: "muted", text: `Latest ${data.items.length} of ${data.total} check(s) of ${monitor.name}, newest first` }));
-      const rows = data.items.map((run) => el("tr", { "data-probe-run-id": run.id },
+      drawer.append(latencyPanel(data.items.slice(0, HEARTBEAT_TICKS).reverse()));
+      const recent = data.items.slice(0, RECENT_CHECKS);
+      drawer.append(el("div", { class: "drawer-note", text: `Latest ${recent.length} of ${data.total} check(s) of ${monitor.name}, newest first` }));
+      const rows = recent.map((run) => el("tr", { "data-probe-run-id": run.id },
         timeCell(run.started_at, false),
         el("td", { text: run.trigger }),
         el("td", { class: "nowrap" }, badge(run.outcome.toUpperCase(), OUTCOME_TONES[run.outcome] || "neutral")),
@@ -614,7 +1466,7 @@ code { font-family: var(--mono); font-size: 12px; }
         el("td", { class: "num", text: run.attempts }),
         el("td", { class: "error", text: [run.error_type, run.error_message].filter(Boolean).join(": ") || "–" }),
       ));
-      container.append(el("div", { class: "table-wrap" }, el("table", {},
+      drawer.append(el("div", { class: "table-wrap" }, el("table", {},
         el("thead", {}, el("tr", {},
           el("th", { text: "Started" }), el("th", { text: "Trigger" }), el("th", { text: "Outcome" }),
           el("th", { class: "num", text: "HTTP" }), el("th", { class: "num", text: "Duration" }),
@@ -627,11 +1479,13 @@ code { font-family: var(--mono); font-size: 12px; }
   async function toggleChecks(monitorId) {
     if (state.checksOpen.has(monitorId)) {
       state.checksOpen.delete(monitorId);
-      state.probeRuns.delete(monitorId);
     } else {
       state.checksOpen.add(monitorId);
-      renderMonitors(state.monitors, state.uptimes);
-      await loadProbeRuns(monitorId);
+      state.entering.add(monitorId);
+      if (!state.probeRuns.has(monitorId)) {
+        renderMonitors(state.monitors, state.uptimes);
+        state.probeRuns.set(monitorId, await loadProbeRuns(monitorId));
+      }
     }
     renderMonitors(state.monitors, state.uptimes);
   }
@@ -653,18 +1507,19 @@ code { font-family: var(--mono); font-size: 12px; }
   function renderIncidents(page, openTotal) {
     const rows = page.items.map((incident) => {
       const [severity, tone, title] = incidentSeverity(incident);
+      const open = incident.status === "open";
       const statusCell = el("td", { class: "nowrap" },
-        badge(incident.status.toUpperCase(), incident.status === "open" ? "critical" : "good"));
+        badge(incident.status.toUpperCase(), open ? "critical" : "good", undefined, open && !incident.acknowledged_at));
       if (incident.acknowledged_at) {
         statusCell.append(badge("ACKED", "info", `Acknowledged ${formatTime(incident.acknowledged_at)}`));
       }
       const actions = el("td", { class: "actions" });
-      if (incident.status === "open" && !incident.acknowledged_at) {
+      if (open && !incident.acknowledged_at) {
         actions.append(actionButton("Acknowledge", () => acknowledge(incident)));
       }
-      const titleCell = el("td", { text: incident.title });
-      if (incident.last_error) titleCell.append(el("div", { class: "muted", text: incident.last_error }));
-      if (incident.reopen_count) titleCell.append(el("div", { class: "muted", text: `reopened ${incident.reopen_count}×` }));
+      const titleCell = el("td", {}, el("div", { class: "m-name", text: incident.title }));
+      if (incident.last_error) titleCell.append(el("div", { class: "m-url", text: incident.last_error }));
+      if (incident.reopen_count) titleCell.append(el("div", { class: "m-url", text: `reopened ${incident.reopen_count}×` }));
       return el("tr", { "data-incident-id": incident.id },
         el("td", { class: "nowrap" }, badge(severity, tone, title)),
         statusCell,
@@ -678,24 +1533,47 @@ code { font-family: var(--mono); font-size: 12px; }
     });
     $("incidents-body").replaceChildren(...rows);
     $("incidents-empty").hidden = rows.length > 0;
-    $("incidents-empty").textContent = "No incidents.";
-    setCard("card-incidents", openTotal, `${page.total} recorded`, openTotal ? "critical" : "good");
+    $("incidents-empty").textContent = "No incidents. All quiet.";
+    $("incidents-count").textContent = `${openTotal} open · ${page.total} total`;
+    $("incidents-panel").dataset.health = openTotal ? "critical" : "good";
+    const openShown = page.items.filter((incident) => incident.status === "open");
+    const acked = openShown.filter((incident) => incident.acknowledged_at).length;
+    setCard("card-incidents", openTotal, openTotal ? `${acked} acked · ${page.total} recorded` : `${page.total} recorded`,
+      openTotal ? "critical" : "good",
+      openTotal ? [["critical", fraction(openShown.length - acked, openShown.length)], ["warning", fraction(acked, openShown.length)]] : [["good", 1]]);
+  }
+
+  const SEVERITY_SCALE = { none: 0, info: 1, warning: 2, critical: 3 };
+
+  function renderFilters(page) {
+    for (const button of $("severity-filter").querySelectorAll("button[data-severity]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.severity === state.severity));
+    }
+    for (const severity of SEVERITY_FILTERS) {
+      const count = severity === "all" ? page.items.length
+        : page.items.filter((report) => report.max_severity === severity).length;
+      $("severity-filter").querySelector(`[data-count="${severity}"]`).textContent = String(count);
+    }
   }
 
   async function renderReports(page) {
     state.lastReports = page;
     const latest = page.items[0];
     if (latest) {
+      const level = SEVERITY_SCALE[latest.max_severity] || 0;
       setCard("card-audit", latest.max_severity.toUpperCase(),
-        `${latest.source_name} · ${ago(latest.created_at)}`, SEVERITY_TONES[latest.max_severity]);
+        `${latest.source_name} · ${ago(latest.created_at)}`, SEVERITY_TONES[latest.max_severity],
+        [["info", level >= 1 ? 1 / 3 : 0], ["warning", level >= 2 ? 1 / 3 : 0], ["critical", level >= 3 ? 1 / 3 : 0]].filter(([, share]) => share > 0));
     } else {
-      setCard("card-audit", "–", "no reports yet");
+      setCard("card-audit", "–", "no reports yet", "neutral", []);
     }
+    renderFilters(page);
     const ids = new Set(page.items.map((report) => report.id));
     for (const id of state.expanded) if (!ids.has(id)) state.expanded.delete(id);
     await Promise.all([...state.expanded].map((id) => loadReport(id).catch(() => null)));
+    const shown = page.items.filter((report) => state.severity === "all" || report.max_severity === state.severity);
     const rows = [];
-    for (const report of page.items) {
+    for (const report of shown) {
       const expanded = state.expanded.has(report.id);
       const toggle = actionButton(expanded ? "Hide ▾" : "Show ▸", () => toggleReport(report.id));
       toggle.setAttribute("aria-expanded", String(expanded));
@@ -706,7 +1584,7 @@ code { font-family: var(--mono); font-size: 12px; }
         el("td", { text: report.source_name, title: `sha256 ${report.source_sha256}` }),
         el("td", {}, el("code", { text: report.log_format })),
         el("td", { text: monitorName(report.monitor_id) }),
-        el("td", { class: "num", text: `${report.lines_parsed} / ${report.lines_total}` }),
+        el("td", { class: "num", text: `${report.lines_parsed.toLocaleString()} / ${report.lines_total.toLocaleString()}` }),
         timeCell(report.created_at, false),
         el("td", { class: "actions" }, toggle),
       ));
@@ -714,14 +1592,17 @@ code { font-family: var(--mono); font-size: 12px; }
     }
     $("audits-body").replaceChildren(...rows);
     $("audits-empty").hidden = rows.length > 0;
-    $("audits-empty").textContent = "No audit reports yet: upload a log file or configure PULSEOPS_WATCH_PATHS.";
+    $("audits-empty").textContent = page.items.length
+      ? `No ${state.severity} reports among the ${page.items.length} newest.`
+      : "No audit reports yet: upload a log file or configure PULSEOPS_WATCH_PATHS.";
+    $("audits-panel").dataset.health = latest ? ({ critical: "critical", warning: "warning" }[latest.max_severity] || "") : "";
   }
 
   function reportDetailRow(summary) {
     const report = state.reports.get(summary.id);
     const cell = el("td", { colspan: 8 });
     if (!report) {
-      cell.append(el("div", { class: "muted", text: "Could not load the findings." }));
+      cell.append(el("div", { class: "drawer-note", text: "Could not load the findings." }));
     } else {
       cell.append(findingsView(report));
     }
@@ -729,22 +1610,24 @@ code { font-family: var(--mono); font-size: 12px; }
   }
 
   function findingsView(report) {
-    const container = el("div", { class: "findings" });
-    if (report.error_message) container.append(el("div", { class: "muted", text: `Error: ${report.error_message}` }));
-    container.append(el("div", { class: "muted", text:
-      `Window ${formatTime(report.window_start)} → ${formatTime(report.window_end)} · ${report.lines_rejected} rejected line(s) · ${report.source_bytes} bytes` }));
+    const container = el("div", { class: "findings drawer" });
+    if (report.error_message) container.append(el("div", { class: "drawer-note", text: `Error: ${report.error_message}` }));
+    container.append(el("div", { class: "findings-meta", text:
+      `Window ${formatTime(report.window_start)} → ${formatTime(report.window_end)} · ${report.lines_rejected} rejected line(s) · ${formatBytes(report.source_bytes)}` }));
     if (!report.findings.length) {
       container.append(el("div", { text: "No findings: every rule (AUD001–AUD007) passed." }));
       return container;
     }
-    for (const severity of SEVERITY_ORDER) {
+    const severities = state.severity === "all" ? SEVERITY_ORDER : [state.severity];
+    for (const severity of severities) {
       const findings = report.findings.filter((finding) => finding.severity === severity);
       if (!findings.length) continue;
       container.append(el("h3", {}, badge(severity.toUpperCase(), SEVERITY_TONES[severity]), `${findings.length} finding(s)`));
       for (const finding of findings) {
-        container.append(el("div", { class: "finding" },
-          el("span", { class: "rule", text: finding.rule_id }),
-          el("strong", { text: finding.title }),
+        container.append(el("div", { class: "finding", "data-tone": SEVERITY_TONES[finding.severity] },
+          el("div", { class: "finding-head" },
+            el("span", { class: "rule", "data-rule": finding.rule_id, text: finding.rule_id }),
+            el("strong", { text: finding.title })),
           el("p", { text: finding.detail }),
           el("details", {},
             el("summary", { text: "Evidence" }),
@@ -848,8 +1731,19 @@ code { font-family: var(--mono); font-size: 12px; }
     if (state.lastReports) await renderReports(state.lastReports);
   }
 
+  async function setSeverity(severity) {
+    if (!SEVERITY_FILTERS.includes(severity)) return;
+    state.severity = severity;
+    if (state.lastReports) await renderReports(state.lastReports);
+    else renderFilters({ items: [] });
+  }
+
   function formError(form, message) {
     form.querySelector('[data-field="error"]').textContent = message;
+  }
+
+  function field(form, name) {
+    return form.querySelector(`[name="${name}"]`);
   }
 
   function monitorPayload(form) {
@@ -868,19 +1762,115 @@ code { font-family: var(--mono); font-size: 12px; }
     return payload;
   }
 
+  // --- Add-monitor modal ----------------------------------------------------------------
+
+  // Presets fill the form only; they keep the origin of a URL already typed and a name
+  // already chosen. example.com is the reserved documentation domain (RFC 2606).
+  const PRESETS = {
+    healthz: { name: "service-healthz", path: "/healthz", method: "GET", interval_seconds: 30, timeout_seconds: 5, expected_status_codes: "200", keyword: "" },
+    web: { name: "website", path: "/", method: "GET", interval_seconds: 60, timeout_seconds: 10, expected_status_codes: "200", keyword: "" },
+    rest: { name: "rest-api", path: "/api/v1/status", method: "GET", interval_seconds: 60, timeout_seconds: 10, expected_status_codes: "200, 204", keyword: "" },
+  };
+
+  function applyPreset(key) {
+    const preset = PRESETS[key];
+    if (!preset) return;
+    const form = $("monitor-form");
+    let origin = "https://example.com";
+    try {
+      const typed = new URL(field(form, "url").value.trim());
+      if (typed.protocol === "http:" || typed.protocol === "https:") origin = typed.origin;
+    } catch (parseError) {
+      origin = "https://example.com";
+    }
+    field(form, "url").value = origin + preset.path;
+    if (!field(form, "name").value.trim()) field(form, "name").value = preset.name;
+    for (const name of ["method", "interval_seconds", "timeout_seconds", "expected_status_codes", "keyword"]) {
+      field(form, name).value = String(preset[name]);
+    }
+    for (const button of form.querySelectorAll("button[data-preset]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.preset === key));
+    }
+    formError(form, "");
+    field(form, "url").focus();
+  }
+
+  function resetMonitorForm() {
+    const form = $("monitor-form");
+    form.reset();
+    formError(form, "");
+    for (const button of form.querySelectorAll("button[data-preset]")) button.setAttribute("aria-pressed", "false");
+  }
+
+  function openMonitorDialog() {
+    const dialog = $("monitor-dialog");
+    if (dialog.open) return;
+    delete dialog.dataset.closing;
+    formError($("monitor-form"), "");
+    dialog.showModal();
+    field($("monitor-form"), "name").focus();
+  }
+
+  function closeMonitorDialog(reset) {
+    const dialog = $("monitor-dialog");
+    if (!dialog.open || "closing" in dialog.dataset) return;
+    dialog.dataset.closing = "";
+    setTimeout(() => {
+      dialog.close();
+      delete dialog.dataset.closing;
+      if (reset) resetMonitorForm();
+      $("add-monitor-button").focus();
+    }, reducedMotion.matches ? 0 : 180);
+  }
+
   async function submitMonitor(event) {
     event.preventDefault();
     const form = event.currentTarget;
     formError(form, "");
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
     try {
       const created = await api("POST", "api/v1/monitors", { json: monitorPayload(form) });
-      form.reset();
-      form.hidden = true;
+      closeMonitorDialog(true);
       notify(`Monitor ${created.name} created; the worker schedules it within one reconcile cycle.`, "ok");
       await refresh();
     } catch (error) {
       formError(form, error.message);
+    } finally {
+      button.disabled = false;
     }
+  }
+
+  // --- Audit upload ---------------------------------------------------------------------
+
+  function showFileName() {
+    const file = $("audit-file").files[0];
+    $("audit-file-name").textContent = file ? `${file.name} · ${formatBytes(file.size)}` : "Drop a log file here, or click to browse";
+    $("audit-dropzone").dataset.hasFile = String(Boolean(file));
+  }
+
+  function setupDropzone() {
+    const zone = $("audit-dropzone");
+    for (const type of ["dragenter", "dragover"]) {
+      zone.addEventListener(type, (event) => {
+        event.preventDefault();
+        zone.dataset.drag = "true";
+      });
+    }
+    zone.addEventListener("dragleave", (event) => {
+      if (!zone.contains(event.relatedTarget)) zone.dataset.drag = "false";
+    });
+    zone.addEventListener("drop", (event) => {
+      event.preventDefault();
+      zone.dataset.drag = "false";
+      const dropped = event.dataTransfer && event.dataTransfer.files;
+      if (!dropped || !dropped.length) return;
+      const transfer = new DataTransfer();
+      transfer.items.add(dropped[0]);
+      $("audit-file").files = transfer.files;
+      showFileName();
+    });
+    $("audit-file").addEventListener("change", showFileName);
   }
 
   async function submitAudit(event) {
@@ -896,6 +1886,7 @@ code { font-family: var(--mono); font-size: 12px; }
       state.reports.set(report.id, report);
       state.expanded.add(report.id);
       form.reset();
+      showFileName();
       notify(`Audit of ${report.source_name}: ${report.findings.length} finding(s), max severity ${report.max_severity}.`, "ok");
       await refresh();
     } catch (error) {
@@ -916,6 +1907,8 @@ code { font-family: var(--mono); font-size: 12px; }
     input.value = "";
     saveToken(token, $("remember-token").checked);
     clearNotice();
+    setConnection("connecting", "Connecting…");
+    if (!state.loaded) showSkeletons();
     refresh();
   }
 
@@ -926,6 +1919,7 @@ code { font-family: var(--mono); font-size: 12px; }
     clearData();
     clearNotice();
     setConnection("idle", "Disconnected");
+    notify("Disconnected: the token was removed from this browser.", "info");
   }
 
   // Moves a saved token between the two stores as soon as the box is ticked or cleared.
@@ -933,13 +1927,14 @@ code { font-family: var(--mono); font-size: 12px; }
     const token = storedToken();
     if (!token) return;
     saveToken(token, remember);
-    setConnection("connected", remember ? "Token remembered on this device" : "Token saved for this tab");
+    notify(remember ? "Token remembered on this device until Disconnect." : "Token kept for this tab only.", "info", { key: "remember" });
   }
 
   function setAutoRefresh(enabled) {
     if (state.timer !== null) clearInterval(state.timer);
     state.timer = enabled ? setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS) : null;
     sessionStorage.setItem(AUTO_REFRESH_KEY, enabled ? "1" : "0");
+    $("last-updated").dataset.live = String(enabled);
   }
 
   $("token-form").addEventListener("submit", connect);
@@ -947,20 +1942,48 @@ code { font-family: var(--mono); font-size: 12px; }
   $("remember-token").addEventListener("change", (event) => setRemember(event.currentTarget.checked));
   $("refresh-button").addEventListener("click", () => refresh());
   $("auto-refresh").addEventListener("change", (event) => setAutoRefresh(event.currentTarget.checked));
-  $("add-monitor-button").addEventListener("click", () => {
-    const form = $("monitor-form");
-    form.hidden = !form.hidden;
-    if (!form.hidden) form.querySelector('input[name="name"]').focus();
+  $("window-switcher").addEventListener("click", (event) => {
+    const button = event.target instanceof Element ? event.target.closest("button[data-window]") : null;
+    if (button) setWindow(button.dataset.window);
   });
-  $("cancel-monitor-button").addEventListener("click", () => {
-    const form = $("monitor-form");
-    form.reset();
-    formError(form, "");
-    form.hidden = true;
+  $("severity-filter").addEventListener("click", (event) => {
+    const button = event.target instanceof Element ? event.target.closest("button[data-severity]") : null;
+    if (button) setSeverity(button.dataset.severity);
   });
+  $("add-monitor-button").addEventListener("click", openMonitorDialog);
+  $("cancel-monitor-button").addEventListener("click", () => closeMonitorDialog(true));
+  $("close-monitor-button").addEventListener("click", () => closeMonitorDialog(false));
+  $("monitor-dialog").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeMonitorDialog(false);
+  });
+  let backdropPress = false;
+  $("monitor-dialog").addEventListener("pointerdown", (event) => { backdropPress = event.target === event.currentTarget; });
+  $("monitor-dialog").addEventListener("click", (event) => {
+    if (backdropPress && event.target === event.currentTarget) closeMonitorDialog(false);
+    backdropPress = false;
+  });
+  for (const button of document.querySelectorAll("#monitor-form button[data-preset]")) {
+    button.addEventListener("click", () => applyPreset(button.dataset.preset));
+  }
   $("monitor-form").addEventListener("submit", submitMonitor);
   $("audit-form").addEventListener("submit", submitAudit);
+  setupDropzone();
+  $("monitors-body").addEventListener("pointerover", (event) => {
+    const tick = event.target instanceof Element ? event.target.closest(".tick") : null;
+    const run = tick ? tickRuns.get(tick) : undefined;
+    if (!run) return;
+    const rect = tick.getBoundingClientRect();
+    showRunTip(run, rect.left + rect.width / 2, rect.top);
+  });
+  $("monitors-body").addEventListener("pointerout", (event) => {
+    if (event.target instanceof Element && event.target.closest(".tick")) hideTip();
+  });
+  window.addEventListener("scroll", hideTip, { passive: true });
 
+  const savedWindow = sessionStorage.getItem(WINDOW_KEY);
+  state.window = WINDOWS.includes(savedWindow) ? savedWindow : DEFAULT_WINDOW;
+  renderWindow();
   const autoRefresh = sessionStorage.getItem(AUTO_REFRESH_KEY) !== "0";
   $("auto-refresh").checked = autoRefresh;
   setAutoRefresh(autoRefresh);
@@ -968,6 +1991,7 @@ code { font-family: var(--mono); font-size: 12px; }
   if (storedToken()) {
     setConnection("connected", tokenRemembered() ? "Token remembered on this device" : "Token saved for this tab");
   }
+  showSkeletons();
   refresh();
 })();
 </script>

@@ -185,12 +185,15 @@ curl -s -H "$AUTH" "$API/audit-reports?min_severity=warning"
 
 `pulseops serve` also serves a status page at <http://127.0.0.1:8000/dashboard>. It needs no Node, npm or extra package: the API serves one HTML file with inline CSS and vanilla JavaScript.
 
-- **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. Tick **Remember token on this device** to keep it in `localStorage` instead, so reloads, new tabs and browser restarts stay connected (leave it unticked on shared machines). **Disconnect** forgets it everywhere and clears the panels. Without a configured token the API is open and the page loads straight away.
-- **Summary cards.** Readiness (`/readyz`), total monitors, up, down, paused, open incidents and the latest audit severity.
-- **Monitors.** Status, URL, 24 h uptime %, p50/p95 latency and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (expands the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **+ Add monitor**.
+- **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**; the bar then collapses to a **Connected** pill. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. Tick **Remember token on this device** to keep it in `localStorage` instead, so reloads, new tabs and browser restarts stay connected (leave it unticked on shared machines). **Disconnect** forgets it everywhere and clears the panels. Without a configured token the API is open and the page loads straight away.
+- **Time window.** `1h`, `24h` (default), `7d` or `30d`: the uptime and latency columns follow it.
+- **Summary cards.** Readiness (`/readyz`), total monitors, up, down, paused, open incidents and the latest audit severity, each with a small meter.
+- **Monitors.** Status, URL, a 30-check heartbeat bar (hover a tick for its time, HTTP status and latency), uptime %, p50/p95/p99 latency over the chosen window and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (a response-time chart of the last 30 checks with p50/p95/p99, then the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **+ Add monitor** (a modal with Healthz, Web Page and REST API presets).
 - **Incidents.** Open first, then the most recent, with status badges, a derived severity (critical while open and unacknowledged) and **Acknowledge**.
-- **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, findings AUD001–AUD007 grouped by severity on demand, and an upload form for a one-off log check.
-- **Auto-refresh** every 10 s, toggled per tab.
+- **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, severity filter pills, findings AUD001–AUD007 with colour-coded rule badges grouped by severity on demand, and a drag-and-drop upload zone for a one-off log check.
+- **Auto-refresh** every 10 s, toggled per tab. Notices appear as toasts in the bottom-right corner.
+
+The page is dark by default and follows your system's light theme; it honours reduced-motion settings.
 
 The page itself is unauthenticated, like `/healthz` and `/docs`, but holds no data. Everything it shows or changes goes through the bearer-protected API, under a strict nonce-based Content-Security-Policy. Details: [ARCHITECTURE §10.2](ARCHITECTURE.md#102-web-dashboard-get-dashboard-v02).
 
