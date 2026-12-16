@@ -24,6 +24,13 @@ def print_json(model: BaseModel) -> None:
     )
 
 
+def print_json_line(model: BaseModel) -> None:
+    """Print ``model`` as one compact JSON line, so a stream of them is JSON Lines."""
+    console.print(
+        model.model_dump_json(), markup=False, highlight=False, emoji=False, soft_wrap=True
+    )
+
+
 def print_message(message: str) -> None:
     """Print a plain status line."""
     console.print(message, markup=False, highlight=False, emoji=False)
@@ -294,3 +301,13 @@ def print_findings(findings: list[FindingRead]) -> None:
             Text(finding.detail),
         )
     console.print(table)
+
+
+def print_audit_batch(report: AuditReportRead) -> None:
+    """Print one line for a report that ``audit watch`` completed, coloured by severity."""
+    line = Text.assemble(
+        f"{_seconds(report.created_at)}  {report.id}  {_lines(report)}  "
+        f"findings {len(report.findings)}  max severity ",
+        _severity(report.max_severity),
+    )
+    console.print(line, soft_wrap=True)
