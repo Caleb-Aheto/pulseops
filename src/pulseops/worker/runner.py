@@ -1,7 +1,8 @@
 """Worker lifecycle: start, run until stopped, shut down gracefully (ARCHITECTURE §3, §11, ADR-2).
 
 ``run_worker`` is the ``pulseops worker`` process: it owns the engine, the two probe HTTP clients
-and the scheduler, and stops on SIGINT/SIGTERM. ``start_embedded``/``stop_embedded`` run the
+and the scheduler, and stops on SIGINT/SIGTERM. Besides probing, the scheduler polls each log
+file listed in ``PULSEOPS_WATCH_PATHS`` (§12.5). ``start_embedded``/``stop_embedded`` run the
 same worker inside the API process on the API's session factory (``serve --embedded-worker``).
 
 Shutdown stops scheduling new runs, waits at most ``SHUTDOWN_GRACE_SECONDS`` for running jobs,
@@ -27,11 +28,17 @@ from pulseops.core.clock import Clock, SystemClock
 from pulseops.core.config import Settings
 from pulseops.core.logging import log_event
 from pulseops.db.engine import create_engine, create_session_factory
+from pulseops.services.audits import AuditService
+from pulseops.services.log_watch import (
+    LogWatcher,
+    parse_watch_paths,
+    resolve_watch_targets,
+)
 from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import ProbeService, open_probe_service
 from pulseops.services.retention import RetentionService
 from pulseops.worker.reconciler import Reconciler
-from pulseops.worker.scheduler import JobGuard, add_interval_job, build_scheduler
+from pulseops.worker.scheduler import JobGuard, add_interval_job, build_scheduler, watch_job_id
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +52,7 @@ EMBEDDED_WORKER_ATTR: Final = "embedded_worker"
 
 
 class Worker:
-    """The scheduler, its probe jobs and the reconcile and retention jobs of one process."""
+    """The scheduler with the probe, log-watch, reconcile and retention jobs of one process."""
 
     def __init__(
         self,
@@ -58,20 +65,26 @@ class Worker:
     ) -> None:
         self._settings = settings
         self._clock = clock
+        # Parsed first: a malformed PULSEOPS_WATCH_PATHS fails before anything starts.
+        self._watch_specs = parse_watch_paths(settings.watch_paths)
+        self._monitors = MonitorService(session_factory, clock)
+        self._audits = AuditService(session_factory, clock, settings)
         self.scheduler = build_scheduler()
         self.guard = JobGuard()
-        self.reconciler = Reconciler(
-            self.scheduler, MonitorService(session_factory, clock), probes, self.guard, clock, rng
-        )
+        self.reconciler = Reconciler(self.scheduler, self._monitors, probes, self.guard, clock, rng)
         self.retention = RetentionService(session_factory, clock, settings)
+        self.watchers: list[LogWatcher] = []
 
     async def start(self, *, paused: bool = False) -> None:
-        """Reconcile once, add the reconcile and retention jobs, then start scheduling.
+        """Reconcile once, add the reconcile, retention and log-watch jobs, then start scheduling.
 
         The reconcile job repeats every ``reconcile_interval_seconds``. Retention runs at
-        startup and then daily. With ``paused=True`` no job runs until the scheduler is
-        resumed (tests fire jobs by hand).
+        startup and then daily. Each watched log file starts at its current end and is
+        polled every ``watch_interval_seconds``; an unknown monitor in ``PULSEOPS_WATCH_PATHS``
+        raises ``NotFoundError`` before the scheduler starts. With ``paused=True`` no job runs
+        until the scheduler is resumed (tests fire jobs by hand).
         """
+        targets = await resolve_watch_targets(self._watch_specs, self._monitors)
         self.scheduler.start(paused=True)
         await self.reconciler.sync()
         now = self._clock.now()
@@ -90,6 +103,20 @@ class Worker:
             interval=RETENTION_INTERVAL,
             first_run=now,
         )
+        watch_every = timedelta(seconds=self._settings.watch_interval_seconds)
+        for index, target in enumerate(targets):
+            watcher = LogWatcher(
+                self._audits, target, max_bytes=self._settings.audit_max_upload_bytes
+            )
+            await watcher.start()
+            self.watchers.append(watcher)
+            add_interval_job(
+                self.scheduler,
+                watch_job_id(index),
+                self.guard.wrap("watch", watcher.poll_once, path=str(target.path)),
+                interval=watch_every,
+                first_run=now + watch_every,
+            )
         if not paused:
             self.scheduler.resume()
         log_event(

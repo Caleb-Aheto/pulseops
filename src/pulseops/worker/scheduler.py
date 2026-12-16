@@ -20,6 +20,7 @@ from pulseops.core.logging import log_event
 logger = logging.getLogger(__name__)
 
 PROBE_JOB_PREFIX: Final = "probe:"
+WATCH_JOB_PREFIX: Final = "watch:"
 # The first run of a newly added probe job lands at now + uniform(0, min(interval, this)).
 MAX_FIRST_RUN_DELAY_SECONDS: Final = 30
 MAX_JITTER_SECONDS: Final = 5
@@ -36,6 +37,11 @@ def build_scheduler() -> AsyncIOScheduler:
 def probe_job_id(monitor_id: uuid.UUID) -> str:
     """The id of a monitor's probe job: ``probe:<uuid>``."""
     return f"{PROBE_JOB_PREFIX}{monitor_id}"
+
+
+def watch_job_id(index: int) -> str:
+    """The id of the job that polls the ``index``-th ``PULSEOPS_WATCH_PATHS`` entry (§12.5)."""
+    return f"{WATCH_JOB_PREFIX}{index}"
 
 
 def monitor_id_of(job_id: str) -> uuid.UUID | None:

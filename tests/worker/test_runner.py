@@ -27,11 +27,12 @@ from tests.worker.conftest import create_monitor, fire_due, log_records
 
 from pulseops.core.clock import SystemClock, utcnow
 from pulseops.core.config import Settings
-from pulseops.core.errors import DatabaseUnavailableError
-from pulseops.db.models import ProbeRun
-from pulseops.domain.enums import ProbeOutcome, ProbeTrigger
+from pulseops.core.errors import ConfigurationError, DatabaseUnavailableError, NotFoundError
+from pulseops.db.models import AuditReport, ProbeRun
+from pulseops.domain.enums import AuditStatus, LogFormat, ProbeOutcome, ProbeTrigger
 from pulseops.probes.http import ProbeHttpClients
 from pulseops.services import probing
+from pulseops.services.log_watch import WatchTarget
 from pulseops.services.monitors import MonitorService
 from pulseops.worker.runner import (
     EMBEDDED_WORKER_ATTR,
@@ -44,7 +45,7 @@ from pulseops.worker.runner import (
     stop_on_signals,
     worker_scope,
 )
-from pulseops.worker.scheduler import probe_job_id
+from pulseops.worker.scheduler import probe_job_id, watch_job_id
 
 RUNNER_LOGGER = "pulseops.worker.runner"
 
@@ -378,3 +379,171 @@ async def test_the_embedded_worker_starts_and_stops_on_the_app_state(
     assert not worker.scheduler.running
     assert getattr(app_state, EMBEDDED_WORKER_ATTR) is None
     await stop_embedded(app_state)  # stopping twice is a no-op
+
+
+# --- log watching (§12.5) --------------------------------------------------------------------
+
+
+def _log(path: Path, data: bytes = b"") -> Path:
+    path.write_bytes(data)
+    return path
+
+
+def _append(path: Path, data: bytes) -> None:
+    with path.open("ab") as handle:
+        handle.write(data)
+
+
+async def _audit_reports(session_factory: SessionFactory) -> list[AuditReport]:
+    async with session_factory() as session:
+        return list(await session.scalars(select(AuditReport).order_by(AuditReport.source_name)))
+
+
+JSONL_LINE = b'{"ts": "2026-12-01T10:00:00Z", "status": 200}\n'
+NGINX_LINE = b'203.0.113.7 - - [01/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 500 5 "-" "curl/8"\n'
+
+
+async def test_watch_paths_add_one_guarded_watch_job_per_file_alongside_probe_jobs(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    monitor = await create_monitor(monitors, "edge")
+    app_log = _log(tmp_path / "app.jsonl", JSONL_LINE)
+    access_log = _log(tmp_path / "access.log")
+    watching = settings.model_copy(
+        update={
+            "watch_paths": f"{app_log}:jsonl, {access_log}:nginx_combined:edge",
+            "watch_interval_seconds": 9,
+        }
+    )
+
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        jobs = {job.id: job for job in worker.scheduler.get_jobs()}
+
+        assert set(jobs) == {
+            probe_job_id(monitor.id),
+            RECONCILE_JOB_ID,
+            RETENTION_JOB_ID,
+            watch_job_id(0),
+            watch_job_id(1),
+        }
+        for job_id in (watch_job_id(0), watch_job_id(1)):
+            assert jobs[job_id].trigger.interval == timedelta(seconds=9)
+            assert jobs[job_id].next_run_time == FROZEN_START + timedelta(seconds=9)
+            assert jobs[job_id].misfire_grace_time == 4
+            assert jobs[job_id].max_instances == 1
+        assert [watcher.target for watcher in worker.watchers] == [
+            WatchTarget(app_log, LogFormat.JSONL, None),
+            WatchTarget(access_log, LogFormat.NGINX_COMBINED, monitor.id),
+        ]
+        # The worker starts at the end of each file: existing lines are not audited.
+        assert worker.watchers[0].tailer.offset == len(JSONL_LINE)
+
+
+async def test_firing_watch_jobs_audits_new_lines_into_reports(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    monitor = await create_monitor(monitors, "edge")
+    app_log = _log(tmp_path / "app.jsonl", JSONL_LINE)
+    access_log = _log(tmp_path / "access.log")
+    watching = settings.model_copy(
+        update={"watch_paths": f"{app_log}:jsonl,{access_log}:nginx_combined:edge"}
+    )
+
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        _append(app_log, JSONL_LINE * 2)
+        _append(access_log, NGINX_LINE * 3)
+        frozen_clock.advance(watching.watch_interval_seconds)
+        fired = await fire_due(worker.scheduler, frozen_clock.now())
+        again = await fire_due(worker.scheduler, frozen_clock.now())
+
+    assert {watch_job_id(0), watch_job_id(1)} <= set(fired)
+    assert again == []
+    access, app = await _audit_reports(session_factory)
+    assert (app.source_name, app.status, app.lines_total, app.monitor_id) == (
+        "app.jsonl",
+        AuditStatus.COMPLETED,
+        2,
+        None,
+    )
+    assert (access.source_name, access.log_format, access.lines_total, access.monitor_id) == (
+        "access.log",
+        LogFormat.NGINX_COMBINED,
+        3,
+        monitor.id,
+    )
+
+
+async def test_a_rejected_watch_batch_does_not_fail_the_job(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO)
+    app_log = _log(tmp_path / "app.jsonl")
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:jsonl"})
+
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        job = worker.scheduler.get_job(watch_job_id(0))
+        _append(app_log, b"not json\n" * 3)
+        await job.func()
+        _append(app_log, JSONL_LINE)
+        await job.func()
+
+    assert log_records(caplog, "worker.job_error") == []
+    assert len(log_records(caplog, "watch.rejected")) == 1
+    statuses = sorted(report.status for report in await _audit_reports(session_factory))
+    assert statuses == [AuditStatus.COMPLETED, AuditStatus.FAILED]
+
+
+async def test_reconcile_leaves_watch_jobs_alone(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    app_log = _log(tmp_path / "app.jsonl")
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:jsonl"})
+
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        await worker.reconciler.sync()
+
+        assert worker.scheduler.get_job(watch_job_id(0)) is not None
+
+
+async def test_an_unknown_watch_monitor_stops_the_worker_from_starting(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    watching = settings.model_copy(
+        update={"watch_paths": f"{_log(tmp_path / 'app.jsonl')}:jsonl:ghost"}
+    )
+
+    with pytest.raises(NotFoundError) as caught:
+        async with worker_scope(watching, session_factory, frozen_clock, paused=True):
+            pytest.fail("the worker must not start")
+
+    assert caught.value.code == "monitor_not_found"
+
+
+async def test_malformed_watch_paths_stop_the_worker_before_it_starts(
+    settings: Settings, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    watching = settings.model_copy(update={"watch_paths": "/var/log/app.log:csv"})
+
+    with pytest.raises(ConfigurationError, match="PULSEOPS_WATCH_PATHS entry 1"):
+        async with worker_scope(watching, session_factory, frozen_clock, paused=True):
+            pytest.fail("the worker must not start")
