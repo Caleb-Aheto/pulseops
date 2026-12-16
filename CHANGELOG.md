@@ -23,6 +23,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   form. It refreshes every 10 s. The page itself is unauthenticated and holds no data: the
   browser sends the API token, kept in `sessionStorage`, as a bearer header on `/api/v1` calls.
   A per-response CSP nonce, `nosniff`, `X-Frame-Options: DENY` and `no-store` protect it.
+- **Webhook alerts** (#40): set `PULSEOPS_ALERT_WEBHOOK_URL` and the worker, the embedded worker
+  and `pulseops audit watch` POST a JSON alert when a scheduled probe opens, reopens or resolves
+  an incident, and when a live-watched log batch reports `warning` or `critical` findings. The
+  payload carries the event, title, severity, summary, timestamp, monitor and incident or report,
+  plus `content`/`text` fields that Discord and Slack render directly. Alerts are sent after the
+  database commit from a background task (5 s deadline, no redirects, no retries), so a slow or
+  failing webhook only logs `alert.failed`. The URL is validated at startup, kept secret and never
+  logged. No new dependency.
+- **Dashboard monitor actions** (#40): **Delete** (with a confirmation dialog), an expandable
+  **Checks** view of each monitor's latest 10 probe runs, and a **Remember token on this device**
+  option that keeps the API token in `localStorage` instead of the tab's `sessionStorage`.
 
 ## [0.1.0] - 2026-12-14
 

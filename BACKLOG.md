@@ -650,13 +650,57 @@ WebSocket/SSE push, editing or deleting monitors from the page.
 
 ---
 
+### #40: Outbound webhook notifications and dashboard monitor actions
+
+**Labels:** `enhancement` `area:incidents` `area:audit` `area:worker` `area:api`
+**Depends on:** #36, #38
+**Branch:** `feat/40-webhook-alerts`
+**Refs:** ARCHITECTURE §1, §2, §3, §5, §8.6, §10.2, §12.5, §13, §14, §15, §16, ADR-11.
+
+**Scope**
+- No new dependency: httpx and the standard library only, so the image stays well under 300 MB.
+- Setting `PULSEOPS_ALERT_WEBHOOK_URL` (secret, default empty = disabled; an absolute
+  `http`/`https` URL with a host and no userinfo when set; never logged).
+- `services/alerts.py`: `Alert`, pure incident and audit builders, the JSON payload (with
+  `content`/`text` for Discord and Slack and `allowed_mentions` disabled), `NullNotifier`,
+  `WebhookNotifier` (background delivery, 5 s deadline, no redirects or retries, bounded
+  backlog) and `open_alert_notifier()`.
+- Triggers: scheduled probes that OPEN, REOPEN or RESOLVE an incident (after the commit), and
+  live-watcher reports with `max_severity` `warning` or `critical`. Wired into the worker, the
+  embedded worker and `pulseops audit watch`.
+- Dashboard: **Delete** (row 7, after `confirm()`), **Checks** (row 11, `limit=10`) and a
+  **Remember token on this device** checkbox (`localStorage` when ticked, `sessionStorage`
+  otherwise).
+
+**Out of scope:** several targets, per-monitor routing or cooldowns, retries or a delivery log,
+email, signed payloads, alerts for uploaded audits, monitor editing from the dashboard.
+
+**Acceptance criteria**
+- [ ] No new runtime or dev dependency.
+- [ ] Setting: empty default and blank disable alerts; http(s) URLs accepted; other schemes, no
+      host and userinfo rejected (exit 78) without echoing the value; the URL is never logged.
+- [ ] Payloads for opened, reopened, resolved and audit alerts match §8.6, with `content`,
+      `text` and `allowed_mentions`; `content` ≤ 2000 characters.
+- [ ] OPEN, REOPEN and RESOLVE post one alert after the commit; EXTEND, NONE and manual probes
+      post nothing.
+- [ ] Warning and critical watcher batches post one alert; info, clean, rejected and failed
+      batches post nothing.
+- [ ] A failing (5xx, connect error, timeout) or hanging webhook never delays or rolls back the
+      probe, incident or report; failures log `alert.failed`, a full backlog `alert.dropped`.
+- [ ] Worker, embedded worker and `audit watch` alert when the URL is set and not otherwise.
+- [ ] Dashboard: Delete with `confirm()`, Checks with `limit=10`, opt-in `localStorage`; every
+      scripted call is in the OpenAPI; CSP and XSS rules unchanged.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
-- Notifications: webhook and Slack channels with a per-monitor alert cooldown and delivery log.
+- Notifications beyond the #40 webhook: email, several targets, per-monitor routing and alert
+  cooldowns, retries with a delivery log, signed (HMAC) payloads.
 - Prometheus `/metrics` (probe latency histogram, incident gauges) and OpenTelemetry traces.
 - Custom request headers and bodies (with secret masking), TCP/DNS/TLS-certificate-expiry probes.
 - A Postgres advisory-lock leader election so several worker replicas can run safely.
 - A `pulseops status` live dashboard (`rich.live`) and `DELETE /api/v1/audit-reports/{id}`.
 - Configurable audit rule thresholds per monitor, and additional formats (Apache, Caddy JSON).
 - Multi-arch (arm64) images and a Helm chart.
-- Charts and probe history views in the web dashboard (#38 ships the status page).
+- Charts and long-range probe history in the web dashboard (#40 shows the latest 10 checks).
