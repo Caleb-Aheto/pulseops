@@ -1,8 +1,9 @@
 # PulseOps Architecture
 
-> **Status:** v0.1 baseline. This is the source of truth for structure, data model, API
-> contract and runtime rules. Code that disagrees with this document is a bug **in one of
-> them**: fix the code, or change this document in the same PR and say why.
+> **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5). This is the source of truth
+> for structure, data model, API contract and runtime rules. Code that disagrees with this
+> document is a bug **in one of them**: fix the code, or change this document in the same PR and
+> say why.
 
 PulseOps is a self-hosted **Service Telemetry, Log Audit & Synthetic Uptime Engine**. It probes
 HTTP endpoints on a schedule, stores every probe result, opens and resolves incidents with
@@ -47,6 +48,8 @@ against a set of deterministic rules.
   `AuditReport` with aggregates and rule-based findings.
 - A single codebase with three entry points: CLI, HTTP API and background worker. They share
   one service layer.
+- **v0.2:** a live log watcher (§12.5) that tails access logs by polling and audits each batch of
+  new lines into an ordinary `AuditReport`, from the CLI or as worker jobs.
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
 
 **Non-goals (v0.1)**: deferred to the backlog icebox
@@ -55,8 +58,9 @@ against a set of deterministic rules.
   structured logs only.
 - Non-HTTP probes (TCP, ICMP, DNS, TLS-expiry), custom request headers and bodies.
 - Multiple worker replicas or distributed locking. There is exactly one scheduler.
-- Continuous log ingestion. The audit engine is batch analysis of a file and stores aggregates
-  only, never raw log lines.
+- A log shipping or indexing pipeline. The audit engine analyses batches and stores aggregates
+  only, never raw log lines. The live watcher (§12.5) only polls files and feeds each batch of
+  new lines to that same engine.
 - A web UI, multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
 
 ---
@@ -76,6 +80,7 @@ against a set of deterministic rules.
   │ typer + rich │   │ FastAPI + uvicorn            │   │ APScheduler AsyncIOScheduler  │
   │              │   │ routers ─► services          │   │  ├─ reconcile   (every 15 s)  │
   │              │   │ (optional embedded worker)   │   │  ├─ probe:<id>  (per monitor) │
+  │              │   │                              │   │  ├─ watch:<n>   (per log file)│
   └──────┬───────┘   └──────────────┬───────────────┘   │  └─ retention   (daily)       │
          │ in-process               │ in-process        └───────────────┬───────────────┘
          └──────────────┬───────────┴───────────────────────────────────┘
@@ -83,7 +88,7 @@ against a set of deterministic rules.
   ┌──────────────────────────────────────────────────────────────────────────────────┐
   │ Service layer: pulseops.services  (async, framework-free, unit-of-work per call) │
   │  MonitorService · ProbeService · IncidentService · UptimeService ·               │
-  │  AuditService · RetentionService                                                 │
+  │  AuditService · LogWatcher · RetentionService                                    │
   └───────┬──────────────────────┬─────────────────────────┬─────────────────────────┘
           │                      │                         │
           ▼                      ▼                         ▼
@@ -111,6 +116,7 @@ against a set of deterministic rules.
 | Manual probe | API `POST /monitors/{id}/probe` or CLI `monitor check` → `ProbeService.run_manual()` → cooldown check → prober → insert `ProbeRun(trigger=manual)`. **No state-machine effect** (ADR-5). |
 | Config change | API/CLI → `MonitorService` → DB. Worker's reconcile job notices it (≤ 15 s) and adds, removes or reschedules jobs. |
 | Log audit | API multipart upload or CLI `audit run` → `AuditService` → `asyncio.to_thread(engine.run)` → persist `AuditReport` |
+| Live log watch | CLI `audit watch` loop or worker job `watch:<n>` → `LogWatcher.poll_once()` → `LogTailer.read()` (new complete lines) → `AuditService.run_audit()` → one `AuditReport` per non-empty batch (§12.5) |
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
 
 ---
@@ -119,9 +125,9 @@ against a set of deterministic rules.
 
 | Process | Command | Responsibility | Instances |
 |---|---|---|---|
-| CLI | `pulseops <cmd>` | Admin, local checks, audits, migrations | ad hoc |
+| CLI | `pulseops <cmd>` | Admin, local checks, audits, live log watches, migrations | ad hoc |
 | API | `pulseops serve` | HTTP API, health/readiness | 1..N (stateless) |
-| Worker | `pulseops worker` | Scheduling, probing, incident evaluation, retention | **exactly 1** |
+| Worker | `pulseops worker` | Scheduling, probing, incident evaluation, retention, log watching (`PULSEOPS_WATCH_PATHS`) | **exactly 1** |
 | Migrations | `pulseops db upgrade` | Alembic upgrade to `head` | once per deploy, before API and worker start |
 
 **Topologies**
@@ -251,6 +257,7 @@ pulseops/
 │   │   ├── incidents.py              # apply Decision, list, acknowledge
 │   │   ├── uptime.py                 # summarize(monitor_id, window)
 │   │   ├── audits.py                 # run_audit(stream, fmt, ...), list, get
+│   │   ├── log_watch.py              # LogTailer, LogWatcher, parse_watch_paths (§12.5)
 │   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
 │   │   └── retention.py              # prune probe_runs older than retention
 │   ├── probes/
@@ -945,7 +952,7 @@ the probe outcome was not `success` (for scripting), `130` interrupted.
 | Repositories | No exception translation, except `IntegrityError` on a **named** constraint → `ConflictError` (match on the constraint name, never on message text). PostgreSQL reports the name; SQLite reports only the `table.column` list of a UNIQUE violation, which `repositories/integrity.py` maps back to the named constraint in the model metadata. |
 | Services | Raise domain errors. Wrap driver `OperationalError` / `InterfaceError` in `DatabaseUnavailableError`. Never catch bare `Exception`. |
 | Probes | Return a `ProbeResult` for every failure mode in §7.2. Only `CancelledError` propagates. |
-| Worker jobs | Each job body sits in `try/except Exception`: log `worker.job_error` with traceback and `monitor_id`, then return. The scheduler must never die from a job. A failure to persist a probe result is logged and dropped (no retry, no buffering). |
+| Worker jobs | Each job body sits in `try/except Exception`: log `worker.job_error` with traceback and `monitor_id`, then return. The scheduler must never die from a job. A failure to persist a probe result is logged and dropped (no retry, no buffering). Log-watch jobs log a failed batch themselves (§12.5), so it never reaches the guard. |
 | API | Handlers map `PulseOpsError` → problem+json. Routers contain no `try/except`. |
 | CLI | `cli/runtime.py` catches `PulseOpsError` → a red one-line `rich` message on stderr and its `exit_code`. Tracebacks only with `--verbose`. |
 | Readiness | `/readyz` returns 503 with `code=database_unavailable` or `code=migrations_pending`. It never raises. |
@@ -1035,6 +1042,7 @@ It never calls the HTTP API.
 | `pulseops monitor check NAME [--force]` | Manual probe. Exit 10 if the outcome is not success. |
 | `pulseops incident list [--open] [--monitor NAME]` / `incident show ID` / `incident ack ID` | Incidents |
 | `pulseops audit run PATH --format jsonl\|nginx_combined [--monitor NAME]` | Run an audit and print the findings table, coloured by severity. Exit 7 if rejected, 5 if the file exceeds `AUDIT_MAX_UPLOAD_BYTES`, 3 for an unknown monitor. |
+| `pulseops audit watch PATH --format jsonl\|nginx_combined [--interval 5] [--monitor NAME] [--from-beginning] [--json]` | Tail a log and audit each batch of new complete lines every `--interval` seconds (1–3600) until SIGINT/SIGTERM (§12.5). Prints one summary line per report, or one JSON line with `--json`. Starts at the end of the file unless `--from-beginning`. Exit 0 on SIGINT/SIGTERM (not 130: stopping is the normal end), 3 for an unknown monitor, 2 for invalid arguments. A rejected batch is logged and watching goes on. |
 | `pulseops audit list [--min-severity]` / `audit show ID` | Reports |
 
 The CLI addresses monitors by **name**. The API addresses them by **UUID**.
@@ -1157,6 +1165,56 @@ threshold fires. Findings are listed in rule-ID order. Rule details:
 - **AUD007** still fires when the ratio is exactly `AUDIT_MAX_REJECT_RATIO`. Above that ratio the
   run is rejected instead.
 
+### 12.5 Live log watcher (`services/log_watch.py`, v0.2)
+
+```text
+log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditService.run_audit() ─► AuditReport
+             os.fstat identity + offset       partial line buffered      one report per non-empty batch
+```
+
+- **Entry points.** `pulseops audit watch` runs one watcher in the foreground. The worker (and the
+  embedded worker) adds one guarded interval job `watch:<n>` per `PULSEOPS_WATCH_PATHS` entry,
+  every `PULSEOPS_WATCH_INTERVAL_SECONDS`, next to the probe jobs. The reconciler ignores them.
+- **Polling, standard library only.** No inotify, FSEvents or ReadDirectoryChangesW: they are
+  unreliable across Docker bind mounts and network filesystems, and would add a dependency. Each
+  poll opens the file, `fstat`s the open handle, reads and closes it. No handle stays open between
+  polls, so the watcher never blocks a rename on Windows.
+- **Start position.** The current end of the file by default, byte 0 with `--from-beginning`. The
+  worker always starts at the end. When the file ends mid-line, the rest of that line is skipped,
+  so a fragment never reaches a parser. A missing file is waited for and read from byte 0 once it
+  appears.
+- **Rotation and truncation.** File identity is `(st_dev, st_ino)`. A new identity means rotation
+  by rename; a size below the offset means truncation (`copytruncate`). Both restart at byte 0,
+  drop any buffered partial line and log `watch.rotated` / `watch.truncated` (WARNING). A
+  filesystem that reports `st_ino = 0` gets truncation detection only. Known limits: lines written
+  to the old file after the last poll before a rename are not read, and a truncation that regrows
+  past the old offset within one interval is not detected.
+- **Partial lines.** Only lines ending in `\n` are audited. The unfinished trailing line is
+  buffered until its newline arrives, so a split write never becomes a parse rejection. The
+  buffer is bounded at 16 KiB + 2 bytes: a longer line is cut there, its rest is dropped up to the
+  newline, and the kept prefix is passed on so the engine counts it as one rejected line (§12.1).
+- **Batches.** A poll reads at most `AUDIT_MAX_UPLOAD_BYTES` minus the buffered bytes (but at least
+  64 KiB), so a burst is audited over several polls. Each non-empty batch is one `run_audit` call
+  and one `AuditReport` with the usual lifecycle, reject ratio and rules (`source_name` is the
+  basename, `monitor_id` is optional). Rules run per batch, so a rule with a minimum request count
+  (AUD001, AUD005, AUD006) fires only on batches that large.
+- **Failures never stop the watcher.** `AuditRejectedError` logs `watch.rejected` (the report is
+  persisted `failed`), any other `PulseOpsError` logs `watch.failed` with its `code`, and an
+  `OSError` reading the file logs `watch.read_error`, all at WARNING. The batch is not retried
+  (as in §9.3). `CancelledError` propagates.
+- **Startup checks.** A malformed `PULSEOPS_WATCH_PATHS` raises `ConfigurationError` (exit 78)
+  before anything starts. An unknown monitor name raises `monitor_not_found` (exit 3) before the
+  scheduler starts. A path that exists but cannot be opened (a directory, no permission) raises
+  `ConfigurationError`.
+- **Shutdown.** In the CLI, SIGINT/SIGTERM set a stop event: the watcher wakes from its sleep at
+  once, audits the complete lines already written one last time, logs `watch.stopped` and the
+  command exits 0. In the worker, watch jobs stop with the scheduler (§3). Offsets are not
+  persisted, so a restarted worker resumes at the end of each file.
+- **`PULSEOPS_WATCH_PATHS` syntax.** Comma-separated `path:format` or `path:format:monitor_name`
+  entries, split from the right so `C:\logs\app.log:jsonl` keeps its drive letter. The format
+  is `jsonl` or `nginx_combined`; the monitor name follows the §10.1 slug rule. Blank entries are
+  ignored, a path listed twice is an error, and a path cannot contain a comma.
+
 ---
 
 ## 13. Configuration
@@ -1185,6 +1243,8 @@ threshold fires. Findings are listed in rule-ID order. Rule details:
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | int | `52428800` (50 MiB) | |
 | `PULSEOPS_AUDIT_MAX_REJECT_RATIO` | float 0–1 | `0.2` | |
 | `PULSEOPS_AUDIT_TOP_N` | int 1–100 | `10` | |
+| `PULSEOPS_WATCH_PATHS` | str | `""` | Comma-separated `path:format[:monitor_name]` log files the worker tails (§12.5). Empty: no watching. |
+| `PULSEOPS_WATCH_INTERVAL_SECONDS` | int 1–3600 | `5` | Poll interval of the worker's log-watch jobs |
 
 ---
 
@@ -1197,7 +1257,9 @@ threshold fires. Findings are listed in rule-ID order. Rule details:
   `probe.completed` (monitor_id, outcome, status_code, duration_ms, attempts, trigger),
   `probe.internal_error` (error_class, with traceback; §7.2 last row),
   `incident.opened|reopened|extended|resolved|acknowledged|conflict`,
-  `audit.completed|failed|rejected`, `worker.started|stopped|reconciled|job_error`,
+  `audit.completed|failed|rejected`,
+  `watch.started|audited|rejected|failed|read_error|rotated|truncated|stopped` (path, offset or
+  report_id, batch_bytes), `worker.started|stopped|reconciled|job_error`,
   `retention.pruned`, `api.request` (method, path template, status, duration_ms, request_id),
   `api.internal_error` (error_class, method, path, request_id, with traceback; §9.2 unhandled).
 - Secrets (`api_token`, DB password) are never logged. The DB URL is logged with the password
@@ -1233,6 +1295,7 @@ threshold fires. Findings are listed in rule-ID order. Rule details:
 | Prober | `tests/probes/` | respx, fake sleep | Every row of §7.2. No real network, ever (`respx.mock(assert_all_mocked=True)`). |
 | Persistence | `tests/db/`, `tests/repositories/` | real SQLite file in `tmp_path`; Postgres when `PULSEOPS_TEST_DATABASE_URL` is set | No mocking of SQLAlchemy. Migration test: upgrade → downgrade → upgrade on an empty DB, plus `alembic check` (no drift). |
 | Services | `tests/services/` | frozen `Clock`, respx | Full transaction semantics, invariants I1–I7 |
+| Log watcher | `tests/services/test_log_watch.py` | real files in `tmp_path`, fake `sleep` | Rotation, truncation, partial lines, rejection resilience, clean stop; no real waits |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
@@ -1255,3 +1318,4 @@ deprecation warning is a failing test.
 | ADR-6 | RFC 9457 problem details with a stable `code` | Clients branch on `code`, not on prose. |
 | ADR-7 | No `from __future__ import annotations` | FastAPI, Pydantic, Typer and SQLAlchemy evaluate annotations at runtime. Python 3.12 syntax (PEP 604/695) makes it unnecessary. |
 | ADR-8 | The audit engine is synchronous and pure, run through `asyncio.to_thread` | Easy to test deterministically. CPU work never blocks the event loop. |
+| ADR-9 | The live log watcher polls with `os.fstat` identity and a byte offset, and audits each batch as an ordinary report | No new dependency and the same behaviour on Linux, Windows and bind mounts. Detection lags by up to one interval; offsets are not persisted across restarts. |

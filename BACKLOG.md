@@ -565,6 +565,54 @@ image signing.
 
 ---
 
+## v0.2.0
+
+Post-v0.1 features, one issue and one branch each, filed on GitHub before work starts.
+
+### #36: Automatic live log file watcher and worker integration
+
+**Labels:** `enhancement` `area:audit` `area:worker` `area:cli`
+**Depends on:** #8, #11
+**Branch:** `feat/36-live-log-watcher`
+**Refs:** ARCHITECTURE §1, §2, §3, §11, §12.5, §13, §14, ADR-9.
+
+**Scope**
+- No new dependency: stdlib polling with `os.fstat` identity (`st_dev`, `st_ino`) and a byte
+  offset, so Linux, Windows and Docker bind mounts behave the same and the image stays ≤ 300 MB.
+- `services/log_watch.py`: `LogTailer` (offset and identity tracking, reset to 0 on rotation or
+  truncation, bounded partial-line buffer), `LogWatcher` (`poll_once()` audits new complete lines
+  through `AuditService.run_audit`; `run(stop, interval)` with an injected `sleep`; rejected or
+  failed batches and read errors are logged and watching goes on) and `parse_watch_paths()`.
+- CLI: `pulseops audit watch PATH --format jsonl|nginx_combined [--interval 5] [--monitor NAME]
+  [--from-beginning] [--json]`. Exit 0 on SIGINT/SIGTERM, 3 for an unknown monitor, 2 for
+  invalid arguments.
+- Settings `PULSEOPS_WATCH_PATHS` (`path:format[:monitor_name]`, comma-separated, default empty)
+  and `PULSEOPS_WATCH_INTERVAL_SECONDS` (1–3600, default 5): the worker and the embedded worker
+  add one guarded `watch:<n>` job per entry.
+
+**Out of scope:** persisted offsets across restarts, glob patterns, a watch-status API, native
+change notifications.
+
+**Acceptance criteria**
+- [ ] No new runtime or dev dependency.
+- [ ] Tailer: EOF start by default and byte 0 with `from_beginning`; only complete lines; partial
+      lines buffered across polls; reset to 0 on rotation and truncation; missing files tolerated;
+      over-long lines bounded.
+- [ ] Watcher: new complete lines become one `completed` report (both formats, optional monitor);
+      no new lines writes nothing.
+- [ ] A rejected batch logs `watch.rejected` at WARNING and the next batch still audits; a read
+      error does not stop the loop.
+- [ ] The loop polls on the injected interval without real sleeps and stops cleanly, auditing the
+      last complete lines.
+- [ ] `parse_watch_paths`: empty, `path:format`, `path:format:monitor`, Windows drive letters;
+      malformed entries raise `ConfigurationError`.
+- [ ] Worker: a guarded `watch:<n>` job per path at the configured interval that audits new lines;
+      an unknown monitor stops startup (exit 3); the reconciler leaves watch jobs alone.
+- [ ] CLI: appended lines audited, `--from-beginning`, `--monitor`, exit 3, exit 2 for bad
+      arguments, exit 0 on SIGINT and SIGTERM.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
 - Notifications: webhook and Slack channels with a per-monitor alert cooldown and delivery log.

@@ -7,6 +7,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Live log watcher** (#36): `pulseops audit watch PATH --format ... [--interval] [--monitor]
+  [--from-beginning] [--json]` tails a log file and audits each batch of new complete lines into
+  an ordinary audit report. Polling uses only the standard library (`os.fstat` identity and a
+  byte offset), survives rotation and truncation, buffers partial lines, and keeps watching after
+  a rejected batch. `PULSEOPS_WATCH_PATHS` and `PULSEOPS_WATCH_INTERVAL_SECONDS` make the worker
+  (and the embedded worker) watch files alongside its probe jobs.
+
 ## [0.1.0] - 2026-12-14
 
 The first release: a self-hosted service telemetry, log audit and synthetic uptime engine with
