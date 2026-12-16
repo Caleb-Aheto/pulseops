@@ -5,7 +5,7 @@
 
 [project]
 name = "pulseops"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted service telemetry, log audit and synthetic uptime engine."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,7 +13,7 @@ license = "MIT"
 authors = [{ name = "PulseOps Maintainers" }]
 keywords = ["uptime", "monitoring", "synthetic-monitoring", "log-audit", "observability", "sre"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Framework :: AsyncIO",
     "Framework :: FastAPI",

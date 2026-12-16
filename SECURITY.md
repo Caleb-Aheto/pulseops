@@ -6,12 +6,13 @@ reports seriously and handle them privately.
 
 ## Supported versions
 
-PulseOps is **pre-alpha**. Fixes land on `main` and in the most recent release only.
+PulseOps is in **beta** (pre-1.0). Fixes land on `main` and in the most recent release only.
 
 | Version | Supported |
 |---|---|
 | `main` | ✅ |
-| `0.1.x` (once released) | ✅ |
+| `0.2.x` | ✅ |
+| `0.1.x` | ❌ |
 | anything older | ❌ |
 
 ## Reporting a vulnerability

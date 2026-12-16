@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+The second release, and the first beta: PulseOps now watches live log files, serves a built-in
+web dashboard and pushes webhook alerts. No new runtime or dev dependency, no schema change and
+no migration since 0.1.0.
+
 ### Added
 
 - **Live log watcher** (#36): `pulseops audit watch PATH --format ... [--interval] [--monitor]
@@ -31,9 +37,29 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   database commit from a background task (5 s deadline, no redirects, no retries), so a slow or
   failing webhook only logs `alert.failed`. The URL is validated at startup, kept secret and never
   logged. No new dependency.
-- **Dashboard monitor actions** (#40): **Delete** (with a confirmation dialog), an expandable
-  **Checks** view of each monitor's latest 10 probe runs, and a **Remember token on this device**
-  option that keeps the API token in `localStorage` instead of the tab's `sessionStorage`.
+- **Dashboard polish and monitor actions** (#40): **Delete** (with a confirmation dialog), an
+  expandable **Checks** view of each monitor's latest 10 probe runs that refreshes with the page,
+  and a **Remember token on this device** option that keeps the API token in `localStorage`
+  instead of the tab's `sessionStorage`. Toggling it moves a saved token between the two stores
+  at once, and **Disconnect** clears both. The CSP nonce, the XSS rules and the OpenAPI call-site
+  contract are unchanged.
+
+### Changed
+
+- The package is classified `Development Status :: 4 - Beta` (was `3 - Alpha`), and the README
+  status badge reads `v0.2.0-beta`. Only `0.2.x` and `main` receive security fixes now.
+- The container image builds with uv 0.13.15 (#35), and the Dependabot config no longer sets an
+  unsupported semver cooldown on its Docker ecosystems (#32).
+- `compose.yaml` passes the optional `PULSEOPS_ALERT_WEBHOOK_URL` through to the API and worker
+  (#40).
+
+### Security
+
+- `PULSEOPS_ALERT_WEBHOOK_URL` is a secret: it must be an absolute `http`/`https` URL with a host
+  and no userinfo, a bad value is rejected at startup (exit 78) without echoing it, and it is
+  never logged (#40).
+- The dashboard keeps the API token in `sessionStorage` by default. `localStorage` is used only
+  when the operator ticks **Remember token on this device**, and only for the token (#40).
 
 ## [0.1.0] - 2026-12-14
 
@@ -81,5 +107,6 @@ an HTTP API, a CLI and a background worker.
   Dependabot updates for base and service images, and a release workflow that publishes
   `ghcr.io/caleb-aheto/pulseops` with provenance and SBOM attestations.
 
-[Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Caleb-Aheto/pulseops/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Caleb-Aheto/pulseops/releases/tag/v0.1.0
