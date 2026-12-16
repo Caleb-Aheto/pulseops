@@ -7,7 +7,9 @@ between polls, so log rotation on Windows is not blocked by an open handle.
 
 Each poll that finds new complete lines hands exactly those bytes to
 :meth:`AuditService.run_audit`, which persists an ordinary ``AuditReport``. A failed batch is
-logged and dropped, never retried, and the watcher keeps going.
+logged and dropped, never retried, and the watcher keeps going. A completed report whose
+``max_severity`` is ``warning`` or ``critical`` is also handed to the ``AlertNotifier``
+(§8.6), which never blocks the watcher.
 """
 
 import asyncio
@@ -27,6 +29,7 @@ from pulseops.core.errors import AuditRejectedError, ConfigurationError, PulseOp
 from pulseops.core.logging import log_event
 from pulseops.domain.enums import LogFormat
 from pulseops.schemas.audits import AuditReportRead
+from pulseops.services.alerts import AlertMonitor, AlertNotifier, NullNotifier, audit_alert
 from pulseops.services.audits import CHUNK_BYTES, AuditService
 from pulseops.services.monitors import MonitorService
 
@@ -57,11 +60,20 @@ class WatchSpec:
 
 @dataclass(frozen=True, slots=True)
 class WatchTarget:
-    """A file to watch, with its monitor resolved to an id."""
+    """A file to watch, with its monitor resolved to an id (plus its name and URL for alerts)."""
 
     path: Path
     fmt: LogFormat
     monitor_id: uuid.UUID | None = None
+    monitor_name: str | None = None
+    monitor_url: str | None = None
+
+    @property
+    def alert_monitor(self) -> AlertMonitor | None:
+        """The monitor as alerts show it, as resolved when the watch started."""
+        if self.monitor_id is None or self.monitor_name is None or self.monitor_url is None:
+            return None
+        return AlertMonitor(self.monitor_id, self.monitor_name, self.monitor_url)
 
 
 def _invalid_entry(position: int, reason: str) -> ConfigurationError:
@@ -112,10 +124,11 @@ async def resolve_watch_targets(
     """Resolve each spec's monitor name to its id; an unknown name raises ``NotFoundError``."""
     targets: list[WatchTarget] = []
     for spec in specs:
-        monitor_id = None
-        if spec.monitor is not None:
-            monitor_id = (await monitors.get_by_name(spec.monitor)).id
-        targets.append(WatchTarget(spec.path, spec.fmt, monitor_id))
+        if spec.monitor is None:
+            targets.append(WatchTarget(spec.path, spec.fmt))
+            continue
+        monitor = await monitors.get_by_name(spec.monitor)
+        targets.append(WatchTarget(spec.path, spec.fmt, monitor.id, monitor.name, monitor.url))
     return targets
 
 
@@ -260,12 +273,14 @@ class LogWatcher:
         *,
         max_bytes: int,
         sleep: Sleep = asyncio.sleep,
+        notifier: AlertNotifier | None = None,
     ) -> None:
         self.target = target
         self.tailer = LogTailer(target.path)
         self._audits = audits
         self._max_bytes = max_bytes
         self._sleep = sleep
+        self._notifier: AlertNotifier = notifier if notifier is not None else NullNotifier()
 
     async def start(self, *, from_beginning: bool = False) -> None:
         """Position the tailer at the end of the file (or at byte 0) and log ``watch.started``.
@@ -294,7 +309,8 @@ class LogWatcher:
 
         Returns ``None`` when there is nothing new or the batch failed. A failure (unreadable
         file, rejected or failed audit) is logged as a warning and never raised, so the
-        watcher keeps going. ``CancelledError`` still propagates.
+        watcher keeps going. ``CancelledError`` still propagates. A completed report with
+        ``max_severity`` ``warning`` or ``critical`` is handed to the notifier (§8.6).
         """
         path = str(self.target.path)
         try:
@@ -348,6 +364,9 @@ class LogWatcher:
             lines_total=report.lines_total,
             max_severity=report.max_severity.value,
         )
+        alert = audit_alert(report, self.target.alert_monitor)
+        if alert is not None:
+            self._notifier.notify(alert)
         return report
 
     async def run(

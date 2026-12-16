@@ -21,9 +21,10 @@ from pulseops.audit.engine import MAX_LINE_BYTES
 from pulseops.core.config import Settings
 from pulseops.core.errors import ConfigurationError, NotFoundError
 from pulseops.db.models import AuditReport
-from pulseops.domain.enums import AuditStatus, LogFormat
+from pulseops.domain.enums import AlertEvent, AuditStatus, LogFormat, Severity
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.schemas.monitors import MonitorCreate
+from pulseops.services.alerts import Alert, AlertMonitor
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import (
     MAX_PENDING_BYTES,
@@ -193,7 +194,13 @@ async def test_resolve_watch_targets_maps_monitor_names_to_ids(
 
     assert targets == [
         WatchTarget(Path("/a.log"), LogFormat.JSONL, None),
-        WatchTarget(Path("/b.log"), LogFormat.NGINX_COMBINED, monitor.id),
+        WatchTarget(
+            Path("/b.log"),
+            LogFormat.NGINX_COMBINED,
+            monitor.id,
+            "edge",
+            "https://edge.example.test/health",
+        ),
     ]
 
 
@@ -720,3 +727,115 @@ async def test_run_without_a_callback_still_audits(
     await watcher.run(stop)
 
     assert await _report_count(session_factory) == 1
+
+
+# --- alerts (§8.6) ---------------------------------------------------------------------------
+
+
+class RecordingNotifier:
+    """An ``AlertNotifier`` that keeps every alert it is handed."""
+
+    def __init__(self) -> None:
+        self.alerts: list[Alert] = []
+
+    def notify(self, alert: Alert) -> None:
+        self.alerts.append(alert)
+
+
+def _alerting_watcher(
+    audits: AuditService, target: WatchTarget, notifier: RecordingNotifier
+) -> LogWatcher:
+    return LogWatcher(audits, target, max_bytes=MAX_BYTES, notifier=notifier)
+
+
+def _sensitive_paths(count: int) -> bytes:
+    """``count`` JSONL requests for ``/.env``: AUD004 fires (warning)."""
+    return b"".join(
+        json.dumps({"ts": f"2026-12-01T10:00:{i:02d}Z", "status": 404, "path": "/.env"}).encode()
+        + b"\n"
+        for i in range(count)
+    )
+
+
+async def test_warning_batch_alerts_with_the_report(audits: AuditService, log_file: Path):
+    notifier = RecordingNotifier()
+    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), notifier)
+    await watcher.start()
+    _append(log_file, _sensitive_paths(3))
+
+    report = await watcher.poll_once()
+
+    assert report is not None
+    assert report.max_severity is Severity.WARNING
+    [alert] = notifier.alerts
+    assert alert.event is AlertEvent.AUDIT_FINDINGS
+    assert alert.severity is Severity.WARNING
+    assert alert.audit_report == report
+    assert alert.monitor is None
+    assert "AUD004" in alert.summary
+
+
+async def test_critical_batch_alerts_with_the_watched_monitor(
+    audits: AuditService, log_file: Path, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    monitor = await MonitorService(session_factory, frozen_clock).create(
+        MonitorCreate(name="edge", url="https://edge.example.test/health")
+    )
+    notifier = RecordingNotifier()
+    target = WatchTarget(log_file, LogFormat.JSONL, monitor.id, monitor.name, monitor.url)
+    watcher = _alerting_watcher(audits, target, notifier)
+    await watcher.start()
+    _append(log_file, _jsonl(*[500] * 20))  # AUD002 error burst: critical
+
+    report = await watcher.poll_once()
+
+    assert report is not None
+    assert report.max_severity is Severity.CRITICAL
+    [alert] = notifier.alerts
+    assert alert.severity is Severity.CRITICAL
+    assert alert.monitor == AlertMonitor(monitor.id, "edge", "https://edge.example.test/health")
+
+
+@pytest.mark.parametrize(
+    ("lines", "severity"),
+    [
+        (_jsonl(200, 201, 204), Severity.NONE),
+        # 1 rejected line in 100: AUD007 parse quality (info).
+        (_jsonl(*[200] * 50) + _jsonl(*[200] * 49, minute=1) + b"garbage\n", Severity.INFO),
+    ],
+)
+async def test_clean_and_info_batches_do_not_alert(
+    audits: AuditService, log_file: Path, lines: bytes, severity: Severity
+):
+    notifier = RecordingNotifier()
+    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), notifier)
+    await watcher.start()
+    _append(log_file, lines)
+
+    report = await watcher.poll_once()
+
+    assert report is not None
+    assert report.max_severity is severity
+    assert notifier.alerts == []
+
+
+async def test_rejected_and_empty_batches_do_not_alert(audits: AuditService, log_file: Path):
+    notifier = RecordingNotifier()
+    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), notifier)
+    await watcher.start()
+
+    assert await watcher.poll_once() is None
+    _append(log_file, b"garbage\n" * 5)
+    assert await watcher.poll_once() is None
+
+    assert notifier.alerts == []
+
+
+def test_alert_monitor_needs_the_resolved_name_and_url(tmp_path: Path):
+    monitor_id = uuid.uuid4()
+
+    assert WatchTarget(tmp_path, LogFormat.JSONL).alert_monitor is None
+    assert WatchTarget(tmp_path, LogFormat.JSONL, monitor_id).alert_monitor is None
+    assert WatchTarget(
+        tmp_path, LogFormat.JSONL, monitor_id, "edge", "https://e.test/"
+    ).alert_monitor == AlertMonitor(monitor_id, "edge", "https://e.test/")

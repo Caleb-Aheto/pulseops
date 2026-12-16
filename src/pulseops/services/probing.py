@@ -9,6 +9,10 @@ new status and streaks, so I3 holds at every commit (§6.4).
 
 Manual probes are observational (ADR-5): they are persisted with ``trigger=manual`` and never
 move streaks, status or incidents. They are rate limited per monitor (§8.4).
+
+When a scheduled probe opens, reopens or resolves an incident, the alert is built inside the
+transaction but handed to the ``AlertNotifier`` only after the commit (§8.6): a webhook can
+neither see uncommitted state nor delay or roll back the transaction.
 """
 
 import logging
@@ -32,9 +36,18 @@ from pulseops.probes.result import ProbeResult, ProbeSpec
 from pulseops.repositories.incidents import IncidentRepository
 from pulseops.repositories.monitors import MonitorRepository
 from pulseops.repositories.probe_runs import ProbeRunRepository
+from pulseops.schemas.incidents import IncidentRead
 from pulseops.schemas.monitors import MonitorRead
 from pulseops.schemas.probes import ProbeRunRead
-from pulseops.services.incidents import IncidentService, log_applied
+from pulseops.services.alerts import (
+    ALERTING_ACTIONS,
+    Alert,
+    AlertMonitor,
+    AlertNotifier,
+    NullNotifier,
+    incident_alert,
+)
+from pulseops.services.incidents import AppliedDecision, IncidentService, log_applied
 from pulseops.services.unit_of_work import unit_of_work
 
 logger = logging.getLogger(__name__)
@@ -90,6 +103,23 @@ def _write_runtime_state(monitor: Monitor, decision: Decision, now: datetime) ->
     monitor.last_probe_at = now
 
 
+async def _incident_alert(
+    session: AsyncSession, monitor: Monitor, applied: AppliedDecision, now: datetime
+) -> Alert | None:
+    """The alert for ``applied`` (OPEN, REOPEN or RESOLVE only), read inside the transaction."""
+    if applied.decision.action not in ALERTING_ACTIONS or applied.incident_id is None:
+        return None
+    incident = await IncidentRepository(session).get(applied.incident_id)
+    if incident is None:
+        return None
+    return incident_alert(
+        applied.decision.action,
+        AlertMonitor(monitor.id, monitor.name, monitor.url),
+        IncidentRead.model_validate(incident),
+        now,
+    )
+
+
 def _log_completed(run: ProbeRunRead) -> None:
     log_event(
         logger,
@@ -112,12 +142,15 @@ class ProbeService:
         prober: HttpProber,
         clock: Clock,
         settings: Settings,
+        *,
+        notifier: AlertNotifier | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._prober = prober
         self._clock = clock
         self._settings = settings
         self._incidents = IncidentService(session_factory, clock)
+        self._notifier: AlertNotifier = notifier if notifier is not None else NullNotifier()
 
     async def run_scheduled(self, monitor_id: uuid.UUID) -> ProbeRunRead:
         """Probe the monitor and apply the outcome to its streaks, status and incidents (§8)."""
@@ -146,8 +179,12 @@ class ProbeService:
             )
             _write_runtime_state(monitor, applied.decision, now)
             read = ProbeRunRead.model_validate(run)
+            alert = await _incident_alert(session, monitor, applied, now)
+        # Committed: only now may the outside world hear about it (§8.6).
         _log_completed(read)
         log_applied(applied, monitor_id)
+        if alert is not None:
+            self._notifier.notify(alert)
         return read
 
     async def run_manual(self, monitor_id: uuid.UUID, *, force: bool = False) -> ProbeRunRead:
@@ -211,12 +248,16 @@ class ProbeService:
 
 @asynccontextmanager
 async def open_probe_service(
-    session_factory: async_sessionmaker[AsyncSession], settings: Settings, clock: Clock
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    clock: Clock,
+    *,
+    notifier: AlertNotifier | None = None,
 ) -> AsyncIterator[ProbeService]:
     """Yield a ``ProbeService`` backed by the shared probe HTTP clients; close them afterwards.
 
     The CLI and the worker build the service here because they may not import ``probes``
-    (§4).
+    (§4). ``notifier`` receives the incident alerts of scheduled probes (§8.6).
     """
     async with ProbeHttpClients(settings) as clients:
         prober = HttpProber(
@@ -225,4 +266,4 @@ async def open_probe_service(
             settings=settings,
             clock=clock,
         )
-        yield ProbeService(session_factory, prober, clock, settings)
+        yield ProbeService(session_factory, prober, clock, settings, notifier=notifier)
