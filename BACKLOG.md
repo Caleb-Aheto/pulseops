@@ -724,6 +724,39 @@ email, signed payloads, alerts for uploaded audits, monitor editing from the das
 
 ---
 
+### #46: Dashboard precision telemetry aesthetic, theme switcher and header cleanup
+
+**Labels:** `enhancement` `area:api` `accessibility`
+**Depends on:** #44
+**Branch:** `feat/46-precision-telemetry-ui`
+**Refs:** ARCHITECTURE §10.2, §15, §16.
+
+**Scope**
+- Restyle `api/static/dashboard.html` as a precision console: 3–6 px radii and 1 px hairlines
+  instead of pills; flat KPI cells with uppercase monospace labels, 6 px square indicators and
+  no glows, rings or meter bars; monochrome primary actions; colour for telemetry state only.
+- Technical section headers (`MONITORS · 1 TOTAL · 24H`, `INCIDENTS · 0 OPEN`).
+- Header **Dark / Light** toggle: OS default, the choice kept in `localStorage["pulseops.theme"]`.
+- Compact icon+label **Refresh** that spins while loading, segmented window bar, `Auto 10s`.
+- Fix the placeholder square drawn under an empty table: one full-width line of text instead.
+
+**Out of scope:** new API routes or schemas, layout restructuring, new dependencies.
+
+**Acceptance criteria**
+- [ ] No new dependency; one nonce-tagged `<script>` and `<style>`; no external resource, `url(`
+      or `style=` attribute; CSP and XSS rules unchanged.
+- [ ] No `999px` radius; radii 3–6 px; no radial glows, pulsing rings or KPI meters.
+- [ ] Monochrome primary buttons and switch in both themes; no indigo accent.
+- [ ] `MONITORS · N TOTAL · WINDOW` and `INCIDENTS · N OPEN` headers.
+- [ ] Theme toggle switches `data-theme` at once, defaults to the OS, persists under
+      `pulseops.theme`; `localStorage` holds only the opted-in token and the theme.
+- [ ] Refresh icon spins while a fetch is in flight; `Auto 10s` switch; segmented window bar.
+- [ ] Empty tables show one full-width line (`No incidents recorded`).
+- [ ] Checked in headless Chromium, both themes, 1366 and 1440 px, zero CSP violations.
+- [ ] ARCHITECTURE §10.2 / §15 / §16, README and CHANGELOG updated.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
 - Notifications beyond the #40 webhook: email, several targets, per-monitor routing and alert
