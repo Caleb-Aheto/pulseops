@@ -99,3 +99,11 @@ class AlertDeliveryStatus(enum.StrEnum):
 
     DELIVERED = "delivered"  # the webhook answered 2xx
     FAILED = "failed"  # attempts exhausted, a non-retryable answer, or abandoned at shutdown
+
+
+class SystemStatus(enum.StrEnum):
+    """Overall state on the public status page (ARCHITECTURE §10.3); never persisted."""
+
+    OPERATIONAL = "operational"  # no listed monitor is down
+    DEGRADED = "degraded"  # some listed monitors are down, at least one is up
+    MAJOR_OUTAGE = "major_outage"  # at least one listed monitor is down and none is up

@@ -54,6 +54,18 @@ class MonitorRepository:
         )
         return [(monitor_id, interval) for monitor_id, interval in result]
 
+    async def enabled_statuses(self) -> list[tuple[uuid.UUID, str, MonitorStatus]]:
+        """Return ``(id, name, status)`` for every enabled monitor, ordered by name.
+
+        Only these three columns are read: the public status page (§10.3) never loads a URL.
+        """
+        result = await self._session.execute(
+            select(Monitor.id, Monitor.name, Monitor.status)
+            .where(Monitor.enabled.is_(True))
+            .order_by(Monitor.name)
+        )
+        return [(monitor_id, name, status) for monitor_id, name, status in result]
+
     async def get_by_name(self, name: str) -> Monitor | None:
         """Return the monitor called ``name``, or ``None``."""
         result = await self._session.execute(select(Monitor).where(Monitor.name == name))

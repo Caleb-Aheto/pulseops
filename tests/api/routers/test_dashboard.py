@@ -141,7 +141,8 @@ async def test_dashboard_returns_the_html_shell(client: httpx.AsyncClient):
     assert response.text.startswith("<!DOCTYPE html>")
     parsed = inspect(response.text)
     assert set(REQUIRED_IDS) <= parsed.ids, sorted(set(REQUIRED_IDS) - parsed.ids)
-    assert f"v{__version__} dashboard" in response.text
+    # #52: the header carries the wordmark only; the version subtitle is gone.
+    assert f"v{__version__} dashboard" not in response.text
     assert "__PULSEOPS_VERSION__" not in response.text
     assert "__CSP_NONCE__" not in response.text
 
@@ -222,7 +223,12 @@ async def test_each_response_gets_a_fresh_nonce_on_every_script_and_style(
 def test_the_page_loads_no_external_resource(page: PageInspector):
     for tag, attrs in page.tags:
         assert "src" not in attrs, (tag, attrs)
-        assert tag != "link" or attrs == {"rel": "icon", "href": "data:,"}, attrs
+        # #52: the one <link> is the same-origin SVG favicon (img-src 'self').
+        assert tag != "link" or attrs == {
+            "rel": "icon",
+            "type": "image/svg+xml",
+            "href": "favicon.svg",
+        }, attrs
         assert tag not in {"iframe", "object", "embed", "base"}
         assert not (attrs.get("href") or "").startswith(("http:", "https:", "//")), attrs
     rendered = dashboard.render_dashboard("n")
@@ -977,3 +983,104 @@ def test_the_last_audit_caption_is_a_relative_age_with_the_source_in_its_tooltip
         "`${latest.source_name} · ${formatTime(latest.created_at)}`;"
     ) in script
     assert 'setCard("card-audit", "\u2013", "no reports yet", "neutral");' in script  # en dash
+
+
+# --- #52: favicon, header and typography polish, responsive layout ----------------------------
+
+
+def test_the_tab_title_is_concise_and_the_favicon_is_the_svg_mark(page: PageInspector):
+    rendered = dashboard.render_dashboard("n")
+
+    assert "<title>PulseOps</title>" in rendered
+    links = [attrs for tag, attrs in page.tags if tag == "link"]
+    assert links == [{"rel": "icon", "type": "image/svg+xml", "href": "favicon.svg"}]
+    assert 'href="data:,"' not in rendered
+
+
+def test_the_header_wordmark_is_larger_and_bold_without_a_version_subtitle(page: PageInspector):
+    css = stylesheet()
+    rendered = dashboard.render_dashboard("n")
+
+    assert '<h1 class="brand">PulseOps</h1>' in rendered
+    assert "<small>" not in rendered
+    assert ".brand small" not in css
+    assert "__PULSEOPS_VERSION__" not in dashboard.TEMPLATE
+    assert not hasattr(dashboard, "VERSION_PLACEHOLDER")
+    brand = css.split(".brand {", 1)[1].split("}", 1)[0]
+    assert "font-size: 19px; font-weight: 700;" in brand
+    assert "letter-spacing: -0.02em;" in brand
+
+
+def test_the_header_links_the_status_page_in_a_new_tab(page: PageInspector):
+    [link] = [attrs for tag, attrs in page.tags if attrs.get("id") == "status-link"]
+
+    assert link["href"] == "status"  # relative: works behind a path prefix, like the API calls
+    assert link["target"] == "_blank"
+    assert link["rel"] == "noopener noreferrer"
+    rendered = dashboard.render_dashboard("n")
+    assert rendered.index('id="status-link"') < rendered.index('id="theme-toggle"')
+    assert ".header-link {" in stylesheet()
+
+
+@pytest.mark.parametrize(
+    ("selector", "weight"),
+    [
+        ("section.panel h2 {", "font: 700 12px/1 var(--mono);"),
+        (".card .label {", "font: 600 10.5px/1 var(--mono);"),
+        (".card .value {", "font: 600 26px/1 var(--mono);"),
+        ("\nth {", "font: 600 10.5px/1 var(--mono);"),
+        (".segmented button {", "font: 600 11.5px/1 var(--mono);"),
+        (".toolbar-label {", "font: 600 10.5px/1 var(--mono);"),
+        (".filters button {", "font-weight: 600;"),
+        (".m-name {", "font-size: 13.5px; font-weight: 600;"),
+    ],
+)
+def test_headings_labels_and_controls_get_stronger_weights(selector: str, weight: str):
+    rule = stylesheet().split(selector, 1)[1].split("}", 1)[0]
+
+    assert weight in rule, selector
+
+
+def test_labels_and_headers_use_the_secondary_ink_for_clearer_contrast():
+    css = stylesheet()
+
+    for selector in (".card .label {", "\nth {", ".segmented button {", ".toolbar-label {"):
+        rule = css.split(selector, 1)[1].split("}", 1)[0]
+        assert "color: var(--ink-2);" in rule, selector
+
+
+def test_the_kpi_strip_reflows_at_the_tablet_and_phone_breakpoints():
+    css = stylesheet()
+    tablet = css.split("@media (max-width: 1100px) {", 1)[1].split("\n}\n", 1)[0]
+    # The last 560px block (the first one only narrows the add-monitor form).
+    phone = css.rsplit("@media (max-width: 560px) {\n", 1)[1].split("\n}", 1)[0]
+
+    assert ".cards { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr));" in css
+    assert ".cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }" in tablet
+    # Readiness spans two cells, so 7 cards fill 4 + 4 on tablets and 2 + 2 + 2 + 2 on phones.
+    assert "#card-readiness { grid-column: span 2; }" in tablet
+    assert ".cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }" in phone
+
+
+def test_tables_stack_into_labelled_rows_at_768px(page: PageInspector):
+    css = stylesheet()
+    rendered = dashboard.render_dashboard("n")
+    phone = css.split("@media (max-width: 768px) {", 1)[1].split("\n}\n", 1)[0]
+
+    for table in ("monitors", "incidents", "alerts", "audits"):
+        assert f'<div class="table-wrap stack">\n      <table id="{table}-table">' in rendered
+        assert f'labelCells($("{table}-table"));' in page.script
+    assert ".stack > table > thead {" in phone
+    assert "content: attr(data-label);" in phone
+    # The card title is the monitor name; actions wrap as full-size buttons.
+    assert ".stack > table > tbody > tr > td.monitor { order: -1;" in phone
+    assert "td.actions { display: flex; flex-wrap: wrap;" in phone
+    # Labels are copied from the static header text into an attribute, never as markup.
+    label = page.script.split("function labelCells(table) {", 1)[1].split("\n  }\n", 1)[0]
+    assert "cell.dataset.label = labels[index];" in label
+    assert "if (row.cells.length !== labels.length) continue;" in label
+    # The drawer's own runs table scrolls inside its card instead of wrapping mid-word.
+    assert (
+        ".drawer .table-wrap td:not(.error), .drawer .table-wrap th { white-space: nowrap; }"
+        in phone
+    )

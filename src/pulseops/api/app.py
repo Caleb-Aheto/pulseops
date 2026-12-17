@@ -11,10 +11,20 @@ from typing import Final
 from fastapi import Depends, FastAPI
 
 from pulseops import __version__
-from pulseops.api.deps import require_token
+from pulseops.api.deps import require_public_status, require_token
 from pulseops.api.errors import register_error_handlers
 from pulseops.api.middleware import RequestIdMiddleware
-from pulseops.api.routers import alerts, audits, dashboard, health, incidents, monitors
+from pulseops.api.routers import (
+    alerts,
+    audits,
+    dashboard,
+    favicon,
+    health,
+    incidents,
+    monitors,
+    public,
+    status_page,
+)
 from pulseops.core.clock import Clock, SystemClock
 from pulseops.core.config import Settings, get_settings
 from pulseops.core.logging import configure_logging
@@ -41,6 +51,11 @@ OPENAPI_TAGS: Final = [
         "name": "dashboard",
         "description": "The built-in web dashboard page. Unauthenticated: it holds no data and "
         "calls /api/v1 with the bearer token entered in the browser.",
+    },
+    {
+        "name": "status",
+        "description": "The public, read-only status page and its anonymous data: monitor names, "
+        "states, uptime and open incidents only. Off with PULSEOPS_PUBLIC_STATUS_ENABLED=false.",
     },
 ]
 
@@ -78,6 +93,12 @@ def create_app(settings: Settings, *, clock: Clock | None = None) -> FastAPI:
     register_error_handlers(app)
     app.include_router(health.router)
     app.include_router(dashboard.router)
+    app.include_router(favicon.router)
+    # Public status (§10.3, ADR-14): no bearer token, but switchable off. `/api/v1/public/*`
+    # is the only part of `/api/v1` without `require_token`.
+    public_only = [Depends(require_public_status)]
+    app.include_router(status_page.router, dependencies=public_only)
+    app.include_router(public.router, prefix=API_PREFIX, dependencies=public_only)
     for router in (monitors.router, incidents.router, audits.router, alerts.router):
         app.include_router(router, prefix=API_PREFIX, dependencies=[Depends(require_token)])
     return app

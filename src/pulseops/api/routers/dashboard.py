@@ -6,7 +6,6 @@ routes from the browser with the operator's bearer token, so the route itself is
 ``/healthz`` and ``/docs`` while ``/api/v1/*`` keeps its auth.
 """
 
-import html
 import secrets
 from importlib.resources import files
 from typing import Final
@@ -14,27 +13,24 @@ from typing import Final
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
-from pulseops import __version__
-
 router = APIRouter(tags=["dashboard"])
 
 DASHBOARD_PATH: Final = "/dashboard"
 NONCE_PLACEHOLDER: Final = "__CSP_NONCE__"
-VERSION_PLACEHOLDER: Final = "__PULSEOPS_VERSION__"
 # 16 random bytes, as the CSP spec recommends for a nonce (at least 128 bits).
 NONCE_BYTES: Final = 16
 
 # Read once at import: a small packaged file, never read inside a coroutine.
 TEMPLATE: Final = (
-    files("pulseops.api")
-    .joinpath("static", "dashboard.html")
-    .read_text(encoding="utf-8")
-    .replace(VERSION_PLACEHOLDER, html.escape(__version__))
+    files("pulseops.api").joinpath("static", "dashboard.html").read_text(encoding="utf-8")
 )
 
 
 def content_security_policy(nonce: str) -> str:
-    """The page's CSP: nothing loads except its own nonce-tagged script and style (§15)."""
+    """The page's CSP: nothing loads except its own nonce-tagged script and style (§15).
+
+    Shared by ``/dashboard`` and ``/status``; ``img-src 'self'`` covers ``/favicon.svg``.
+    """
     return "; ".join(
         (
             "default-src 'none'",
@@ -50,7 +46,7 @@ def content_security_policy(nonce: str) -> str:
 
 
 def security_headers(nonce: str) -> dict[str, str]:
-    """Headers that keep the page unframed, unsniffed, uncached and free of referrers."""
+    """Headers that keep a page unframed, unsniffed, uncached and free of referrers (§10.2)."""
     return {
         "Content-Security-Policy": content_security_policy(nonce),
         "X-Content-Type-Options": "nosniff",

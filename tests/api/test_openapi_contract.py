@@ -1,4 +1,4 @@
-"""The generated OpenAPI matches the ARCHITECTURE §10 route table exactly (issues #13, #38, #50).
+"""The generated OpenAPI matches the ARCHITECTURE §10 route table exactly (#13, #38, #50, #52).
 
 The expected routes are parsed from ``ARCHITECTURE.md`` itself, so an undocumented route, a
 missing route or a drifted path fails here until the code and the document agree again.
@@ -32,8 +32,8 @@ def openapi_routes(app: FastAPI) -> set[tuple[str, str]]:
     }
 
 
-def test_the_contract_table_has_rows_1_to_21():
-    assert [row for row, _, _ in contract_rows()] == list(range(1, 22))
+def test_the_contract_table_has_rows_1_to_23():
+    assert [row for row, _, _ in contract_rows()] == list(range(1, 24))
 
 
 def test_openapi_routes_equal_the_contract_table_exactly(app: FastAPI):
@@ -43,7 +43,7 @@ def test_openapi_routes_equal_the_contract_table_exactly(app: FastAPI):
 
     assert generated - documented == set(), "routes missing from ARCHITECTURE §10"
     assert documented - generated == set(), "§10 routes the API does not serve"
-    assert len(generated) == 21
+    assert len(generated) == 23
 
 
 def test_every_operation_has_a_summary_tag_and_unique_id(app: FastAPI):
@@ -77,13 +77,34 @@ def test_the_dashboard_is_documented_as_unauthenticated_html(app: FastAPI):
     assert operation["tags"] == ["dashboard"]
     assert set(operation["responses"]["200"]["content"]) == {"text/html"}
     assert "security" not in operation
-    # ...while every /api/v1 operation still declares the bearer scheme.
+    # ...while every /api/v1 operation outside /api/v1/public/ still declares the bearer scheme
+    # (#52, ADR-14: the anonymous status data is the only exception).
     api_operations = [
         operation
         for path, path_item in paths.items()
-        if path.startswith("/api/v1/")
+        if path.startswith("/api/v1/") and not path.startswith("/api/v1/public/")
         for method, operation in path_item.items()
         if method in HTTP_METHODS
     ]
     assert api_operations
     assert all(operation.get("security") == [{"HTTPBearer": []}] for operation in api_operations)
+
+
+def test_the_public_status_routes_are_the_only_anonymous_api_operations(app: FastAPI):
+    paths = app.openapi()["paths"]
+    anonymous = {
+        (method.upper(), path)
+        for path, path_item in paths.items()
+        if path.startswith("/api/v1/")
+        for method, operation in path_item.items()
+        if method in HTTP_METHODS and "security" not in operation
+    }
+
+    assert anonymous == {("GET", "/api/v1/public/status")}
+    page = paths["/status"]["get"]
+    assert page["tags"] == ["status"]
+    assert set(page["responses"]["200"]["content"]) == {"text/html"}
+    assert "security" not in page
+    assert paths["/api/v1/public/status"]["get"]["tags"] == ["status"]
+    # The favicon is an asset, not part of the contract.
+    assert "/favicon.svg" not in paths

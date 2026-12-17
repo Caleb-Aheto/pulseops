@@ -110,6 +110,9 @@ class Settings(BaseSettings):
     # Where incident and live-audit alerts are POSTed; empty disables alerts (§8.6). A secret:
     # chat webhook URLs carry their token in the path.
     alert_webhook_url: SecretStr = SecretStr("")
+    # Serve the anonymous status page and its data (`/status`, `/api/v1/public/status`; §10.3).
+    # `false` turns both into `404 status_page_not_found`.
+    public_status_enabled: bool = True
 
     @model_validator(mode="before")
     @classmethod
