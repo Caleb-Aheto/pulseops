@@ -15,9 +15,12 @@ from pulseops.core.errors import DatabaseUnavailableError
 from pulseops.db import migrate
 from pulseops.db.engine import create_engine
 
-CORE_TABLES = frozenset({"monitors", "probe_runs", "incidents", "audit_reports"})
+CORE_TABLES = frozenset(
+    {"monitors", "probe_runs", "incidents", "audit_reports", "alert_deliveries"}
+)
 BASELINE = "88c679eb5481"
 TLS_EXPIRY = "ec4f3bb1b9e7"  # #48: monitors.tls_expires_at and monitors.tls_alert_level
+ALERT_DELIVERIES = "575d9f726d17"  # #50: the alert_deliveries table
 
 
 async def _table_names(engine: AsyncEngine) -> set[str]:
@@ -32,12 +35,14 @@ def test_packaged_scripts_are_one_linear_chain_from_the_core_tables_baseline():
     # Newest first.
     revisions = list(scripts.walk_revisions())
 
-    assert [revision.revision for revision in revisions] == [TLS_EXPIRY, BASELINE]
+    assert [revision.revision for revision in revisions] == [ALERT_DELIVERIES, TLS_EXPIRY, BASELINE]
     assert revisions[-1].down_revision is None
     assert revisions[-1].doc == "create core tables"
-    assert revisions[0].down_revision == BASELINE
-    assert revisions[0].doc.startswith("add monitor tls expiry columns")
-    assert migrate.head_revision() == TLS_EXPIRY
+    assert revisions[1].down_revision == BASELINE
+    assert revisions[1].doc.startswith("add monitor tls expiry columns")
+    assert revisions[0].down_revision == TLS_EXPIRY
+    assert revisions[0].doc.startswith("create alert deliveries table")
+    assert migrate.head_revision() == ALERT_DELIVERIES
 
 
 async def _monitor_columns(engine: AsyncEngine) -> dict[str, dict[str, object]]:
@@ -102,7 +107,7 @@ async def test_tls_expiry_revision_downgrades_to_the_baseline_and_back(
     assert await migrate.current_revision(empty_engine) == BASELINE
     assert {"tls_expires_at", "tls_alert_level"}.isdisjoint(await _monitor_columns(empty_engine))
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == TLS_EXPIRY
+    assert await migrate.current_revision(empty_engine) == ALERT_DELIVERIES
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -158,3 +163,82 @@ async def test_current_revision_reports_an_unreachable_database_as_unavailable(
 ):
     with pytest.raises(DatabaseUnavailableError):
         await migrate.current_revision(unreachable_engine)
+
+
+# --- #50: alert_deliveries ---------------------------------------------------------------------
+
+_DELIVERY_INSERT = (
+    "INSERT INTO alert_deliveries (id, event_type, severity, title, monitor_id, monitor_name,"
+    " status, attempts, http_status, error_summary, created_at, completed_at)"
+    " VALUES ('fedcba9876543210fedcba9876543210', :event_type, 'critical', 'legacy is down',"
+    " '0123456789abcdef0123456789abcdef', 'legacy', :status, :attempts, 503,"
+    " 'HTTP 503 Service Unavailable', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+)
+
+
+async def _insert_delivery(
+    engine: AsyncEngine,
+    *,
+    event_type: str = "incident.opened",
+    status: str = "failed",
+    attempts: int = 3,
+) -> None:
+    async with engine.begin() as connection:
+        await connection.execute(
+            text(_DELIVERY_INSERT),
+            {"event_type": event_type, "status": status, "attempts": attempts},
+        )
+
+
+async def test_alert_deliveries_revision_creates_the_table_and_downgrades_cleanly(
+    empty_engine: AsyncEngine,
+):
+    await migrate.upgrade(empty_engine, TLS_EXPIRY)
+    assert "alert_deliveries" not in await _table_names(empty_engine)
+
+    await migrate.upgrade(empty_engine, ALERT_DELIVERIES)
+    assert "alert_deliveries" in await _table_names(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+    await _insert_delivery(empty_engine)
+
+    await migrate.run_command(empty_engine, lambda config: command.downgrade(config, TLS_EXPIRY))
+    assert "alert_deliveries" not in await _table_names(empty_engine)
+    assert await migrate.current_revision(empty_engine) == TLS_EXPIRY
+    await migrate.upgrade(empty_engine)
+    assert await migrate.current_revision(empty_engine) == ALERT_DELIVERIES
+    await migrate.run_command(empty_engine, command.check)
+
+
+async def test_deleting_a_monitor_keeps_its_deliveries_with_a_null_id_and_the_name(
+    empty_engine: AsyncEngine,
+):
+    await migrate.upgrade(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+    await _insert_delivery(empty_engine)
+
+    async with empty_engine.begin() as connection:
+        await connection.execute(text("DELETE FROM monitors"))
+    async with empty_engine.connect() as connection:
+        row = (
+            await connection.execute(text("SELECT monitor_id, monitor_name FROM alert_deliveries"))
+        ).one()
+
+    assert tuple(row) == (None, "legacy")
+
+
+@pytest.mark.parametrize(
+    ("values", "constraint"),
+    [
+        ({"event_type": "incident.paged"}, "ck_alert_deliveries_alert_event"),
+        ({"status": "pending"}, "ck_alert_deliveries_alert_delivery_status"),
+        ({"attempts": 0}, "ck_alert_deliveries_attempts_positive"),
+    ],
+)
+async def test_alert_deliveries_check_constraints_reject_invalid_rows(
+    empty_engine: AsyncEngine, values: dict[str, object], constraint: str
+):
+    await migrate.upgrade(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+
+    with pytest.raises(IntegrityError, match=constraint):
+        await _insert_delivery(empty_engine, **values)  # type: ignore[arg-type]  # mixed test values

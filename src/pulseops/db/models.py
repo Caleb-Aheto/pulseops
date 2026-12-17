@@ -10,6 +10,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pulseops.core.clock import utcnow
 from pulseops.db.base import Base, JSONType, TimestampMixin, str_enum
 from pulseops.domain.enums import (
+    AlertDeliveryStatus,
+    AlertEvent,
     AuditStatus,
     HttpMethod,
     IncidentStatus,
@@ -192,3 +194,36 @@ class AuditReport(Base):
     error_message: Mapped[str | None] = mapped_column(String(1024))
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     completed_at: Mapped[datetime | None]
+
+
+class AlertDelivery(Base):
+    """One webhook alert delivery, written once when it ends (ARCHITECTURE §8.6, ADR-13).
+
+    Never holds the webhook URL: ``error_summary`` is built from status codes and error classes
+    only, then scrubbed of the URL's parts.
+    """
+
+    __tablename__ = "alert_deliveries"
+    __table_args__ = (
+        Index(None, "created_at"),
+        Index(None, "status", "created_at"),
+        CheckConstraint("attempts >= 1", name="attempts_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    event_type: Mapped[AlertEvent] = mapped_column(str_enum(AlertEvent, "alert_event"))
+    severity: Mapped[Severity] = mapped_column(str_enum(Severity, "severity"))
+    title: Mapped[str] = mapped_column(String(256))
+    # SET NULL: deleting a monitor keeps its deliveries, still named by the snapshot below.
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitors.id", ondelete="SET NULL"), index=True
+    )
+    monitor_name: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[AlertDeliveryStatus] = mapped_column(
+        str_enum(AlertDeliveryStatus, "alert_delivery_status")
+    )
+    attempts: Mapped[int]
+    http_status: Mapped[int | None]  # the final attempt's HTTP status, if it got an answer
+    error_summary: Mapped[str | None] = mapped_column(String(512))
+    created_at: Mapped[datetime]
+    completed_at: Mapped[datetime]
