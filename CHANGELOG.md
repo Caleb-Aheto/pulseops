@@ -7,7 +7,62 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+The third release, still beta: PulseOps now tracks TLS certificate expiry, retries webhook alerts
+and keeps a delivery history, serves a public read-only status page, lets you edit monitors from
+a dashboard that now works on tablets and phones, and resumes live log watching where it left off
+after a restart. No new runtime or dev dependency.
+
+**Upgrading from 0.2.0:** three new Alembic revisions (`ec4f3bb1b9e7`, `575d9f726d17`,
+`e53e3a965238`); run `pulseops db upgrade` before starting the new API and worker. The public
+status page is **on by default** and shows monitor names; set
+`PULSEOPS_PUBLIC_STATUS_ENABLED=false` to turn it off.
+
 ### Added
+
+- **TLS certificate expiry tracking and transition alerts** (#48): every scheduled probe of an
+  `https` monitor (with TLS verification on) also reads the leaf certificate's expiry over a
+  verified, SNI-enabled handshake under the monitor's timeout, using only the standard library
+  and the HTTP prober's CA bundle. New `monitors.tls_expires_at` and `monitors.tls_alert_level` columns (`none`,
+  `warning` ≤ 14 days, `critical` ≤ 7 days, `expired`) appear in the API's monitor responses,
+  `pulseops monitor show` and `--json`. A `tls.expiry` webhook alert (with a `tls` payload
+  block: level, expiry, days left) fires once each time the level gets worse; a renewed
+  certificate resets it to `none` silently. `http://` monitors are skipped. A failed check logs
+  `tls.inspection_failed` and never changes the probe result, incidents or the stored expiry.
+  The dashboard gets a compact **TLS** column (`64d`, amber from 14 days, crimson from 7 days,
+  `exp`, `—`) and the exact UTC expiry at the top of the **Checks** drawer. No new dependency.
+  **Migration:** run `pulseops db upgrade` (revision `ec4f3bb1b9e7`); existing monitors start at
+  `none` with no known expiry.
+
+- **Reliable webhook alerts** (#50): a delivery now makes up to 3 attempts (5 s each, with 1 s
+  and 2 s of backoff) when the webhook times out, drops the connection or answers `429` or
+  `5xx`; other answers fail at once. Retries run in the background after the commit, as
+  before, and stopping the worker cuts a pending backoff short. Every finished delivery is
+  recorded in a new `alert_deliveries` table (event, severity, title, monitor, status,
+  attempts, final HTTP status and an error summary that never contains the webhook URL),
+  pruned after `PULSEOPS_RETENTION_DAYS`. New routes `GET /api/v1/alerts/deliveries` and
+  `POST /api/v1/alerts/test` (a harmless `alert.test` through the same retry path; `409
+  webhook_not_configured` without a webhook), new CLI commands `pulseops alert test` (exit 10
+  when the delivery fails) and `pulseops alert deliveries [--status] [--limit 25] [--json]`,
+  and an **Alerts** panel on the dashboard with a **Test alert** button. New log events
+  `alert.retrying`, `alert.record_failed` and `alert.test_sent`; `alert.sent` and
+  `alert.failed` now carry `attempts`. No new dependency. **Migration:** run
+  `pulseops db upgrade` (revision `575d9f726d17`).
+
+- **Public status page** (#52): `GET /status` is a read-only page anyone can open, even with
+  `PULSEOPS_API_TOKEN` set: an overall banner (`All systems operational`, `Degraded service`,
+  `Major outage`), every enabled monitor's status, 30-check heartbeat and 24 h / 7 d uptime,
+  and the open incidents, refreshed every 30 s, with the dashboard's design, Dark / Light
+  toggle and strict CSP. Its data, `GET /api/v1/public/status`, is the first anonymous
+  `/api/v1` route and carries names, states, uptime and times only: never URLs, keywords,
+  errors, status codes, latencies, TLS, audits, alerts or settings. Paused monitors are not
+  listed. New setting `PULSEOPS_PUBLIC_STATUS_ENABLED` (default `true`; `false` makes both
+  routes `404 status_page_not_found`). **Monitor names become public on upgrade** unless you
+  turn it off. No new dependency, no migration.
+
+- **Favicon** (#52): `GET /favicon.svg`, the PulseOps pulse mark, now shows in the browser tab
+  of the dashboard and the status page.
 
 - **Edit monitors from the dashboard** (#54): every monitor row, and every stacked card on
   phones, has an **Edit** button next to **Pause / Resume**. It opens the monitor modal
@@ -27,69 +82,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `watch.offset_save_failed`. `pulseops audit watch` is unchanged. No new dependency.
   **Migration:** run `pulseops db upgrade` (revision `e53e3a965238`).
 
-- **Public status page** (#52): `GET /status` is a read-only page anyone can open, even with
-  `PULSEOPS_API_TOKEN` set: an overall banner (`All systems operational`, `Degraded service`,
-  `Major outage`), every enabled monitor's status, 30-check heartbeat and 24 h / 7 d uptime,
-  and the open incidents, refreshed every 30 s, with the dashboard's design, Dark / Light
-  toggle and strict CSP. Its data, `GET /api/v1/public/status`, is the first anonymous
-  `/api/v1` route and carries names, states, uptime and times only: never URLs, keywords,
-  errors, status codes, latencies, TLS, audits, alerts or settings. Paused monitors are not
-  listed. New setting `PULSEOPS_PUBLIC_STATUS_ENABLED` (default `true`; `false` makes both
-  routes `404 status_page_not_found`). **Monitor names become public on upgrade** unless you
-  turn it off. No new dependency, no migration.
-
-- **Favicon** (#52): `GET /favicon.svg`, the PulseOps pulse mark, now shows in the browser tab
-  of the dashboard and the status page.
-
-- **Reliable webhook alerts** (#50): a delivery now makes up to 3 attempts (5 s each, with 1 s
-  and 2 s of backoff) when the webhook times out, drops the connection or answers `429` or
-  `5xx`; other answers fail at once. Retries run in the background after the commit, as
-  before, and stopping the worker cuts a pending backoff short. Every finished delivery is
-  recorded in a new `alert_deliveries` table (event, severity, title, monitor, status,
-  attempts, final HTTP status and an error summary that never contains the webhook URL),
-  pruned after `PULSEOPS_RETENTION_DAYS`. New routes `GET /api/v1/alerts/deliveries` and
-  `POST /api/v1/alerts/test` (a harmless `alert.test` through the same retry path; `409
-  webhook_not_configured` without a webhook), new CLI commands `pulseops alert test` (exit 10
-  when the delivery fails) and `pulseops alert deliveries [--status] [--limit 25] [--json]`,
-  and an **Alerts** panel on the dashboard with a **Test alert** button. New log events
-  `alert.retrying`, `alert.record_failed` and `alert.test_sent`; `alert.sent` and
-  `alert.failed` now carry `attempts`. No new dependency. **Migration:** run
-  `pulseops db upgrade` (revision `575d9f726d17`).
-
-- **TLS certificate expiry tracking** (#48): every scheduled probe of an `https` monitor (with
-  TLS verification on) also reads the leaf certificate's expiry over a verified, SNI-enabled
-  handshake under the monitor's timeout, using only the standard library and the HTTP prober's
-  CA bundle. New `monitors.tls_expires_at` and `monitors.tls_alert_level` columns (`none`,
-  `warning` ≤ 14 days, `critical` ≤ 7 days, `expired`) appear in the API's monitor responses,
-  `pulseops monitor show` and `--json`. A `tls.expiry` webhook alert (with a `tls` payload
-  block: level, expiry, days left) fires once each time the level gets worse; a renewed
-  certificate resets it to `none` silently. `http://` monitors are skipped. A failed check logs
-  `tls.inspection_failed` and never changes the probe result, incidents or the stored expiry.
-  The dashboard gets a compact **TLS** column (`64d`, amber from 14 days, crimson from 7 days,
-  `exp`, `—`) and the exact UTC expiry at the top of the **Checks** drawer. No new dependency.
-  **Migration:** run `pulseops db upgrade` (revision `ec4f3bb1b9e7`); existing monitors start at
-  `none` with no known expiry.
-
 ### Changed
 
-- **Dependabot and README** (#54): Dependabot no longer proposes PostgreSQL major upgrades
-  (`postgres` semver-major bumps in `compose.yaml` are ignored; 17-alpine still gets minor and
-  patch updates), since a major upgrade needs a dump/restore of the data volume. The README
-  shows the latest GitHub release instead of a hand-written status badge, lists every
-  Dependabot ecosystem, and describes the unreleased v0.3.0 work on `main`.
-
-- **Dashboard header, type and layout** (#52): the tab title is now `PulseOps`; the header
-  drops the `v0.2.0 dashboard` subtitle for a larger, bold `PulseOps` wordmark and gains a
-  **Status page** link; panel headings, KPI labels, table headers, window tabs, filters and
-  monitor names are slightly heavier and clearer in both themes. The dashboard now works on
-  tablets and phones: the KPI strip reflows to 4 columns at 1100 px and 2 on phones, and at
-  768 px every table becomes stacked, labelled rows with full-size action buttons, with no
-  sideways scrolling. Desktop layouts at 1366 and 1440 px are unchanged.
-
-- **Dashboard KPI captions** (#50): the `UP`, `DOWN` and `PAUSED` cards read `last check ok`,
-  `open incident` and `not scheduled` (the full meaning moved to their tooltips), and
-  `LAST AUDIT` shows the report's age (`5 min ago`) with its source and exact time in the tooltip,
-  so no caption is cut off mid-word at 1366 or 1440 px.
+- **Dashboard visual overhaul** (#44): `GET /dashboard` gets an obsidian/slate look (with a
+  light variant), live status beacons, skeleton loaders and bottom-right toasts instead of the
+  top banner. New: a `1h | 24h | 7d | 30d` time window for uptime and p50/p95/p99, a 30-check
+  heartbeat bar per monitor with tooltips, a response-time chart in the **Checks** drawer, an
+  **Add monitor** modal with presets, audit severity filters, colour-coded `AUD001`–`AUD007`
+  badges and a drag-and-drop upload zone. Each refresh now loads `probe-runs?limit=30` for
+  every monitor (previously only for expanded ones, with `limit=10`). Still one self-contained
+  page: no new dependency, no external asset, same CSP and XSS rules.
 
 - **Dashboard precision telemetry look** (#46): `GET /dashboard` drops pill shapes, glows and
   card meters for flat hairline panels with 3–6 px radii, uppercase monospace labels and
@@ -100,14 +102,38 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   compact **Refresh** whose icon spins while loading and an **Auto 10s** switch. Empty tables
   show one line of text instead of a placeholder box. Same CSP and XSS rules.
 
-- **Dashboard visual overhaul** (#44): `GET /dashboard` gets an obsidian/slate look (with a
-  light variant), live status beacons, skeleton loaders and bottom-right toasts instead of the
-  top banner. New: a `1h | 24h | 7d | 30d` time window for uptime and p50/p95/p99, a 30-check
-  heartbeat bar per monitor with tooltips, a response-time chart in the **Checks** drawer, an
-  **Add monitor** modal with presets, audit severity filters, colour-coded `AUD001`–`AUD007`
-  badges and a drag-and-drop upload zone. Each refresh now loads `probe-runs?limit=30` for
-  every monitor (previously only for expanded ones, with `limit=10`). Still one self-contained
-  page: no new dependency, no external asset, same CSP and XSS rules.
+- **Dashboard KPI captions** (#50): the `UP`, `DOWN` and `PAUSED` cards read `last check ok`,
+  `open incident` and `not scheduled` (the full meaning moved to their tooltips), and
+  `LAST AUDIT` shows the report's age (`5 min ago`) with its source and exact time in the tooltip,
+  so no caption is cut off mid-word at 1366 or 1440 px.
+
+- **Dashboard header, type and layout** (#52): the tab title is now `PulseOps`; the header
+  drops the `v0.2.0 dashboard` subtitle for a larger, bold `PulseOps` wordmark and gains a
+  **Status page** link; panel headings, KPI labels, table headers, window tabs, filters and
+  monitor names are slightly heavier and clearer in both themes. The dashboard now works on
+  tablets and phones: the KPI strip reflows to 4 columns at 1100 px and 2 on phones, and at
+  768 px every table becomes stacked, labelled rows with full-size action buttons, with no
+  sideways scrolling. Desktop layouts at 1366 and 1440 px are unchanged.
+
+- **Dependabot and README** (#54): Dependabot no longer proposes PostgreSQL major upgrades
+  (`postgres` semver-major bumps in `compose.yaml` are ignored; 17-alpine still gets minor and
+  patch updates), since a major upgrade needs a dump/restore of the data volume. The README
+  shows the latest GitHub release instead of a hand-written status badge and lists every
+  Dependabot ecosystem; its beta note, `docker pull` tag and roadmap now point at v0.3.0.
+
+- **Supported versions**: `SECURITY.md` now lists `0.3.x` as supported and `0.2.x` as
+  unsupported. Only `0.3.x` and `main` receive security fixes now.
+
+### Security
+
+- `GET /status` and `GET /api/v1/public/status` are anonymous by design, even with
+  `PULSEOPS_API_TOKEN` set. They expose only monitor names, states, uptime and incident start
+  times, never URLs, keywords, errors, status codes, latencies, TLS details, audits, alerts or
+  settings, and paused monitors are not listed (#52).
+- A delivery's `error_summary` in the alert history never contains the webhook URL or its
+  tokens (#50).
+- The status page uses the dashboard's strict nonce-based CSP and stores nothing but the theme
+  choice (#52).
 
 ## [0.2.0] - 2026-12-16
 
@@ -209,6 +235,7 @@ an HTTP API, a CLI and a background worker.
   Dependabot updates for base and service images, and a release workflow that publishes
   `ghcr.io/caleb-aheto/pulseops` with provenance and SBOM attestations.
 
-[Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Caleb-Aheto/pulseops/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Caleb-Aheto/pulseops/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Caleb-Aheto/pulseops/releases/tag/v0.1.0

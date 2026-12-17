@@ -29,7 +29,7 @@ One async service layer, three entry points: CLI, REST API, scheduler worker.</p
 </div>
 
 > [!IMPORTANT]
-> **Beta.** The latest release is v0.2.0: monitors, the HTTP prober, incidents, the worker, telemetry, the log audit engine, the HTTP API, the CLI and the CI-verified container image, plus the live log watcher, the web dashboard and webhook alerts. `main` also carries the unreleased v0.3.0 work listed under *Unreleased* in [`CHANGELOG.md`](CHANGELOG.md): TLS expiry tracking, reliable alerts, the public status page, editing monitors from the dashboard and restart-safe log watching. Expect breaking changes before 1.0. Commands below are tagged with the issue that introduced them, e.g. `[#5]`.
+> **Beta.** The latest release is v0.3.0: monitors, the HTTP prober, incidents, the worker, telemetry, the log audit engine, the HTTP API, the CLI and the CI-verified container image, the live log watcher, the web dashboard and webhook alerts, plus TLS certificate expiry tracking, reliable alerts with delivery history, the public status page, editing monitors from the dashboard and restart-safe log watching. See [`CHANGELOG.md`](CHANGELOG.md) for each release. Expect breaking changes before 1.0. Commands below are tagged with the issue that introduced them, e.g. `[#5]`.
 
 ---
 
@@ -293,7 +293,7 @@ docker compose down -v         # also drop the Postgres volume
 **Prebuilt image** (`linux/amd64`, published from `v*` tags with provenance and an SBOM):
 
 ```bash
-docker pull ghcr.io/caleb-aheto/pulseops:0.2.0                                          # [#14]
+docker pull ghcr.io/caleb-aheto/pulseops:0.3.0                                          # [#14]
 ```
 
 The image's default command is `pulseops serve --host 0.0.0.0`: without `PULSEOPS_API_TOKEN` it refuses to start and exits non-zero (ARCHITECTURE §15).
@@ -396,7 +396,7 @@ pulseops/
 - [x] #48: TLS certificate expiry tracking and warning alerts
 - [x] #50: Reliable alerts: webhook retries, delivery history, test alert
 - [x] #52: Public status page, responsive mobile layout, favicon and typography polish
-- [x] #54: Edit monitors from the dashboard, crash-safe live log watcher offsets, Dependabot cleanup
+- [x] #54: Edit monitors from the dashboard, crash-safe live log watcher offsets, Dependabot cleanup → **v0.3.0**
 
 **Post-0.1 (icebox)**
 - [ ] Email notifications, multiple alert targets, per-monitor routing and alert cooldowns
