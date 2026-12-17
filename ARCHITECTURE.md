@@ -1,7 +1,8 @@
 # PulseOps Architecture
 
 > **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5), web dashboard (§10.2) and
-> webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3).
+> webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3) and reliable
+> alerts (§8.6: retries, delivery history and a test alert).
 > This is the source of truth
 > for structure, data model, API contract and runtime rules. Code that disagrees with this
 > document is a bug **in one of them**: fix the code, or change this document in the same PR and
@@ -61,12 +62,17 @@ against a set of deterministic rules.
   also reads the leaf certificate's `notAfter` over a verified, SNI-enabled handshake, stores it
   with a `none | warning | critical | expired` alert level and sends a `tls.expiry` webhook alert
   when that level gets worse.
+- **v0.3:** reliable alerts (§8.6, ADR-13): up to three delivery attempts with a short backoff
+  for transient failures, a bounded `alert_deliveries` history (API, CLI and dashboard) and an
+  on-demand `alert.test` alert.
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
 
 **Non-goals (v0.1)**: deferred to the backlog icebox
 
 - Notifications beyond one generic webhook (§8.6): no email, several targets, per-monitor
-  routing, alert cooldowns, retries, signed payloads or a delivery log.
+  routing, alert cooldowns, signed payloads, a durable retry queue or redelivery of a failed
+  alert. Retries are bounded and in memory, and the delivery log is a history, not an outbox
+  (ADR-13).
 - Non-HTTP probes (TCP, ICMP, DNS), custom request headers and bodies. TLS expiry is tracked
   only as a side check of `https` monitors (§7.3), not as a probe type of its own.
 - Multiple worker replicas or distributed locking. There is exactly one scheduler.
@@ -101,7 +107,8 @@ against a set of deterministic rules.
   ┌──────────────────────────────────────────────────────────────────────────────────┐
   │ Service layer: pulseops.services  (async, framework-free, unit-of-work per call) │
   │  MonitorService · ProbeService · IncidentService · UptimeService ·               │
-  │  AuditService · LogWatcher · RetentionService · AlertNotifier                    │
+  │  AuditService · LogWatcher · RetentionService · AlertNotifier ·                  │
+  │  AlertDeliveryService                                                            │
   └───────┬──────────────────────┬─────────────────────────┬─────────────────────────┘
           │                      │                         │
           ▼                      ▼                         ▼
@@ -131,7 +138,8 @@ against a set of deterministic rules.
 | Log audit | API multipart upload or CLI `audit run` → `AuditService` → `asyncio.to_thread(engine.run)` → persist `AuditReport` |
 | Live log watch | CLI `audit watch` loop or worker job `watch:<n>` → `LogWatcher.poll_once()` → `LogTailer.read()` (new complete lines) → `AuditService.run_audit()` → one `AuditReport` per non-empty batch (§12.5) |
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
-| Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE, or a worse TLS alert level) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL` (§8.6) |
+| Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE, or a worse TLS alert level) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL`, retried on transient failures → one `alert_deliveries` row (§8.6) |
+| Test alert | API `POST /alerts/test`, CLI `alert test` or the dashboard's **Test alert** → `AlertDeliveryService.send_test()` → the same delivery and retry path, awaited → one `alert_deliveries` row, returned (§8.6) |
 | Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` (or `localStorage` when remembered) → the same routers and services as any API client (§10.2) |
 
 ---
@@ -248,24 +256,27 @@ pulseops/
 │   │   └── stats.py                  # percentile(), uptime_pct(), window overlap math
 │   ├── db/
 │   │   ├── base.py                   # Base, naming convention, UTCDateTime, JSONType, str_enum
-│   │   ├── models.py                 # Monitor, ProbeRun, Incident, AuditReport
+│   │   ├── models.py                 # Monitor, ProbeRun, Incident, AuditReport, AlertDelivery
 │   │   ├── engine.py                 # create_engine(settings), SQLite pragmas, session factory
 │   │   ├── migrate.py                # upgrade(), current_revision(), is_at_head() (Alembic API)
 │   │   └── migrations/
 │   │       ├── env.py                # async env; URL from Settings; render_as_batch on SQLite
 │   │       ├── script.py.mako        # lint-clean revision template
 │   │       └── versions/             # 88c679eb5481 core tables → ec4f3bb1b9e7 TLS expiry
+│   │                                 #   → 575d9f726d17 alert_deliveries
 │   ├── repositories/
 │   │   ├── monitors.py
 │   │   ├── probe_runs.py
 │   │   ├── incidents.py
-│   │   └── audit_reports.py
+│   │   ├── audit_reports.py
+│   │   └── alert_deliveries.py
 │   ├── schemas/                      # Pydantic v2 I/O models shared by API and CLI --json
 │   │   ├── common.py                 # Page[T], ProblemDetail
 │   │   ├── monitors.py               # MonitorCreate, MonitorUpdate, MonitorRead, MonitorDetail
 │   │   ├── probes.py                 # ProbeRunRead, LatencyPercentiles, UptimeRead
 │   │   ├── incidents.py              # IncidentRead
-│   │   └── audits.py                 # AuditReportRead, AuditReportSummary, FindingRead
+│   │   ├── audits.py                 # AuditReportRead, AuditReportSummary, FindingRead
+│   │   └── alerts.py                 # AlertDeliveryRead
 │   ├── services/
 │   │   ├── unit_of_work.py           # one session + transaction per call; driver errors → 503
 │   │   ├── monitors.py               # CRUD, pause/resume, name uniqueness
@@ -275,8 +286,9 @@ pulseops/
 │   │   ├── audits.py                 # run_audit(stream, fmt, ...), list, get
 │   │   ├── log_watch.py              # LogTailer, LogWatcher, parse_watch_paths (§12.5)
 │   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
-│   │   ├── retention.py              # prune probe_runs older than retention
-│   │   └── alerts.py                 # Alert, incident/audit/TLS builders, notifiers (§8.6)
+│   │   ├── retention.py              # prune probe_runs and alert_deliveries past retention
+│   │   ├── alerts.py                 # Alert builders, WebhookNotifier with retries (§8.6)
+│   │   └── alert_deliveries.py       # record and list deliveries, send_test() (§8.6)
 │   ├── probes/
 │   │   ├── result.py                 # ProbeSpec, ProbeResult (frozen dataclasses)
 │   │   ├── http.py                   # HttpProber: execution, retries, classification
@@ -305,6 +317,7 @@ pulseops/
 │   │       ├── monitors.py
 │   │       ├── incidents.py
 │   │       ├── audits.py
+│   │       ├── alerts.py             # delivery history and the test alert (rows 20-21)
 │   │       └── dashboard.py          # GET /dashboard: the page, its CSP nonce and headers
 │   └── cli/
 │       ├── main.py                   # `app` (entry point), registers sub-apps
@@ -312,7 +325,7 @@ pulseops/
 │       ├── output.py                 # rich tables, --json rendering
 │       └── commands/
 │           ├── db.py  serve.py  worker.py
-│           ├── monitor.py  incident.py  audit.py
+│           ├── monitor.py  incident.py  audit.py  alert.py
 ├── tests/                            # mirrors src/pulseops/ one-to-one
 │   ├── conftest.py                   # settings, engine, session, frozen clock, api_client
 │   ├── fixtures/logs/                # nginx_combined.log, app.jsonl, golden reports
@@ -358,6 +371,10 @@ pulseops/
 │ ≤ 1 OPEN per monitor │          │ summary (json)       │
 └──────────────────────┘          └──────────────────────┘
 ```
+
+`alert_deliveries` (v0.3, §8.6) hangs off `monitors` by a nullable `monitor_id` with
+`ON DELETE SET NULL` and keeps a `monitor_name` snapshot, so deleting a monitor keeps its
+delivery history. It references nothing else.
 
 ### 6.2 Portable type conventions
 
@@ -466,12 +483,18 @@ class TlsAlertLevel(enum.StrEnum):  # §7.3, least to most severe
     EXPIRED = "expired"  # expired
 
 
-class AlertEvent(enum.StrEnum):  # not persisted; the `event` of a webhook alert (§8.6)
+class AlertEvent(enum.StrEnum):  # the `event` of a webhook alert (§8.6); persisted since v0.3
     INCIDENT_OPENED = "incident.opened"
     INCIDENT_REOPENED = "incident.reopened"
     INCIDENT_RESOLVED = "incident.resolved"
     AUDIT_FINDINGS = "audit.findings"
     TLS_EXPIRY = "tls.expiry"
+    TEST = "alert.test"  # a harmless test sent on demand (API, CLI, dashboard)
+
+
+class AlertDeliveryStatus(enum.StrEnum):  # how one delivery ended, after its retries
+    DELIVERED = "delivered"  # the webhook answered 2xx
+    FAILED = "failed"  # attempts exhausted, a non-retryable answer, or abandoned at shutdown
 ```
 
 ```python
@@ -564,6 +587,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pulseops.core.clock import utcnow
 from pulseops.db.base import Base, JSONType, TimestampMixin, str_enum
 from pulseops.domain.enums import (
+    AlertDeliveryStatus,
+    AlertEvent,
     AuditStatus,
     HttpMethod,
     IncidentStatus,
@@ -738,6 +763,32 @@ class AuditReport(Base):
     error_message: Mapped[str | None] = mapped_column(String(1024))
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     completed_at: Mapped[datetime | None]
+
+
+class AlertDelivery(Base):  # v0.3, §8.6: one row per finished webhook delivery
+    __tablename__ = "alert_deliveries"
+    __table_args__ = (
+        Index(None, "created_at"),
+        Index(None, "status", "created_at"),
+        CheckConstraint("attempts >= 1", name="attempts_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    event_type: Mapped[AlertEvent] = mapped_column(str_enum(AlertEvent, "alert_event"))
+    severity: Mapped[Severity] = mapped_column(str_enum(Severity, "severity"))
+    title: Mapped[str] = mapped_column(String(256))
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitors.id", ondelete="SET NULL"), index=True
+    )
+    monitor_name: Mapped[str | None] = mapped_column(String(64))  # snapshot at send time
+    status: Mapped[AlertDeliveryStatus] = mapped_column(
+        str_enum(AlertDeliveryStatus, "alert_delivery_status")
+    )
+    attempts: Mapped[int]
+    http_status: Mapped[int | None]  # the final attempt's HTTP status, if it got an answer
+    error_summary: Mapped[str | None] = mapped_column(String(512))  # never holds the URL
+    created_at: Mapped[datetime]
+    completed_at: Mapped[datetime]
 ```
 
 ### 6.4 Invariants
@@ -751,6 +802,7 @@ class AuditReport(Base):
 | I5 | `consecutive_failures > 0` ⇒ `consecutive_successes = 0`, and vice versa | `incident_policy.evaluate()` + unit tests |
 | I6 | All datetimes are timezone-aware UTC | `UTCDateTime`, ruff `DTZ`, `Clock` |
 | I7 | Monitor runtime-state columns (status, streaks, `last_*`, `tls_*`) are written only by `ProbeService` | Code review + `tests/test_architecture.py` grep rule |
+| I8 | `alert_deliveries.error_summary` never holds the webhook URL or any part of it | Built from status codes and error classes only, then scrubbed (§8.6); tests |
 
 ### 6.5 Engine and session rules
 
@@ -992,13 +1044,16 @@ Applying a decision (`IncidentService.apply`, same transaction as the `ProbeRun`
 - `summarize` issues at most 3 SQL statements, whatever the history size: the monitor lookup,
   the window's scheduled runs and the overlapping incidents.
 
-### 8.6 Outbound alerts (`services/alerts.py`, v0.2)
+### 8.6 Outbound alerts (`services/alerts.py`, `services/alert_deliveries.py`, v0.2, v0.3)
 
 ```text
-ProbeService.run_scheduled ── commit ─► incident_alert() ──┐
-  (OPEN, REOPEN, RESOLVE)                                  ├─► AlertNotifier.notify() ─► background task ─► POST webhook
-LogWatcher.poll_once ──── report ────► audit_alert() ──────┘    returns at once           ≤ 5 s, no retries
-  (completed, warning or critical)                                                      2xx: alert.sent · else: alert.failed
+ProbeService.run_scheduled ── commit ─► incident_alert() / tls_alert() ──┐
+  (OPEN, REOPEN, RESOLVE, worse TLS)                                     ├─► AlertNotifier.notify() ─► background task
+LogWatcher.poll_once ──── report ────► audit_alert() ────────────────────┘    returns at once           │
+  (completed, warning or critical)                                                                     ▼
+                                    POST webhook, ≤ 5 s per attempt, ≤ 3 attempts (backoff 1 s, 2 s) on 429, 5xx, network or timeout
+                                    2xx: alert.sent · else: alert.failed ─► AlertDeliveryService.record() ─► one alert_deliveries row
+POST /alerts/test · alert test ─► AlertDeliveryService.send_test() ─► webhook_test_alert() ─► the same delivery, awaited ─► row returned
 ```
 
 - **Opt-in.** `PULSEOPS_ALERT_WEBHOOK_URL` (§13) names one webhook. Empty, the default, means a
@@ -1014,6 +1069,7 @@ LogWatcher.poll_once ──── report ────► audit_alert() ───
   | Scheduled probe | `incident.resolved` | `info` | the decision is `RESOLVE` |
   | Live log watcher (§12.5) | `audit.findings` | the report's `max_severity` | a `completed` batch report whose `max_severity` is `warning` or `critical` |
   | Scheduled probe (§7.3) | `tls.expiry` | `warning`, or `critical` for `critical` and `expired` | the monitor's `tls_alert_level` moved to a worse level |
+  | Operator (v0.3) | `alert.test` | `info` | `POST /api/v1/alerts/test`, `pulseops alert test` or the dashboard's **Test alert** button |
 
   `EXTEND` and `NONE` decisions, manual probes (ADR-5), `info`/`none` reports, rejected or failed
   batches, uploaded audits (`audit run`, §10 row 16), an unchanged or better TLS level and a
@@ -1024,18 +1080,50 @@ LogWatcher.poll_once ──── report ────► audit_alert() ───
   roll anything back. `notify()` is synchronous: it starts a background task and returns, so a
   slow webhook never stretches a probe or watch job, holds a transaction open or delays the next
   run.
-- **Delivery, best effort.** The notifier owns one `httpx.AsyncClient` (TLS verified, redirects
-  **not** followed, `User-Agent: pulseops/<version> (+alert-webhook)`). Each alert is one JSON
-  `POST` under a 5 s `asyncio.timeout`; the response body is never read. A 2xx answer logs
-  `alert.sent`. Any other status (3xx included), an `httpx.HTTPError`, an invalid URL or the
-  deadline logs `alert.failed` at WARNING with the status code or error class, and the alert is
-  dropped: no retries, no queue, no delivery log. At most 100 deliveries run at once; a new
-  alert beyond that logs `alert.dropped`. Closing the notifier waits up to 2 s for deliveries in
-  flight, then cancels them (`alert.cancelled`).
-- **Who sends.** The worker and the embedded worker open the notifier before the probe clients
-  and close it after the scheduler has stopped (§3), so alerts raised by the last jobs still get
-  their grace. `pulseops audit watch` opens its own for the watch. The API process itself, the
-  CLI's `monitor check` and `audit run` send none.
+- **Delivery with bounded retries** (v0.3, ADR-13). The notifier owns one `httpx.AsyncClient`
+  (TLS verified, redirects **not** followed, `User-Agent: pulseops/<version> (+alert-webhook)`).
+  Each attempt is one JSON `POST` under a 5 s `asyncio.timeout`; the response body is never
+  read. A 2xx answer ends the delivery as `delivered` and logs `alert.sent`. A delivery makes at
+  most **3 attempts**, and only a transient failure earns another: HTTP `429`, any `5xx`, an
+  `httpx` network, timeout or remote-protocol error, or the 5 s deadline. The waits before
+  attempts 2 and 3 are 1 s and 2 s (`1 s × 2^(n-1)`; `Retry-After` is not honoured), each
+  logged as `alert.retrying` at WARNING. Any other answer (`3xx`, other `4xx`) or error (an
+  invalid URL, a local protocol error) fails at once. A delivery that ends without a 2xx logs
+  `alert.failed` at WARNING with its `attempts` and the last status code or error class. The
+  worst case is about 18 s (3 × 5 s plus 3 s of backoff), all of it in the background task.
+  At most 100 deliveries run at once; a new alert beyond that logs `alert.dropped` and gets no
+  history row.
+- **Shutdown.** Closing the notifier first wakes every delivery waiting out a backoff: it makes
+  no further attempt, ends as `failed` with the summary `Retry abandoned at shutdown after N
+  attempt(s); last: …` and logs `alert.failed` with `abandoned=true`. It then waits up to 2 s
+  for attempts still in flight and cancels the rest (`alert.cancelled`, no history row). A
+  pending backoff therefore never holds up worker exit.
+- **Delivery history.** Every delivery that ends, delivered or failed, writes one
+  `alert_deliveries` row (§6.3) through `AlertDeliveryService.record()`, in its own unit of
+  work after the HTTP exchange, never inside the probe, incident, TLS or audit transaction. The
+  row holds the event, severity, title (cut to 256 characters), the monitor's id and a name
+  snapshot (the id becomes `NULL` if the monitor is deleted), `status`, `attempts`, the final
+  attempt's `http_status` and an `error_summary`. The summary is built from the status code and
+  phrase (`HTTP 503 Service Unavailable`) or the error class and a fixed description
+  (`ConnectError: network error`), never from exception messages, and is then scrubbed of the
+  webhook URL, its path and its query, and cut to 256 characters (I8). A failure to write the
+  row logs `alert.record_failed` (alert_event, delivery_id, error_class) and is otherwise
+  ignored: history is best effort, delivery never waits for it. Rows older than
+  `PULSEOPS_RETENTION_DAYS` are pruned by the daily retention job with the probe runs (§13).
+  The history is read through `GET /api/v1/alerts/deliveries` (§10 row 20), `pulseops alert
+  deliveries` and the dashboard's Alerts panel (§10.2).
+- **Test alert.** `AlertDeliveryService.send_test()` builds `alert.test` (severity `info`, title
+  `PulseOps test alert`, no monitor, incident, report or TLS block), delivers it through a
+  short-lived notifier with the same retries, writes its row itself (so a database error
+  surfaces) and returns it. With no webhook configured it raises `ConflictError`
+  `webhook_not_configured` (409, CLI exit 4) whose detail says to set
+  `PULSEOPS_ALERT_WEBHOOK_URL` and restart; nothing is sent or recorded. A failed test
+  delivery is still a `201` with `status: "failed"` (CLI exit 10).
+- **Who sends.** The worker and the embedded worker open the notifier, with the history
+  recorder, before the probe clients and close it after the scheduler has stopped (§3), so
+  alerts raised by the last jobs still get their grace. `pulseops audit watch` opens its own,
+  also recording. The API process sends only test alerts (row 21); the CLI's `alert test` sends
+  one; `monitor check` and `audit run` send none.
 - **Payload.** One JSON object:
 
   ```json
@@ -1060,7 +1148,7 @@ LogWatcher.poll_once ──── report ────► audit_alert() ───
 
   - `timestamp` is when it happened: the probe time, or the report's `completed_at`. All
     timestamps are ISO-8601 UTC with `Z`, as in the API.
-  - `monitor` is `null` for a watched file with no monitor. For a watched file it is the monitor
+  - `monitor` is `null` for a watched file with no monitor and for `alert.test`. For a watched file it is the monitor
     as resolved when the watch started.
   - `audit_report` (for `audit.findings`) holds `id`, `source_name`, `log_format`, `status`,
     `max_severity`, the line counts, the window and `findings` as `rule_id`, `severity`, `title`
@@ -1092,15 +1180,16 @@ Every domain error carries a stable machine `code` (snake_case), an HTTP `status
 | `ConfigurationError` | `configuration_error` | 500 | 78 | Invalid settings or an unsupported DB URL at startup |
 | `AuthenticationError` | `unauthorized` | 401 | n/a | Missing or invalid bearer token |
 | `NotFoundError` | `<entity>_not_found` | 404 | 3 | Monitor, incident or report does not exist |
-| `ConflictError` | `monitor_name_taken`, `incident_resolved` | 409 | 4 | Uniqueness or state conflict |
+| `ConflictError` | `monitor_name_taken`, `incident_resolved`, `webhook_not_configured` | 409 | 4 | Uniqueness or state conflict; a test alert with no `PULSEOPS_ALERT_WEBHOOK_URL` |
 | `DomainValidationError` | `validation_error` | 422 | 5 | A business-rule violation Pydantic cannot express |
 | `RateLimitedError(retry_after)` | `manual_probe_cooldown` | 429 | 6 | Manual probe cooldown |
 | `PayloadTooLargeError` | `payload_too_large` | 413 | 5 | Audit upload > `AUDIT_MAX_UPLOAD_BYTES` |
 | `AuditRejectedError(report_id)` | `audit_rejected` | 422 | 7 | Reject ratio > `AUDIT_MAX_REJECT_RATIO` (report persisted as `failed`) |
 | `DatabaseUnavailableError` | `database_unavailable` | 503 | 8 | `OperationalError` or `InterfaceError` from the driver |
 
-Extra CLI exit codes: `0` success, `2` usage error (Typer), `10` `monitor check` completed but
-the probe outcome was not `success` (for scripting), `130` interrupted.
+Extra CLI exit codes: `0` success, `2` usage error (Typer), `10` completed but the outcome was
+not a success (for scripting): `monitor check` whose probe outcome was not `success`, or
+`alert test` whose delivery `failed`, `130` interrupted.
 
 ### 9.2 API error envelope (RFC 9457, `application/problem+json`)
 
@@ -1177,6 +1266,8 @@ later than `until`, is a 422 `validation_error`.
 | 17 | GET | `/api/v1/audit-reports` | List reports, without `findings`/`summary` (by `created_at` desc) | `monitor_id?`, `min_severity?`, `limit`, `offset` | `200 Page[AuditReportSummary]` | 401, 422 |
 | 18 | GET | `/api/v1/audit-reports/{report_id}` | Full report | n/a | `200 AuditReportRead` | 401, 404 |
 | 19 | GET | `/dashboard` | Web dashboard page (static HTML, no data; §10.2) | n/a | `200 text/html` | n/a |
+| 20 | GET | `/api/v1/alerts/deliveries` | Webhook delivery history (by `created_at` desc; §8.6) | `status?=delivered\|failed`, `limit`, `offset` | `200 Page[AlertDeliveryRead]` | 401, 422 |
+| 21 | POST | `/api/v1/alerts/test` | Send an `alert.test` through the delivery and retry path, record and return it | n/a | `201 AlertDeliveryRead` (`status` may be `failed`) | 401, 409 `webhook_not_configured`, 503 |
 
 ### 10.1 Schema constraints (`schemas/monitors.py`)
 
@@ -1242,7 +1333,7 @@ dependency. The template is read once at import and shipped in the wheel.
   `style` attribute string.
 - **Look and motion** (#44, #46). A precision console: flat zinc surfaces, 1 px hairline
   borders, 3–6 px radii (no pill shapes, glows or gradient blobs), uppercase monospace labels
-  and section headers (`MONITORS · 1 TOTAL · 24H`, `INCIDENTS · 0 OPEN`), and tabular
+  and section headers (`MONITORS · 1 TOTAL · 24H`, `INCIDENTS · 0 OPEN`, `ALERTS · 25 RECENT`), and tabular
   monospace metrics. Primary actions and switches are monochrome (`#f8fafc` with `#09090b`
   text in dark, `#09090b` with `#ffffff` text in light); emerald, amber and crimson mark
   telemetry state only, through static 6 px square indicators. Every colour token is a CSS
@@ -1261,9 +1352,10 @@ dependency. The template is read once at import and shipped in the wheel.
 |---|---|---|
 | Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
-| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17) | n/a |
+| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `open incident`, `not scheduled`; **Last audit** shows the report's age, `5 min ago`); the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
 | Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
+| Alerts (#50) | the 25 newest webhook deliveries (20) as `TIME`, `EVENT`, `MONITOR`, `STATUS`, `ATTEMPTS`, `HTTP`, `DETAIL` (title, plus the error summary when it failed), headed `ALERTS · <N> RECENT`; `No alert deliveries recorded` when empty | **Test alert** (21): disabled with a `Sending…` label until the delivery, retries included, ends; the outcome is a toast (delivered with its HTTP status and attempts, failed with its summary, or how to configure `PULSEOPS_ALERT_WEBHOOK_URL` on `webhook_not_configured`), then the panels refresh |
 | Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
 
 Derived values, computed in the browser only:
@@ -1285,7 +1377,7 @@ Derived values, computed in the browser only:
 
 **Auto-refresh** reloads every panel every 10 s. It is on by default, the choice is kept per tab,
 and a hidden tab skips its ticks. A refresh requested while one is running is queued, never
-dropped, so an action's result always shows. One refresh costs four list requests, one request
+dropped, so an action's result always shows. One refresh costs five list requests, one request
 per 200 monitors, one uptime request per monitor (each at most three SQL statements, §8.5) and
 one probe-runs request (`limit=30`) per monitor, which feeds both its heartbeat bar and its
 drawer. Changing the time window triggers an immediate refresh.
@@ -1314,6 +1406,8 @@ It never calls the HTTP API.
 | `pulseops audit run PATH --format jsonl\|nginx_combined [--monitor NAME]` | Run an audit and print the findings table, coloured by severity. Exit 7 if rejected, 5 if the file exceeds `AUDIT_MAX_UPLOAD_BYTES`, 3 for an unknown monitor. |
 | `pulseops audit watch PATH --format jsonl\|nginx_combined [--interval 5] [--monitor NAME] [--from-beginning] [--json]` | Tail a log and audit each batch of new complete lines every `--interval` seconds (1–3600) until SIGINT/SIGTERM (§12.5). Prints one summary line per report, or one JSON line with `--json`. Starts at the end of the file unless `--from-beginning`. Exit 0 on SIGINT/SIGTERM (not 130: stopping is the normal end), 3 for an unknown monitor, 2 for invalid arguments. A rejected batch is logged and watching goes on. |
 | `pulseops audit list [--min-severity]` / `audit show ID` | Reports |
+| `pulseops alert test [--json]` | Send an `alert.test` to the webhook through the retry path and print the recorded delivery (§8.6). Exit 0 if delivered, 10 if it failed (still recorded), 4 `webhook_not_configured`, 8 database unavailable. |
+| `pulseops alert deliveries [--status delivered\|failed] [--limit 25] [--offset 0] [--json]` | Webhook delivery history, newest first (paging as in §10, default limit 25) |
 
 The CLI addresses monitors by **name**. The API addresses them by **UUID**.
 
@@ -1512,13 +1606,13 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | `PULSEOPS_PROBE_MAX_BODY_BYTES` | int | `1048576` | Keyword search cap |
 | `PULSEOPS_RECONCILE_INTERVAL_SECONDS` | int 5–300 | `15` | |
 | `PULSEOPS_MANUAL_PROBE_COOLDOWN_SECONDS` | int 0–3600 | `30` | |
-| `PULSEOPS_RETENTION_DAYS` | int 1–3650 | `30` | Prune of `probe_runs` at worker startup, then daily |
+| `PULSEOPS_RETENTION_DAYS` | int 1–3650 | `30` | Prune of `probe_runs` and `alert_deliveries` at worker startup, then daily |
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | int | `52428800` (50 MiB) | |
 | `PULSEOPS_AUDIT_MAX_REJECT_RATIO` | float 0–1 | `0.2` | |
 | `PULSEOPS_AUDIT_TOP_N` | int 1–100 | `10` | |
 | `PULSEOPS_WATCH_PATHS` | str | `""` | Comma-separated `path:format[:monitor_name]` log files the worker tails (§12.5). Empty: no watching. |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | int 1–3600 | `5` | Poll interval of the worker's log-watch jobs |
-| `PULSEOPS_ALERT_WEBHOOK_URL` | `SecretStr` | `""` | Webhook that receives incident and live-audit alerts (§8.6). Empty: no alerts. When set: an absolute `http`/`https` URL with a host and no userinfo. Never logged. |
+| `PULSEOPS_ALERT_WEBHOOK_URL` | `SecretStr` | `""` | Webhook that receives incident, TLS, live-audit and test alerts (§8.6). Empty: no alerts, and a test alert is a 409 `webhook_not_configured`. When set: an absolute `http`/`https` URL with a host and no userinfo. Never logged or stored. |
 
 ---
 
@@ -1536,8 +1630,11 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   `audit.completed|failed|rejected`,
   `watch.started|audited|rejected|failed|read_error|rotated|truncated|stopped` (path, offset or
   report_id, batch_bytes), `alert.sent|failed|dropped|cancelled` (alert_event, the webhook's
-  host only, status_code or error_class), `worker.started|stopped|reconciled|job_error`,
-  `retention.pruned`, `api.request` (method, path template, status, duration_ms, request_id),
+  host only, attempts, status_code or error_class; `abandoned` on a retry cut short at
+  shutdown), `alert.retrying` (alert_event, host, attempt, delay_seconds, status_code or
+  error_class), `alert.record_failed` (alert_event, delivery_id, error_class),
+  `alert.test_sent` (delivery_id, status, attempts), `worker.started|stopped|reconciled|job_error`,
+  `retention.pruned` (deleted, alert_deliveries_deleted, cutoff, retention_days), `api.request` (method, path template, status, duration_ms, request_id),
   `api.internal_error` (error_class, method, path, request_id, with traceback; §9.2 unhandled).
 - Secrets (`api_token`, DB password, the alert webhook URL) are never logged. The DB URL is
   logged with the password masked, and the webhook only by its host; the configured token,
@@ -1564,7 +1661,11 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 - **Alert webhook** (§8.6): the URL is a secret (chat webhook URLs carry their token in the
   path): it is a `SecretStr`, never logged and scrubbed from log lines. Redirects are not
   followed, so a webhook cannot bounce alerts to another host. Payloads carry no finding
-  evidence and disable chat mentions. Error text in an incident's `last_error` comes from the
+  evidence and disable chat mentions. The delivery history never stores the URL: an
+  `error_summary` is assembled from status codes and error class names, never exception text
+  (httpx messages can quote the URL), and is scrubbed of the URL, its path and its query
+  before it is written (I8). The test alert route is authenticated like every `/api/v1` route
+  and sends only a fixed, harmless payload. Error text in an incident's `last_error` comes from the
   probed service and is sent as is.
 - **TLS inspection** (§7.3): connects only to the monitor's own host and port, with the
   verifying context of the HTTP prober, reads the certificate and hangs up. It sends no
@@ -1592,11 +1693,11 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | TLS expiry | `tests/probes/test_tls.py`, `tests/domain/test_tls_policy.py`, `tests/services/test_probing.py` | fake `open_connection` streams, scripted inspectors | §7.3: `notAfter` parsing, SNI and verification settings, every failure non-fatal, http skipped, threshold boundaries, alert only on a worse level, renewal reset. An autouse fixture in `tests/conftest.py` refuses `open_tls_connection`, so no test opens a real TLS connection. |
 | Persistence | `tests/db/`, `tests/repositories/` | real SQLite file in `tmp_path`; Postgres when `PULSEOPS_TEST_DATABASE_URL` is set | No mocking of SQLAlchemy. Migration test: upgrade → downgrade → upgrade on an empty DB, plus `alembic check` (no drift). |
 | Services | `tests/services/` | frozen `Clock`, respx | Full transaction semantics, invariants I1–I7 |
-| Alerts | `tests/services/test_alerts.py`, plus the probing, log-watch, worker and CLI tests | respx, recording notifiers, an `asyncio.Event` for a hanging webhook | Payload shape, triggers, hand-off after the commit, failure and hang resilience, no URL in logs, no real waits |
+| Alerts | `tests/services/test_alerts.py`, `tests/services/test_alert_deliveries.py`, plus the probing, log-watch, worker, API and CLI tests | respx, recording notifiers and recorders, a fake `sleep`, an `asyncio.Event` for a hanging webhook or backoff | Payload shape, triggers, hand-off after the commit, retry classification (429/5xx/network retried, other 4xx/3xx not), backoff delays, shutdown waking a backoff, history rows and their scrubbed summaries, `alert.test` configured and not, no URL in logs or rows, no real waits |
 | Log watcher | `tests/services/test_log_watch.py` | real files in `tmp_path`, fake `sleep` | Rotation, truncation, partial lines, rejection resilience, clean stop; no real waits |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
-| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states) |
+| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states), the Alerts panel and **Test alert** states, short KPI captions |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
 
@@ -1619,5 +1720,6 @@ deprecation warning is a failing test.
 | ADR-8 | The audit engine is synchronous and pure, run through `asyncio.to_thread` | Easy to test deterministically. CPU work never blocks the event loop. |
 | ADR-9 | The live log watcher polls with `os.fstat` identity and a byte offset, and audits each batch as an ordinary report | No new dependency and the same behaviour on Linux, Windows and bind mounts. Detection lags by up to one interval; offsets are not persisted across restarts. |
 | ADR-10 | The web dashboard is one static page with inline vanilla JS, served by the API and calling the public `/api/v1` routes from the browser with the operator's bearer token | No dependency, no build step, no server-side session and no second auth path: the page can do only what its token can do through the API. Inline code needs a per-response CSP nonce. Refreshing costs one uptime request per monitor. |
-| ADR-11 | Alerts go to one generic webhook. They are built in the probe or watch path, handed over after the commit and delivered from a background task with a 5 s deadline, no retries and no delivery log. The payload adds `content`/`text` for Discord and Slack. | No dependency and no schema change, and a slow or failing webhook can never delay or roll back probes, incidents or audits. Delivery is best effort: an alert lost to a webhook outage survives only as an `alert.failed` log line. |
+| ADR-11 | Alerts go to one generic webhook. They are built in the probe or watch path, handed over after the commit and delivered from a background task with a 5 s deadline, no retries and no delivery log. The payload adds `content`/`text` for Discord and Slack. **Amended by ADR-13** (retries and delivery history). | No dependency and no schema change, and a slow or failing webhook can never delay or roll back probes, incidents or audits. Delivery is best effort: an alert lost to a webhook outage survives only as an `alert.failed` log line. |
 | ADR-12 | TLS expiry is read by a second, verified TLS handshake from the standard library, run beside each scheduled `https` probe, and alerts only when the stored level gets worse | No dependency and no coupling to httpx internals or redirect targets; the certificate checked is the monitored host's. One extra handshake per probe. A failed inspection never changes the probe's outcome. The stored level doubles as the dedup state, so a restart never re-sends an alert. |
+| ADR-13 | Amends ADR-11 (#50). A delivery makes up to 3 attempts, 5 s each, with 1 s and 2 s of in-memory backoff, retrying only transient failures (429, 5xx, network and timeout errors). Every finished delivery writes one `alert_deliveries` row in its own unit of work after the exchange; the daily retention job prunes it. An authenticated `alert.test` sends a harmless alert through the same path on demand. | Still no dependency, and webhook trouble still never delays or rolls back probes, incidents or audits: retries and recording happen in the background task. A short webhook blip no longer loses an alert, and operators can see and test delivery without reading logs. Retries are not durable: a restart, `alert.dropped` or the 2 s shutdown grace can still lose an alert, and `Retry-After` is not honoured. The history adds one table and one write per alert, and it never stores the URL. |

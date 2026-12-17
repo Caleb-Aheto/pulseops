@@ -32,6 +32,7 @@ async def test_openapi_sets_the_title_version_and_tags(client: httpx.AsyncClient
         "monitors",
         "incidents",
         "audits",
+        "alerts",
         "dashboard",
     ]
     assert spec["paths"]["/api/v1/monitors"]["post"]["tags"] == ["monitors"]

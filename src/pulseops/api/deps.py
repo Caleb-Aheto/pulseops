@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from pulseops.core.clock import Clock
 from pulseops.core.config import Settings
 from pulseops.core.errors import AuthenticationError
+from pulseops.services.alert_deliveries import AlertDeliveryService
 from pulseops.services.audits import AuditService
 from pulseops.services.incidents import IncidentService
 from pulseops.services.monitors import MonitorService
@@ -83,11 +84,19 @@ def get_audit_service(
     return AuditService(session_factory, clock, settings)
 
 
+def get_alert_delivery_service(
+    session_factory: SessionDep, clock: ClockDep, settings: SettingsDep
+) -> AlertDeliveryService:
+    """An ``AlertDeliveryService`` on the app's session factory, clock and webhook setting."""
+    return AlertDeliveryService(session_factory, clock, settings)
+
+
 type MonitorServiceDep = Annotated[MonitorService, Depends(get_monitor_service)]
 type ProbeServiceDep = Annotated[ProbeService, Depends(get_probe_service)]
 type UptimeServiceDep = Annotated[UptimeService, Depends(get_uptime_service)]
 type IncidentServiceDep = Annotated[IncidentService, Depends(get_incident_service)]
 type AuditServiceDep = Annotated[AuditService, Depends(get_audit_service)]
+type AlertDeliveryServiceDep = Annotated[AlertDeliveryService, Depends(get_alert_delivery_service)]
 
 # `auto_error=False`: a missing or malformed header reaches `require_token`, which raises the
 # §9.1 `AuthenticationError` (401 problem+json) instead of FastAPI's own error body.

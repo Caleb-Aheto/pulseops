@@ -1,4 +1,4 @@
-"""The generated OpenAPI matches the ARCHITECTURE §10 route table exactly (issues #13, #38).
+"""The generated OpenAPI matches the ARCHITECTURE §10 route table exactly (issues #13, #38, #50).
 
 The expected routes are parsed from ``ARCHITECTURE.md`` itself, so an undocumented route, a
 missing route or a drifted path fails here until the code and the document agree again.
@@ -32,8 +32,8 @@ def openapi_routes(app: FastAPI) -> set[tuple[str, str]]:
     }
 
 
-def test_the_contract_table_has_rows_1_to_19():
-    assert [row for row, _, _ in contract_rows()] == list(range(1, 20))
+def test_the_contract_table_has_rows_1_to_21():
+    assert [row for row, _, _ in contract_rows()] == list(range(1, 22))
 
 
 def test_openapi_routes_equal_the_contract_table_exactly(app: FastAPI):
@@ -43,7 +43,7 @@ def test_openapi_routes_equal_the_contract_table_exactly(app: FastAPI):
 
     assert generated - documented == set(), "routes missing from ARCHITECTURE §10"
     assert documented - generated == set(), "§10 routes the API does not serve"
-    assert len(generated) == 19
+    assert len(generated) == 21
 
 
 def test_every_operation_has_a_summary_tag_and_unique_id(app: FastAPI):
