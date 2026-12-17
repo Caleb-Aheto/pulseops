@@ -470,6 +470,12 @@ form.upload .form-error { grid-column: 1 / -1; }
 .rule[data-rule="AUD006"] { --rule: 217 70 239; }
 .rule[data-rule="AUD007"] { --rule: 20 184 166; }
 
+/* --- Alerts panel (#50): webhook delivery log and the test alert ----------------------- */
+td.detail { min-width: 220px; max-width: 460px; font: 12px/1.45 var(--mono); color: var(--ink-2); overflow-wrap: anywhere; }
+td.detail .d-title { color: var(--ink); }
+td.detail .d-error { margin-top: 2px; color: var(--critical); }
+#test-alert-button[aria-busy="true"] { cursor: progress; }
+
 /* --- Motion: transitions, skeletons, the refresh spin; indicators never pulse or glow */
 @keyframes shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -537,9 +543,9 @@ form.upload .form-error { grid-column: 1 / -1; }
   <section class="cards" aria-label="Summary">
     <div class="card" id="card-readiness" data-kind="status"><div class="label">System readiness</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-total" data-kind="count"><div class="label">Monitors</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-up" data-kind="count"><div class="label">Up</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">enabled, last status up</div></div>
-    <div class="card" id="card-down" data-kind="count"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">enabled, open incident</div></div>
-    <div class="card" id="card-paused" data-kind="count"><div class="label">Paused</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">not probed on schedule</div></div>
+    <div class="card" id="card-up" data-kind="count" title="Enabled monitors whose last scheduled check succeeded"><div class="label">Up</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">last check ok</div></div>
+    <div class="card" id="card-down" data-kind="count" title="Enabled monitors with an open incident"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">open incident</div></div>
+    <div class="card" id="card-paused" data-kind="count" title="Paused monitors: not probed on schedule"><div class="label">Paused</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">not scheduled</div></div>
     <div class="card" id="card-incidents" data-kind="count" title="Open incidents"><div class="label">Incidents</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-audit" data-kind="status" title="Maximum severity of the newest audit report"><div class="label">Last audit</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
   </section>
@@ -573,6 +579,22 @@ form.upload .form-error { grid-column: 1 / -1; }
       </table>
     </div>
     <div class="empty" id="incidents-empty" hidden>No incidents loaded</div>
+  </section>
+
+  <section class="panel" id="alerts-panel" aria-labelledby="alerts-heading">
+    <header>
+      <h2 id="alerts-heading">Alerts</h2>
+      <span class="meta" id="alerts-count"></span>
+      <span class="hint">webhook deliveries, newest first</span>
+      <div class="actions"><button type="button" class="primary" id="test-alert-button" aria-busy="false" title="Send a harmless alert.test payload to PULSEOPS_ALERT_WEBHOOK_URL"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 2 7.5 8.5"/><path d="M14 2 9.75 14 7.5 8.5 2 6.25z"/></svg><span id="test-alert-label">Test alert</span></button></div>
+    </header>
+    <div class="table-wrap">
+      <table id="alerts-table">
+        <thead><tr><th>Time</th><th>Event</th><th>Monitor</th><th>Status</th><th class="num">Attempts</th><th class="num">HTTP</th><th>Detail</th></tr></thead>
+        <tbody id="alerts-body"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="alerts-empty" hidden>No alert deliveries recorded</div>
   </section>
 
   <section class="panel" id="audits-panel" aria-labelledby="audits-heading">
@@ -665,6 +687,10 @@ form.upload .form-error { grid-column: 1 / -1; }
   const SEVERITY_ORDER = ["critical", "warning", "info", "none"];
   const SEVERITY_FILTERS = ["all", "critical", "warning", "info"];
   const MONITOR_COLUMNS = 10;
+  // The alert delivery log (#50): the newest deliveries, one row each, seven columns.
+  const ALERT_LIMIT = 25;
+  const ALERT_COLUMNS = 7;
+  const ALERT_MAX_ATTEMPTS = 3;
   // TLS certificate thresholds, as the worker applies them (ARCHITECTURE §7.3).
   const DAY_MS = 86400000;
   const TLS_WARNING_DAYS = 14;
@@ -738,6 +764,7 @@ form.upload .form-error { grid-column: 1 / -1; }
   const SEVERITY_TONES = { critical: "critical", warning: "warning", info: "info", none: "neutral" };
   const AUDIT_STATUS_TONES = { completed: "good", failed: "critical", running: "info" };
   const OUTCOME_TONES = { success: "good", failure: "critical", timeout: "warning", error: "critical" };
+  const DELIVERY_TONES = { delivered: "good", failed: "critical" };
 
   // --- API access -----------------------------------------------------------------------
 
@@ -1047,11 +1074,12 @@ form.upload .form-error { grid-column: 1 / -1; }
   }
 
   async function loadData() {
-    const [monitors, incidents, openIncidents, reports] = await Promise.all([
+    const [monitors, incidents, openIncidents, reports, deliveries] = await Promise.all([
       fetchAllMonitors(),
       api("GET", "api/v1/incidents", { query: { limit: 25 } }),
       api("GET", "api/v1/incidents", { query: { status: "open", limit: 1 } }),
       api("GET", "api/v1/audit-reports", { query: { limit: 20 } }),
+      api("GET", "api/v1/alerts/deliveries", { query: { limit: ALERT_LIMIT } }),
     ]);
     const ids = new Set(monitors.map((monitor) => monitor.id));
     for (const id of state.checksOpen) if (!ids.has(id)) state.checksOpen.delete(id);
@@ -1064,11 +1092,12 @@ form.upload .form-error { grid-column: 1 / -1; }
     state.probeRuns = new Map(monitors.map((monitor, index) => [monitor.id, runs[index]]));
     state.monitorNames = new Map(monitors.map((monitor) => [monitor.id, monitor.name]));
     // Rows rise in once, on the first load after the skeletons.
-    const bodies = ["monitors-body", "incidents-body", "audits-body"].map($);
+    const bodies = ["monitors-body", "incidents-body", "alerts-body", "audits-body"].map($);
     for (const body of bodies) body.dataset.reveal = String(!state.loaded);
     renderMonitors(monitors, uptimes);
     renderMonitorOptions(monitors);
     renderIncidents(incidents, openIncidents.total);
+    renderAlerts(deliveries);
     await renderReports(reports);
     if (!state.loaded) setTimeout(() => { for (const body of bodies) body.dataset.reveal = "false"; }, 900);
   }
@@ -1083,8 +1112,9 @@ form.upload .form-error { grid-column: 1 / -1; }
   function showSkeletons() {
     $("monitors-body").replaceChildren(...skeletonRows(MONITOR_COLUMNS, 3));
     $("incidents-body").replaceChildren(...skeletonRows(8, 2));
+    $("alerts-body").replaceChildren(...skeletonRows(ALERT_COLUMNS, 2));
     $("audits-body").replaceChildren(...skeletonRows(8, 2));
-    for (const id of ["monitors-empty", "incidents-empty", "audits-empty"]) $(id).hidden = true;
+    for (const id of ["monitors-empty", "incidents-empty", "alerts-empty", "audits-empty"]) $(id).hidden = true;
     for (const card of document.querySelectorAll(".card")) {
       card.querySelector('[data-field="value"]').replaceChildren(el("span", { class: "skeleton sk-value", "aria-hidden": "true" }));
     }
@@ -1092,8 +1122,8 @@ form.upload .form-error { grid-column: 1 / -1; }
   }
 
   function clearData() {
-    for (const id of ["monitors-body", "incidents-body", "audits-body"]) $(id).replaceChildren();
-    for (const id of ["monitors-empty", "incidents-empty", "audits-empty"]) {
+    for (const id of ["monitors-body", "incidents-body", "alerts-body", "audits-body"]) $(id).replaceChildren();
+    for (const id of ["monitors-empty", "incidents-empty", "alerts-empty", "audits-empty"]) {
       $(id).hidden = false;
       $(id).textContent = "Not loaded · connect with an API token";
     }
@@ -1101,7 +1131,7 @@ form.upload .form-error { grid-column: 1 / -1; }
       setCard(id, "–", undefined, "neutral");
     }
     if ($("card-readiness").querySelector(".skeleton")) setCard("card-readiness", "–", "", "neutral");
-    for (const id of ["monitors-count", "incidents-count", "monitors-window"]) $(id).textContent = "";
+    for (const id of ["monitors-count", "incidents-count", "alerts-count", "monitors-window"]) $(id).textContent = "";
     for (const node of document.querySelectorAll("#severity-filter [data-count]")) node.textContent = "";
     $("monitors-table").removeAttribute("aria-busy");
     state.reports.clear();
@@ -1588,6 +1618,64 @@ form.upload .form-error { grid-column: 1 / -1; }
       openTotal ? "critical" : "good");
   }
 
+  // The webhook delivery log (#50): ALERTS · <N> RECENT, one row per finished delivery.
+  function renderAlerts(page) {
+    const rows = page.items.map((delivery) => {
+      const detail = el("td", { class: "detail" }, el("div", { class: "d-title", text: delivery.title }));
+      if (delivery.error_summary) detail.append(el("div", { class: "d-error", text: delivery.error_summary }));
+      return el("tr", { "data-delivery-id": delivery.id },
+        timeCell(delivery.created_at, false),
+        el("td", { class: "nowrap" }, el("code", { text: delivery.event_type })),
+        el("td", { text: delivery.monitor_name || "–", title: delivery.monitor_name && !delivery.monitor_id ? "Monitor deleted since" : undefined }),
+        el("td", { class: "nowrap" }, badge(delivery.status.toUpperCase(), DELIVERY_TONES[delivery.status] || "neutral")),
+        el("td", { class: "num", title: `of at most ${ALERT_MAX_ATTEMPTS}`, text: delivery.attempts }),
+        el("td", { class: "num", text: delivery.http_status ?? "–" }),
+        detail,
+      );
+    });
+    $("alerts-body").replaceChildren(...rows);
+    $("alerts-empty").hidden = rows.length > 0;
+    $("alerts-empty").textContent = "No alert deliveries recorded";
+    $("alerts-count").textContent = `${page.items.length} recent`;
+    const latest = page.items[0];
+    $("alerts-panel").dataset.health = latest ? (latest.status === "failed" ? "critical" : "good") : "";
+  }
+
+  function setTestAlertBusy(busy) {
+    const button = $("test-alert-button");
+    button.disabled = busy;
+    button.setAttribute("aria-busy", String(busy));
+    $("test-alert-label").textContent = busy ? "Sending…" : "Test alert";
+  }
+
+  // Sends alert.test through the worker's delivery pipeline (retries included), so the
+  // button stays busy until the last attempt ends.
+  async function sendTestAlert() {
+    if ($("test-alert-button").getAttribute("aria-busy") === "true") return;
+    setTestAlertBusy(true);
+    try {
+      const delivery = await api("POST", "api/v1/alerts/test");
+      const attempts = delivery.attempts === 1 ? "1 attempt" : `${delivery.attempts} attempts`;
+      if (delivery.status === "delivered") {
+        notify(`Test alert delivered · HTTP ${delivery.http_status} · ${attempts}`, "ok", { key: "test-alert" });
+      } else {
+        notify(`Test alert failed after ${attempts}: ${delivery.error_summary || "no answer"}`, "error", { key: "test-alert" });
+      }
+    } catch (error) {
+      if (error.code === "webhook_not_configured") {
+        notify("No alert webhook configured: set PULSEOPS_ALERT_WEBHOOK_URL and restart PulseOps to enable alerts.", "warn", { key: "test-alert" });
+      } else if (error.status === 401) {
+        notify("Unauthorized: connect with a valid API token.", "warn", { key: "test-alert" });
+      } else {
+        notify(`Could not send the test alert: ${error.message}`, "error", { key: "test-alert" });
+      }
+      return;
+    } finally {
+      setTestAlertBusy(false);
+    }
+    await refresh();
+  }
+
   function renderFilters(page) {
     for (const button of $("severity-filter").querySelectorAll("button[data-severity]")) {
       button.setAttribute("aria-pressed", String(button.dataset.severity === state.severity));
@@ -1603,10 +1691,11 @@ form.upload .form-error { grid-column: 1 / -1; }
     state.lastReports = page;
     const latest = page.items[0];
     if (latest) {
-      setCard("card-audit", latest.max_severity.toUpperCase(),
-        `${latest.source_name} · ${ago(latest.created_at)}`, SEVERITY_TONES[latest.max_severity]);
+      setCard("card-audit", latest.max_severity.toUpperCase(), ago(latest.created_at), SEVERITY_TONES[latest.max_severity]);
+      $("card-audit").querySelector('[data-field="sub"]').title = `${latest.source_name} · ${formatTime(latest.created_at)}`;
     } else {
       setCard("card-audit", "–", "no reports yet", "neutral");
+      $("card-audit").querySelector('[data-field="sub"]').removeAttribute("title");
     }
     renderFilters(page);
     const ids = new Set(page.items.map((report) => report.id));
@@ -1994,6 +2083,7 @@ form.upload .form-error { grid-column: 1 / -1; }
     if (button) setSeverity(button.dataset.severity);
   });
   $("add-monitor-button").addEventListener("click", openMonitorDialog);
+  $("test-alert-button").addEventListener("click", sendTestAlert);
   $("cancel-monitor-button").addEventListener("click", () => closeMonitorDialog(true));
   $("close-monitor-button").addEventListener("click", () => closeMonitorDialog(false));
   $("monitor-dialog").addEventListener("cancel", (event) => {
