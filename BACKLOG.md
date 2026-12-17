@@ -892,6 +892,55 @@ updates and maintenance windows, rate limiting of the public route, other uptime
       at 1366 and 1440 px.
 - [x] ARCHITECTURE, README, BACKLOG and CHANGELOG updated.
 
+### #54: Edit monitor modal, persistent log watcher offsets, and Dependabot cleanup
+
+**Labels:** `enhancement` `area:api` `area:worker` `area:ci`
+**Depends on:** #36, #38, #52
+**Branch:** `feat/54-edit-monitor-and-watcher-offsets`
+**Refs:** ARCHITECTURE §1, §2, §5, §6.1, §6.3, §6.4, §10.2, §11, §12.5, §13, §14, §15, §16,
+ADR-9, ADR-15.
+
+**Scope**
+- No new dependency; the image stays well under 300 MB.
+- Dashboard **Edit** action on every monitor row and stacked mobile card, between **Pause /
+  Resume** and **Checks**. It reuses the monitor modal in edit mode, pre-filled from
+  `MonitorRead` (name, URL, method, interval, timeout, expected codes, keyword and a new
+  **Verify TLS certificate** switch), and sends only the changed fields through the unchanged
+  `PATCH /api/v1/monitors/{monitor_id}`; a cleared keyword is `null`, no change sends nothing.
+  `422` / `409` / `404` stay in the modal; success toasts and refreshes. History, incidents and
+  alert deliveries are kept. No API contract change.
+- Alembic revision `e53e3a965238`: table `log_watch_offsets` (`path_key` unique, `file_device`
+  and `file_inode` as decimal strings or both `NULL`, `byte_offset` BIGINT ≥ 0, optional
+  `monitor_id` FK `ON DELETE SET NULL`, `updated_at`).
+- Worker watches resume from the saved offset when the file identity matches (or is unknown)
+  and the file is not shorter; restart at byte 0 after a rotation or truncation; start at EOF
+  when nothing was saved. The offset is saved after each handled batch and never past an
+  unfinished trailing line. `audit watch` keeps no position.
+- Dependabot ignores `postgres` semver-major bumps in `docker-compose`; README cleanup (release
+  badge, beta note, Dependabot ecosystems, project tree, watcher and dashboard text). The
+  version in `pyproject.toml` stays `0.2.0` until the release PR.
+
+**Out of scope:** pruning offset rows of paths no longer watched, a CLI to reset a watch's
+offset, persisting `audit watch` positions, content fingerprints against inode reuse, editing
+thresholds, redirects or the cooldown from the dashboard, and the v0.3.0 version bump.
+
+**Acceptance criteria**
+- [x] An **Edit** button between **Pause / Resume** and **Checks** on desktop rows and mobile
+      cards.
+- [x] The modal opens as **Edit monitor**, pre-filled, presets hidden, **Save changes**.
+- [x] `PATCH` with only the changed fields (`keyword: null` to clear); no request when unchanged.
+- [x] `422`, `409 monitor_name_taken` and `404` shown in the modal; success toasts and refreshes;
+      probe runs, incidents and deliveries kept.
+- [x] Headless Chromium, dark and light, at 390, 768, 1366 and 1440 px: no sideways scroll, the
+      monitors table fits at 1366 and 1440 px, zero CSP violations.
+- [x] Migration creates `log_watch_offsets` and downgrades cleanly; `alembic check` is clean.
+- [x] Restart resumes from the saved offset (identity match, size ≥ offset) and audits the lines
+      written meanwhile; rotation and truncation restart at byte 0; no saved row starts at EOF.
+- [x] The offset is saved only after a handled batch and never past a partial line; a crash
+      mid-batch re-audits the batch after a restart.
+- [x] Dependabot ignores `postgres` majors; README aligned; `pyproject.toml` version unchanged.
+- [x] ARCHITECTURE (§12.5, ADR-15 amending ADR-9), README, BACKLOG and CHANGELOG updated.
+
 ---
 
 ## Icebox (post-v0.1; not scheduled)
@@ -911,3 +960,5 @@ updates and maintenance windows, rate limiting of the public route, other uptime
 - Long-range probe history in the web dashboard (#44 charts the latest 30 checks).
 - Status page follow-ups to #52: per-monitor opt-in and display names, incident updates and
   maintenance windows, resolved-incident history, and rate limiting of the anonymous route.
+- Live watcher follow-ups to #54: prune `log_watch_offsets` rows of paths no longer watched, a
+  CLI to reset a watch's offset, and a content fingerprint to tell a reused inode apart.

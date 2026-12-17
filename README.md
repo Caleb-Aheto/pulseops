@@ -6,7 +6,7 @@
 One async service layer, three entry points: CLI, REST API, scheduler worker.</p>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Caleb-Aheto/pulseops/ci.yml?style=flat-square&labelColor=0d1117&label=CI&logo=githubactions&logoColor=white)](https://github.com/Caleb-Aheto/pulseops/actions/workflows/ci.yml)
-![Status](https://img.shields.io/badge/status-v0.2.0--beta-3b82f6?style=flat-square&labelColor=0d1117)
+[![Release](https://img.shields.io/github/v/release/Caleb-Aheto/pulseops?style=flat-square&labelColor=0d1117&color=3b82f6&label=release)](https://github.com/Caleb-Aheto/pulseops/releases)
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&labelColor=0d1117&logo=python&logoColor=white)
 [![License](https://img.shields.io/github/license/Caleb-Aheto/pulseops?style=flat-square&labelColor=0d1117&color=22c55e)](LICENSE)
 
@@ -29,7 +29,7 @@ One async service layer, three entry points: CLI, REST API, scheduler worker.</p
 </div>
 
 > [!IMPORTANT]
-> **Beta (v0.2.0).** Every issue in the v0.1.0 and v0.2.0 [`BACKLOG.md`](BACKLOG.md) is implemented: monitors, the HTTP prober, incidents, the worker, telemetry, the log audit engine, the HTTP API, the CLI and the CI-verified container image, plus the live log watcher, the web dashboard and webhook alerts. Expect breaking changes before 1.0 (see [`CHANGELOG.md`](CHANGELOG.md)). Commands below are tagged with the issue that introduced them, e.g. `[#5]`.
+> **Beta.** The latest release is v0.2.0: monitors, the HTTP prober, incidents, the worker, telemetry, the log audit engine, the HTTP API, the CLI and the CI-verified container image, plus the live log watcher, the web dashboard and webhook alerts. `main` also carries the unreleased v0.3.0 work listed under *Unreleased* in [`CHANGELOG.md`](CHANGELOG.md): TLS expiry tracking, reliable alerts, the public status page, editing monitors from the dashboard and restart-safe log watching. Expect breaking changes before 1.0. Commands below are tagged with the issue that introduced them, e.g. `[#5]`.
 
 ---
 
@@ -47,8 +47,8 @@ PulseOps is a single self-hosted process group that probes endpoints, stores eve
 | **Incident lifecycle** | Opens after *N* consecutive failures and resolves after *M* consecutive successes. A reopen cooldown suppresses flapping. The database enforces at most one open incident per monitor. |
 | **Telemetry** | Uptime %, p50/p95/p99 latency, incident count and downtime over `1h` / `24h` / `7d` / `30d`. |
 | **Log audit** | nginx `combined` or JSON Lines uploads → status/latency aggregates + rule findings (5xx rate, error bursts, slow p95, sensitive-path scans, noisy clients, auth failures). Streaming, memory-bounded, and raw lines are never stored. |
-| **Live log watcher** | `pulseops audit watch` or `PULSEOPS_WATCH_PATHS` in the worker tails log files by polling (no extra dependency; works on Linux, Windows and Docker bind mounts), survives rotation and truncation, never splits a line, and audits each batch of new lines into a normal report. |
-| **Web dashboard** | `GET /dashboard`: a self-contained status page (no extra dependency, no build step) with monitor, incident and audit panels, one-click probe, pause/resume, delete, each monitor's recent checks, acknowledge and log upload, and a 10 s auto-refresh. The page is open, but it reads and acts only through `/api/v1` with your bearer token, which it can remember on your device if you ask it to. |
+| **Live log watcher** | `pulseops audit watch` or `PULSEOPS_WATCH_PATHS` in the worker tails log files by polling (no extra dependency; works on Linux, Windows and Docker bind mounts), survives rotation and truncation, never splits a line, and audits each batch of new lines into a normal report. The worker saves its position after every batch, so a restart picks up the lines written while it was down. |
+| **Web dashboard** | `GET /dashboard`: a self-contained operator console (no extra dependency, no build step) with monitor, incident, alert and audit panels, one-click probe, pause/resume, edit, delete, each monitor's recent checks, acknowledge and log upload, and a 10 s auto-refresh. The page is open, but it reads and acts only through `/api/v1` with your bearer token, which it can remember on your device if you ask it to. |
 | **TLS certificate expiry** | Every scheduled probe of an `https` monitor also reads the server certificate's expiry over a verified, SNI-enabled handshake (standard library only). The API, `monitor show` and the dashboard show the date; the webhook hears about it at 14 days, 7 days and expiry, once per step. A failed check is logged and never affects the probe. |
 | **Webhook alerts** | Set `PULSEOPS_ALERT_WEBHOOK_URL` and the worker POSTs a JSON alert when an incident opens, reopens or resolves, when a monitor's TLS certificate nears or passes expiry, and when a live-watched log batch has warning or critical findings. The payload renders as-is in Discord and Slack. Delivery runs in the background with up to 3 attempts for transient failures, and every delivery is kept in a history you can read and test from the API, the CLI and the dashboard. A slow or failing webhook never delays or rolls back a probe. |
 | **Three entry points** | Typer CLI, FastAPI REST API (bearer auth, RFC 9457 `problem+json` errors), singleton APScheduler worker. All three call the same service layer in-process. |
@@ -153,7 +153,7 @@ export PULSEOPS_WATCH_INTERVAL_SECONDS=30     # default 5
 uv run pulseops worker
 ```
 
-The worker starts at the end of each file and does not remember offsets across restarts. In Docker, bind-mount the log directory read-only into the `worker` service and use the container path. Rules run per batch, so a longer interval gives rate rules such as AUD001 enough requests to fire. Details: [ARCHITECTURE §12.5](ARCHITECTURE.md#125-live-log-watcher-serviceslog_watchpy-v02).
+The worker remembers where it stopped in each file (the `log_watch_offsets` table, written after every audited batch and never past a half-written line), so after a restart or crash it audits the lines written while it was down on its first poll. A file that was rotated or truncated in the meantime is read from byte 0, and a file it has never watched starts at its current end, so a large existing log is not re-ingested. A crash in the middle of a batch audits that batch again after the restart (at least once, never skipped). `pulseops audit watch` keeps no position. On Windows the file identity comes from the volume serial number and file index; a share that reports no file index (inode 0) falls back to size checks only. In Docker, bind-mount the log directory read-only into the `worker` service and use the container path. Rules run per batch, so a longer interval gives rate rules such as AUD001 enough requests to fire. Details: [ARCHITECTURE §12.5](ARCHITECTURE.md#125-live-log-watcher-serviceslog_watchpy-v02).
 
 ## API quickstart
 
@@ -190,12 +190,12 @@ curl -s -H "$AUTH" "$API/alerts/deliveries?status=failed&limit=25"
 
 ### Web dashboard
 
-`pulseops serve` also serves a status page at <http://127.0.0.1:8000/dashboard>. It needs no Node, npm or extra package: the API serves one HTML file with inline CSS and vanilla JavaScript.
+`pulseops serve` also serves an operator dashboard at <http://127.0.0.1:8000/dashboard>. It needs no Node, npm or extra package: the API serves one HTML file with inline CSS and vanilla JavaScript.
 
 - **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**; the bar then collapses to a **Connected** status tag. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. Tick **Remember token on this device** to keep it in `localStorage` instead, so reloads, new tabs and browser restarts stay connected (leave it unticked on shared machines). **Disconnect** forgets it everywhere and clears the panels. Without a configured token the API is open and the page loads straight away.
 - **Time window.** `1h`, `24h` (default), `7d` or `30d`: the uptime and latency columns follow it. **Refresh** reloads now (its icon spins while loading).
 - **Summary cards.** Readiness (`/readyz`), monitors, up, down, paused, open incidents and the latest audit severity, in one flat strip.
-- **Monitors.** Status, URL, a 30-check heartbeat bar (hover a tick for its time, HTTP status and latency), uptime %, p50/p95/p99 latency over the chosen window, **TLS** days left (`64d`; amber from 14 days, crimson from 7 days and `exp` once expired; `—` for HTTP or not yet known) and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (headed by the exact TLS certificate expiry in UTC, then a response-time chart of the last 30 checks with p50/p95/p99, then the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **Add monitor** (a modal with Healthz, Web Page and REST API presets).
+- **Monitors.** Status, URL, a 30-check heartbeat bar (hover a tick for its time, HTTP status and latency), uptime %, p50/p95/p99 latency over the chosen window, **TLS** days left (`64d`; amber from 14 days, crimson from 7 days and `exp` once expired; `—` for HTTP or not yet known) and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (headed by the exact TLS certificate expiry in UTC, then a response-time chart of the last 30 checks with p50/p95/p99, then the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Edit** (the monitor modal pre-filled with its name, URL, method, interval, timeout, expected codes, keyword and **Verify TLS**; **Save changes** sends only what you changed, keeps its checks, incidents and alert deliveries, and shows validation or name conflicts in the modal), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **Add monitor** (the same modal with Healthz, Web Page and REST API presets).
 - **Incidents.** Open first, then the most recent, with status badges, a derived severity (critical while open and unacknowledged) and **Acknowledge**.
 - **Alerts.** The 25 latest webhook deliveries (time, event, monitor, status, attempts, HTTP status and the title or error), and a **Test alert** button that sends a harmless `alert.test` and reports the result in a toast, including how to set `PULSEOPS_ALERT_WEBHOOK_URL` when none is configured.
 - **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, severity filter pills, findings AUD001–AUD007 with colour-coded rule badges grouped by severity on demand, and a drag-and-drop upload zone for a one-off log check.
@@ -323,7 +323,7 @@ Environment variables prefixed `PULSEOPS_` (a `.env` file is also read). Full ta
 | Coverage | `--cov` with branch coverage, fail under **85 %** |
 | Databases | Test matrix on SQLite (Python 3.12 / 3.13 / 3.14) plus a real PostgreSQL job |
 | Architecture | `tests/test_architecture.py` rejects cross-layer imports |
-| Supply chain | Actions pinned to commit SHAs; Dependabot for `uv` and `github-actions`; `uv.lock` enforced in CI |
+| Supply chain | Actions pinned to commit SHAs; weekly Dependabot for `uv`, Docker base images, Compose service images and GitHub Actions (PostgreSQL stays on 17: majors are moved by hand); `uv.lock` enforced in CI |
 
 ```bash
 uv sync
@@ -337,23 +337,23 @@ uv run pytest --cov
 ```text
 pulseops/
 ├── .github/               CI (ruff, pytest on SQLite + PostgreSQL, Docker smoke test), image release, Dependabot, CODEOWNERS, issue forms
-├── src/pulseops/          ← lands with #2–#13
+├── src/pulseops/
 │   ├── core/              settings, error hierarchy, clock, logging
-│   ├── domain/            pure: enums, incident_policy state machine, tls_policy, stats
+│   ├── domain/            pure: enums, incident_policy state machine, tls_policy, public_status, stats
 │   ├── db/                models, async engine, SQLite pragmas, Alembic migrations
-│   ├── repositories/      monitors, probe_runs, incidents, audit_reports, alert_deliveries
+│   ├── repositories/      monitors, probe_runs, incidents, audit_reports, alert_deliveries, log_watch_offsets
 │   ├── schemas/           Pydantic v2 I/O models shared by API and CLI --json
-│   ├── services/          monitors, probing, incidents, uptime, audits, log_watch, retention, alerts
+│   ├── services/          monitors, probing, incidents, uptime, audits, log_watch (+ offsets), retention, alerts, public_status
 │   ├── probes/            HttpProber, TlsInspector, ProbeSpec / ProbeResult
 │   ├── audit/             parsers (jsonl, nginx) → aggregator → rules AUD001–AUD007
 │   ├── worker/            scheduler, reconciler, runner (SIGINT/SIGTERM shutdown)
-│   ├── api/               app factory, deps, problem+json handlers, routers
+│   ├── api/               app factory, deps, problem+json handlers, routers, static dashboard and status pages
 │   └── cli/               Typer app, command groups, rich output
 ├── tests/                 mirrors src/ one-to-one + import-layer enforcement
 ├── Dockerfile             multi-stage uv builder → slim non-root runtime
 ├── compose.yaml           postgres + api + worker
 ├── ARCHITECTURE.md        design, data model, API contract, decision log
-├── BACKLOG.md             sequenced issues #2–#14 (v0.1.0), #36–#46 (v0.2.x) and #48–#50 (v0.3.0)
+├── BACKLOG.md             sequenced issues #2–#14 (v0.1.0), #36–#46 (v0.2.x) and #48–#54 (v0.3.0)
 ├── CLAUDE.md              workflow and coding rules (agents and humans)
 ├── CONTRIBUTING.md · SECURITY.md · LICENSE
 ├── pyproject.toml         deps, scripts, ruff, pytest, coverage, alembic
@@ -396,6 +396,7 @@ pulseops/
 - [x] #48: TLS certificate expiry tracking and warning alerts
 - [x] #50: Reliable alerts: webhook retries, delivery history, test alert
 - [x] #52: Public status page, responsive mobile layout, favicon and typography polish
+- [x] #54: Edit monitors from the dashboard, crash-safe live log watcher offsets, Dependabot cleanup
 
 **Post-0.1 (icebox)**
 - [ ] Email notifications, multiple alert targets, per-monitor routing and alert cooldowns
