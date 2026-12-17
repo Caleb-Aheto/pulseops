@@ -18,6 +18,7 @@ from pulseops.domain.enums import (
     ProbeOutcome,
     ProbeTrigger,
     Severity,
+    TlsAlertLevel,
 )
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -90,6 +91,8 @@ async def test_monitor_defaults_are_applied_on_insert(session: AsyncSession):
     assert monitor.consecutive_successes == 0
     assert monitor.last_probe_at is None
     assert monitor.last_status_change_at is None
+    assert monitor.tls_expires_at is None
+    assert monitor.tls_alert_level is TlsAlertLevel.NONE
     assert monitor.created_at.utcoffset() == timedelta(0)
     assert monitor.updated_at >= monitor.created_at
 

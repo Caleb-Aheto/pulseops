@@ -18,6 +18,7 @@ from pulseops.domain.enums import (
     ProbeOutcome,
     ProbeTrigger,
     Severity,
+    TlsAlertLevel,
 )
 
 
@@ -66,6 +67,13 @@ class Monitor(TimestampMixin, Base):
     consecutive_successes: Mapped[int] = mapped_column(default=0)
     last_probe_at: Mapped[datetime | None]
     last_status_change_at: Mapped[datetime | None]
+    # The leaf TLS certificate of an https target (ARCHITECTURE §7.3).
+    tls_expires_at: Mapped[datetime | None]
+    tls_alert_level: Mapped[TlsAlertLevel] = mapped_column(
+        str_enum(TlsAlertLevel, "tls_alert_level"),
+        default=TlsAlertLevel.NONE,
+        server_default=TlsAlertLevel.NONE.value,
+    )
 
     probe_runs: Mapped[list["ProbeRun"]] = relationship(
         back_populates="monitor", lazy="raise", passive_deletes=True
