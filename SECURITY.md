@@ -11,7 +11,8 @@ PulseOps is in **beta** (pre-1.0). Fixes land on `main` and in the most recent r
 | Version | Supported |
 |---|---|
 | `main` | ✅ |
-| `0.2.x` | ✅ |
+| `0.3.x` | ✅ |
+| `0.2.x` | ❌ |
 | `0.1.x` | ❌ |
 | anything older | ❌ |
 

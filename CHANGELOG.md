@@ -121,6 +121,9 @@ status page is **on by default** and shows monitor names; set
   shows the latest GitHub release instead of a hand-written status badge and lists every
   Dependabot ecosystem; its beta note, `docker pull` tag and roadmap now point at v0.3.0.
 
+- **Supported versions**: `SECURITY.md` now lists `0.3.x` as supported and `0.2.x` as
+  unsupported. Only `0.3.x` and `main` receive security fixes now.
+
 ### Security
 
 - `GET /status` and `GET /api/v1/public/status` are anonymous by design, even with
