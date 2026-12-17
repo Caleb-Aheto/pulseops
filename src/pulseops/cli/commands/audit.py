@@ -23,6 +23,7 @@ from pulseops.domain.enums import LogFormat, Severity
 from pulseops.schemas.audits import AuditReportRead, AuditReportSummary
 from pulseops.schemas.common import Page
 from pulseops.schemas.monitors import MonitorRead
+from pulseops.services.alert_deliveries import AlertDeliveryService
 from pulseops.services.alerts import open_alert_notifier
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import (
@@ -133,7 +134,11 @@ async def _watch(
     with stop_on_signals(stop):
         async with (
             session_factory_scope() as session_factory,
-            open_alert_notifier(settings) as notifier,
+            open_alert_notifier(
+                settings,
+                recorder=AlertDeliveryService(session_factory, clock, settings),
+                clock=clock,
+            ) as notifier,
         ):
             found = await _monitor(session_factory, clock, monitor)
             target = (

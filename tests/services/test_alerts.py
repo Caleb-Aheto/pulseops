@@ -15,11 +15,14 @@ import httpx
 import pytest
 import respx
 from pydantic import SecretStr
-from tests.conftest import FROZEN_START
+from sqlalchemy.exc import OperationalError
+from tests.conftest import FROZEN_START, FrozenClock
 
 from pulseops import __version__
 from pulseops.core.config import Settings
+from pulseops.core.errors import DatabaseUnavailableError
 from pulseops.domain.enums import (
+    AlertDeliveryStatus,
     AlertEvent,
     AuditStatus,
     IncidentStatus,
@@ -31,21 +34,34 @@ from pulseops.domain.incident_policy import Action
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.schemas.incidents import IncidentRead
 from pulseops.services.alerts import (
+    ALERT_MAX_ATTEMPTS,
+    ALERT_TIMEOUT_SECONDS,
     CHAT_TEXT_LIMIT,
+    ERROR_SUMMARY_LIMIT,
+    TITLE_LIMIT,
     USER_AGENT,
     Alert,
     AlertMonitor,
     AlertTls,
+    DeliveryOutcome,
     NullNotifier,
     WebhookNotifier,
     alert_payload,
     audit_alert,
     chat_text,
     days_left,
+    describe_error,
+    describe_status,
     format_duration,
     incident_alert,
+    is_retryable_error,
+    is_retryable_status,
     open_alert_notifier,
+    retry_delay,
+    sanitize_error_summary,
     tls_alert,
+    url_secret_parts,
+    webhook_test_alert,
 )
 
 LOGGER = "pulseops.services.alerts"
@@ -121,6 +137,21 @@ def opened_alert() -> Alert:
     alert = incident_alert(Action.OPEN, MONITOR, make_incident(), FROZEN_START)
     assert alert is not None
     return alert
+
+
+class FakeSleep:
+    """An injected ``sleep`` that records each delay and returns at once (no real waits)."""
+
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.delays.append(seconds)
+
+
+@pytest.fixture
+def sleeps() -> FakeSleep:
+    return FakeSleep()
 
 
 @pytest.fixture
@@ -488,9 +519,10 @@ async def test_deliver_posts_the_payload_as_json(
 
     async with httpx.AsyncClient() as client:
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            delivered = await WebhookNotifier(client, WEBHOOK_URL).deliver(alert)
+            outcome = await WebhookNotifier(client, WEBHOOK_URL).deliver(alert)
 
-    assert delivered is True
+    assert outcome.delivered is True
+    assert (outcome.attempts, outcome.http_status, outcome.error_summary) == (1, 204, None)
     request = route.calls.last.request
     assert request.headers["content-type"] == "application/json"
     assert json.loads(request.content) == alert_payload(alert)
@@ -498,6 +530,7 @@ async def test_deliver_posts_the_payload_as_json(
     assert _fields(sent) == {
         "alert_event": "incident.opened",
         "host": "hooks.example.test",
+        "attempts": 1,
         "status_code": 204,
     }
     assert WEBHOOK_URL not in caplog.text
@@ -505,19 +538,21 @@ async def test_deliver_posts_the_payload_as_json(
 
 
 @pytest.mark.parametrize(
-    ("response", "fields"),
+    ("response", "attempts", "fields"),
     [
-        (httpx.Response(500), {"status_code": 500}),
-        (httpx.Response(404), {"status_code": 404}),
-        (httpx.Response(302, headers={"Location": "https://x.test/"}), {"status_code": 302}),
-        (httpx.ConnectError("refused"), {"error_class": "ConnectError"}),
-        (httpx.ReadTimeout("slow"), {"error_class": "ReadTimeout"}),
+        (httpx.Response(500), 3, {"status_code": 500}),
+        (httpx.Response(404), 1, {"status_code": 404}),
+        (httpx.Response(302, headers={"Location": "https://x.test/"}), 1, {"status_code": 302}),
+        (httpx.ConnectError("refused"), 3, {"error_class": "ConnectError"}),
+        (httpx.ReadTimeout("slow"), 3, {"error_class": "ReadTimeout"}),
     ],
 )
-async def test_failed_delivery_logs_a_warning_and_returns_false(
+async def test_failed_delivery_logs_a_warning_and_returns_a_failed_outcome(
     router: respx.MockRouter,
     caplog: pytest.LogCaptureFixture,
+    sleeps: FakeSleep,
     response: httpx.Response | Exception,
+    attempts: int,
     fields: dict[str, object],
 ):
     route = router.post(WEBHOOK_URL)
@@ -527,15 +562,19 @@ async def test_failed_delivery_logs_a_warning_and_returns_false(
         route.mock(return_value=response)
 
     async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps)
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            delivered = await WebhookNotifier(client, WEBHOOK_URL).deliver(opened_alert())
+            outcome = await notifier.deliver(opened_alert())
 
-    assert delivered is False
+    assert outcome.delivered is False
+    assert outcome.attempts == attempts
+    assert route.call_count == attempts
     [failed] = _records(caplog, "alert.failed")
     assert failed.levelno == logging.WARNING
     assert _fields(failed) == {
         "alert_event": "incident.opened",
         "host": "hooks.example.test",
+        "attempts": attempts,
         **fields,
     }
     assert not _records(caplog, "alert.sent")
@@ -543,7 +582,7 @@ async def test_failed_delivery_logs_a_warning_and_returns_false(
 
 
 async def test_delivery_past_the_deadline_is_abandoned(
-    router: respx.MockRouter, caplog: pytest.LogCaptureFixture
+    router: respx.MockRouter, caplog: pytest.LogCaptureFixture, sleeps: FakeSleep
 ):
     gate = asyncio.Event()
 
@@ -554,13 +593,15 @@ async def test_delivery_past_the_deadline_is_abandoned(
     router.post(WEBHOOK_URL).mock(side_effect=hang)
 
     async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, timeout=0)
+        notifier = WebhookNotifier(client, WEBHOOK_URL, timeout=0, sleep=sleeps)
         with caplog.at_level(logging.WARNING, logger=LOGGER):
-            delivered = await notifier.deliver(opened_alert())
+            outcome = await notifier.deliver(opened_alert())
 
-    assert delivered is False
+    assert outcome.delivered is False
+    assert outcome.error_summary == "TimeoutError: no answer in time"
     [failed] = _records(caplog, "alert.failed")
     assert _fields(failed)["error_class"] == "TimeoutError"
+    assert _fields(failed)["attempts"] == 3  # a deadline miss is transient: retried
 
 
 async def test_notify_returns_before_the_webhook_answers(router: respx.MockRouter):
@@ -676,7 +717,345 @@ async def test_open_alert_notifier_never_follows_redirects(
     async with open_alert_notifier(configured) as notifier:
         assert isinstance(notifier, WebhookNotifier)
         with caplog.at_level(logging.WARNING, logger=LOGGER):
-            assert await notifier.deliver(opened_alert()) is False
+            assert (await notifier.deliver(opened_alert())).delivered is False
 
     [failed] = _records(caplog, "alert.failed")
     assert _fields(failed)["status_code"] == 307
+
+
+# --- #50: retries, delivery outcomes, secret scrubbing, shutdown -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("status_code", "retryable"),
+    [
+        (429, True),
+        (500, True),
+        (502, True),
+        (503, True),
+        (599, True),
+        (400, False),
+        (401, False),
+        (403, False),
+        (404, False),
+        (408, False),
+        (410, False),
+        (422, False),
+        (301, False),
+        (307, False),
+    ],
+)
+def test_only_429_and_5xx_answers_are_retryable(status_code: int, retryable: bool):
+    assert is_retryable_status(status_code) is retryable
+
+
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        (httpx.ConnectError("refused"), True),
+        (httpx.ConnectTimeout("slow"), True),
+        (httpx.ReadTimeout("slow"), True),
+        (httpx.WriteError("reset"), True),
+        (httpx.RemoteProtocolError("bad answer"), True),
+        (TimeoutError(), True),
+        (httpx.UnsupportedProtocol("ftp"), False),
+        (httpx.LocalProtocolError("bad request"), False),
+        (httpx.InvalidURL("bad"), False),
+    ],
+)
+def test_only_network_timeout_and_protocol_errors_are_retryable(error: Exception, retryable: bool):
+    assert is_retryable_error(error) is retryable
+
+
+def test_backoff_doubles_from_one_second():
+    assert [retry_delay(attempt) for attempt in (1, 2, 3)] == [1.0, 2.0, 4.0]
+    assert ALERT_MAX_ATTEMPTS == 3
+    assert ALERT_TIMEOUT_SECONDS == 5.0
+
+
+async def test_a_transient_failure_is_retried_until_the_webhook_accepts(
+    router: respx.MockRouter, caplog: pytest.LogCaptureFixture, sleeps: FakeSleep
+):
+    route = router.post(WEBHOOK_URL).mock(
+        side_effect=[httpx.Response(503), httpx.ConnectError("refused"), httpx.Response(204)]
+    )
+
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps)
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            outcome = await notifier.deliver(opened_alert())
+
+    assert outcome.delivered is True
+    assert (outcome.attempts, outcome.http_status, outcome.error_summary) == (3, 204, None)
+    assert route.call_count == 3
+    assert sleeps.delays == [1.0, 2.0]
+    assert [_fields(record) for record in _records(caplog, "alert.retrying")] == [
+        {
+            "alert_event": "incident.opened",
+            "host": "hooks.example.test",
+            "attempt": 1,
+            "delay_seconds": 1.0,
+            "status_code": 503,
+        },
+        {
+            "alert_event": "incident.opened",
+            "host": "hooks.example.test",
+            "attempt": 2,
+            "delay_seconds": 2.0,
+            "error_class": "ConnectError",
+        },
+    ]
+    [sent] = _records(caplog, "alert.sent")
+    assert _fields(sent)["attempts"] == 3
+    assert not _records(caplog, "alert.failed")
+
+
+async def test_429_is_retried_at_most_three_times_in_total(
+    router: respx.MockRouter, sleeps: FakeSleep
+):
+    route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(429))
+
+    async with httpx.AsyncClient() as client:
+        outcome = await WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps).deliver(opened_alert())
+
+    assert route.call_count == 3
+    assert sleeps.delays == [1.0, 2.0]
+    assert outcome.status is AlertDeliveryStatus.FAILED
+    assert (outcome.attempts, outcome.http_status) == (3, 429)
+    assert outcome.error_summary == "HTTP 429 Too Many Requests"
+
+
+@pytest.mark.parametrize(
+    ("status_code", "summary"),
+    [
+        (400, "HTTP 400 Bad Request"),
+        (401, "HTTP 401 Unauthorized"),
+        (404, "HTTP 404 Not Found"),
+        (301, "HTTP 301 Moved Permanently (redirects are not followed)"),
+    ],
+)
+async def test_other_non_2xx_answers_fail_at_once_without_a_retry(
+    router: respx.MockRouter, sleeps: FakeSleep, status_code: int, summary: str
+):
+    route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(status_code))
+
+    async with httpx.AsyncClient() as client:
+        outcome = await WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps).deliver(opened_alert())
+
+    assert route.call_count == 1
+    assert sleeps.delays == []
+    assert (outcome.attempts, outcome.http_status, outcome.error_summary) == (
+        1,
+        status_code,
+        summary,
+    )
+
+
+async def test_the_outcome_describes_the_alert_and_its_timing(
+    router: respx.MockRouter, sleeps: FakeSleep
+):
+    router.post(WEBHOOK_URL).mock(return_value=httpx.Response(200))
+    clock = FrozenClock()
+
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps, clock=clock)
+        outcome = await notifier.deliver(opened_alert())
+
+    assert isinstance(outcome, DeliveryOutcome)
+    assert outcome.event_type is AlertEvent.INCIDENT_OPENED
+    assert outcome.severity is Severity.CRITICAL
+    assert outcome.title == "payments-api is down: status_mismatch"
+    assert (outcome.monitor_id, outcome.monitor_name) == (MONITOR.id, MONITOR.name)
+    assert outcome.created_at == outcome.completed_at == FROZEN_START
+
+
+async def test_a_long_title_is_cut_to_the_stored_length(router: respx.MockRouter):
+    router.post(WEBHOOK_URL).mock(return_value=httpx.Response(200))
+    alert = Alert(AlertEvent.TEST, "x" * 400, Severity.INFO, "summary", FROZEN_START)
+
+    async with httpx.AsyncClient() as client:
+        outcome = await WebhookNotifier(client, WEBHOOK_URL).deliver(alert)
+
+    assert len(outcome.title) == TITLE_LIMIT
+    assert outcome.title.endswith("…")
+
+
+# The webhook URL as httpx would quote it in an error message.
+SECRET_MESSAGE = f"[Errno 111] Connection refused for url '{WEBHOOK_URL}'"
+
+
+async def test_error_summaries_and_logs_never_contain_the_webhook_url(
+    router: respx.MockRouter, caplog: pytest.LogCaptureFixture, sleeps: FakeSleep
+):
+    router.post(WEBHOOK_URL).mock(side_effect=httpx.ConnectError(SECRET_MESSAGE))
+    recorder = RecordingRecorder()
+
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps, recorder=recorder)
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            outcome = await notifier.deliver(opened_alert())
+
+    assert outcome.error_summary == "ConnectError: network error"
+    assert recorder.outcomes == [outcome]
+    for text in (caplog.text, repr(outcome)):
+        assert "secret-path-token" not in text
+        assert "/services/T000" not in text
+
+
+def test_url_secret_parts_cover_the_url_its_path_and_its_query():
+    url = "https://hooks.example.test/api/webhooks/123/abcdefgh?token=sup3rs3cret"
+
+    parts = url_secret_parts(url)
+
+    assert parts[0] == url  # longest first, so the whole URL is replaced before its parts
+    assert "/api/webhooks/123/abcdefgh" in parts
+    assert "token=sup3rs3cret" in parts
+    assert "/api/webhooks/123/abcdefgh?token=sup3rs3cret" in parts
+    assert all(len(part) >= 8 for part in parts)
+
+
+def test_sanitize_error_summary_scrubs_secrets_control_characters_and_length():
+    secrets = url_secret_parts(WEBHOOK_URL)
+
+    text = sanitize_error_summary(
+        f"failed {WEBHOOK_URL}\nthen /services/T000/B000/secret-path-token", secrets
+    )
+
+    assert text == "failed *** then ***"
+    assert len(sanitize_error_summary("y" * 1000, secrets)) == ERROR_SUMMARY_LIMIT
+    assert sanitize_error_summary("plain", []) == "plain"
+
+
+@pytest.mark.parametrize(
+    ("error", "summary"),
+    [
+        (httpx.ConnectError(SECRET_MESSAGE), "ConnectError: network error"),
+        (httpx.ReadTimeout(SECRET_MESSAGE), "ReadTimeout: no answer in time"),
+        (TimeoutError(), "TimeoutError: no answer in time"),
+        (httpx.RemoteProtocolError(SECRET_MESSAGE), "RemoteProtocolError: protocol error"),
+        (httpx.UnsupportedProtocol(SECRET_MESSAGE), "UnsupportedProtocol: invalid webhook URL"),
+        (httpx.LocalProtocolError(SECRET_MESSAGE), "LocalProtocolError: request failed"),
+    ],
+)
+def test_describe_error_uses_the_class_never_the_message(error: Exception, summary: str):
+    assert describe_error(error) == summary
+
+
+def test_describe_status_names_the_standard_phrase_only():
+    assert describe_status(503) == "HTTP 503 Service Unavailable"
+    assert describe_status(299) == "HTTP 299"  # not a standard status: no phrase
+
+
+class RecordingRecorder:
+    """A ``DeliveryRecorder`` that keeps every outcome in memory."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.outcomes: list[DeliveryOutcome] = []
+        self._error = error
+
+    async def record(self, outcome: DeliveryOutcome) -> None:
+        if self._error is not None:
+            raise self._error
+        self.outcomes.append(outcome)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [DatabaseUnavailableError("Database unavailable: locked"), OperationalError("x", {}, None)],
+)
+async def test_a_recorder_failure_is_logged_and_never_raised(
+    router: respx.MockRouter, caplog: pytest.LogCaptureFixture, error: Exception
+):
+    router.post(WEBHOOK_URL).mock(return_value=httpx.Response(204))
+
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL, recorder=RecordingRecorder(error))
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            outcome = await notifier.deliver(opened_alert())
+
+    assert outcome.delivered is True
+    [record_failed] = _records(caplog, "alert.record_failed")
+    assert _fields(record_failed) == {
+        "alert_event": "incident.opened",
+        "delivery_id": str(outcome.id),
+        "error_class": type(error).__name__,
+    }
+
+
+async def test_closing_wakes_a_pending_backoff_at_once_and_records_the_failure(
+    router: respx.MockRouter, caplog: pytest.LogCaptureFixture
+):
+    started = asyncio.Event()
+
+    async def never_wakes(seconds: float) -> None:
+        started.set()
+        await asyncio.Event().wait()  # a backoff that would never end on its own
+
+    route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(503))
+    recorder = RecordingRecorder()
+
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=never_wakes, recorder=recorder)
+        notifier.notify(opened_alert())
+        await started.wait()  # the delivery is now sleeping before its second attempt
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            await notifier.aclose(grace_seconds=60)
+
+    assert notifier.pending == 0
+    assert route.call_count == 1
+    [outcome] = recorder.outcomes
+    assert outcome.status is AlertDeliveryStatus.FAILED
+    assert outcome.attempts == 1
+    assert outcome.error_summary == (
+        "Retry abandoned at shutdown after 1 attempt(s); last: HTTP 503 Service Unavailable"
+    )
+    [failed] = _records(caplog, "alert.failed")
+    assert _fields(failed)["abandoned"] is True
+    assert not _records(caplog, "alert.cancelled")  # woken, not cancelled
+
+
+async def test_no_retry_starts_once_the_notifier_is_closing(
+    router: respx.MockRouter, sleeps: FakeSleep
+):
+    route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(500))
+
+    async with httpx.AsyncClient() as client:
+        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps)
+        await notifier.aclose()
+        outcome = await notifier.deliver(opened_alert())
+
+    assert route.call_count == 1
+    assert sleeps.delays == []
+    assert outcome.attempts == 1
+    assert outcome.error_summary is not None
+    assert outcome.error_summary.startswith("Retry abandoned at shutdown")
+
+
+async def test_open_alert_notifier_hands_deliveries_to_its_recorder(
+    router: respx.MockRouter, settings: Settings
+):
+    router.post(WEBHOOK_URL).mock(return_value=httpx.Response(204))
+    configured = settings.model_copy(update={"alert_webhook_url": SecretStr(WEBHOOK_URL)})
+    recorder = RecordingRecorder()
+
+    async with open_alert_notifier(configured, recorder=recorder) as notifier:
+        notifier.notify(opened_alert())
+
+    [outcome] = recorder.outcomes
+    assert outcome.delivered is True
+
+
+def test_the_test_alert_is_harmless_info_without_a_monitor():
+    alert = webhook_test_alert(FROZEN_START)
+    payload = alert_payload(alert)
+
+    assert payload["event"] == "alert.test"
+    assert payload["severity"] == "info"
+    assert payload["title"] == "PulseOps test alert"
+    assert "No action is needed" in str(payload["summary"])
+    assert payload["monitor"] is None
+    assert payload["incident"] is None
+    assert payload["timestamp"] == "2026-01-01T12:00:00Z"
+    assert payload["allowed_mentions"] == {"parse": []}
+    assert str(payload["content"]).startswith("[PulseOps] INFO: PulseOps test alert")
+    assert payload["text"] == payload["content"]

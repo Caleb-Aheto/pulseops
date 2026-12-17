@@ -3,18 +3,21 @@
 Callers build an :class:`Alert` with the pure builders here, **after** their transaction has
 committed, and hand it to an :class:`AlertNotifier`. The webhook notifier posts it from a
 background task, so a slow or failing webhook can never delay or roll back a probe, incident
-or audit transaction. Delivery is best effort: no retries and no delivery log. Network
-errors, timeouts and non-2xx answers are logged as ``alert.failed`` and dropped.
+or audit transaction. Delivery retries transient failures (network and timeout errors, HTTP 429
+and 5xx) up to three attempts with a 1 s, then 2 s backoff, and every finished delivery is
+recorded once in ``alert_deliveries`` (ADR-13). Closing the notifier wakes deliveries waiting
+between retries at once, so shutdown never waits for a backoff.
 
 The payload is one JSON object. Its ``content`` (Discord) and ``text`` (Slack) fields carry a
 ready-to-read message, so a chat incoming webhook renders it without any adapter.
 """
 
 import asyncio
+import http
 import logging
 import math
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -22,19 +25,39 @@ from typing import Final, Protocol
 from urllib.parse import urlsplit
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 
 from pulseops import __version__
+from pulseops.core.clock import Clock, SystemClock
 from pulseops.core.config import Settings
+from pulseops.core.errors import PulseOpsError
 from pulseops.core.logging import log_event
-from pulseops.domain.enums import AlertEvent, AuditStatus, Severity, TlsAlertLevel
+from pulseops.domain.enums import (
+    AlertDeliveryStatus,
+    AlertEvent,
+    AuditStatus,
+    Severity,
+    TlsAlertLevel,
+)
 from pulseops.domain.incident_policy import Action
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.schemas.incidents import IncidentRead
 
 logger = logging.getLogger(__name__)
 
-# Hard deadline for one delivery: connect, send and the response status line.
+type Sleep = Callable[[float], Awaitable[None]]
+
+# Hard deadline for one attempt: connect, send and the response status line.
 ALERT_TIMEOUT_SECONDS: Final = 5.0
+# Attempts per alert: the first one plus two retries (ADR-13).
+ALERT_MAX_ATTEMPTS: Final = 3
+# The wait before retry n is ALERT_RETRY_BACKOFF_SECONDS * 2 ** (n - 1): 1 s, then 2 s.
+ALERT_RETRY_BACKOFF_SECONDS: Final = 1.0
+# Stored lengths: `alert_deliveries.title` holds 256 characters, `error_summary` 512.
+TITLE_LIMIT: Final = 256
+ERROR_SUMMARY_LIMIT: Final = 256
+# A part of the webhook URL shorter than this is not scrubbed (it would mangle plain words).
+_MIN_SECRET_PART: Final = 8
 # Deliveries in flight at once; beyond this, new alerts are dropped (``alert.dropped``).
 MAX_PENDING_ALERTS: Final = 100
 # How long closing the notifier waits for deliveries in flight before cancelling them.
@@ -223,6 +246,18 @@ def tls_alert(
     )
 
 
+def webhook_test_alert(now: datetime) -> Alert:
+    """The harmless ``alert.test`` alert: proves the webhook works and asks for no action."""
+    return Alert(
+        AlertEvent.TEST,
+        "PulseOps test alert",
+        Severity.INFO,
+        "This is a test alert from PulseOps to confirm that the alert webhook works. "
+        "No action is needed.",
+        now,
+    )
+
+
 def _truncate(text: str, limit: int = CHAT_TEXT_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -318,6 +353,127 @@ def alert_payload(alert: Alert) -> JsonObject:
     }
 
 
+# --- delivery outcome, retry classification, error summaries -----------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryOutcome:
+    """How one alert's delivery ended, as ``alert_deliveries`` records it (ADR-13)."""
+
+    id: uuid.UUID
+    event_type: AlertEvent
+    severity: Severity
+    title: str
+    monitor_id: uuid.UUID | None
+    monitor_name: str | None
+    status: AlertDeliveryStatus
+    attempts: int
+    http_status: int | None  # the final attempt's HTTP status, if it got an answer
+    error_summary: str | None  # sanitized: never the webhook URL or any part of it
+    created_at: datetime
+    completed_at: datetime
+
+    @property
+    def delivered(self) -> bool:
+        """Whether the webhook answered 2xx."""
+        return self.status is AlertDeliveryStatus.DELIVERED
+
+
+class DeliveryRecorder(Protocol):
+    """Persists a finished delivery (``AlertDeliveryService`` in production)."""
+
+    async def record(self, outcome: DeliveryOutcome) -> None:
+        """Store ``outcome``; may raise ``PulseOpsError`` or ``SQLAlchemyError``."""
+        ...
+
+
+# Transient errors worth another attempt; anything else (an invalid URL, an unsupported
+# scheme, a local protocol error) fails the same way every time.
+_RETRYABLE_ERRORS: Final = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+    TimeoutError,
+)
+
+
+def is_retryable_status(status_code: int) -> bool:
+    """HTTP 429 and 5xx are transient; any other non-2xx answer is final (ADR-13)."""
+    return status_code == http.HTTPStatus.TOO_MANY_REQUESTS or 500 <= status_code <= 599
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """Network errors, timeouts and a broken answer are transient (ADR-13)."""
+    return isinstance(exc, _RETRYABLE_ERRORS)
+
+
+def retry_delay(attempt: int, base: float = ALERT_RETRY_BACKOFF_SECONDS) -> float:
+    """The wait after failed attempt ``attempt`` (1-based): ``base``, then ``2 * base``, ..."""
+    return base * 2 ** (attempt - 1)
+
+
+def describe_status(status_code: int) -> str:
+    """``"HTTP 503 Service Unavailable"``: the code and its standard phrase, never the body."""
+    try:
+        phrase = http.HTTPStatus(status_code).phrase
+    except ValueError:
+        phrase = ""
+    text = f"HTTP {status_code} {phrase}".rstrip()
+    if 300 <= status_code < 400:
+        text += " (redirects are not followed)"
+    return text
+
+
+def describe_error(exc: BaseException) -> str:
+    """``"ConnectError: network error"``: the class and a fixed phrase, never ``str(exc)``.
+
+    httpx error messages can quote the request URL, which holds the webhook's secret.
+    """
+    if isinstance(exc, httpx.TimeoutException | TimeoutError):
+        what = "no answer in time"
+    elif isinstance(exc, httpx.NetworkError):
+        what = "network error"
+    elif isinstance(exc, httpx.RemoteProtocolError):
+        what = "protocol error"
+    elif isinstance(exc, httpx.InvalidURL | httpx.UnsupportedProtocol):
+        what = "invalid webhook URL"
+    else:
+        what = "request failed"
+    return f"{type(exc).__name__}: {what}"
+
+
+def url_secret_parts(url: str) -> list[str]:
+    """The parts of a webhook URL that may carry its secret, longest first."""
+    parts = urlsplit(url)
+    path_and_query = parts.path + (f"?{parts.query}" if parts.query else "")
+    candidates = {url, url.partition("://")[2], parts.path, parts.query, path_and_query}
+    return sorted((part for part in candidates if len(part) >= _MIN_SECRET_PART), key=len)[::-1]
+
+
+def sanitize_error_summary(text: str, secrets: Iterable[str]) -> str:
+    """``text`` with every secret replaced by ``***``, no control characters, at most 256 long."""
+    for secret in sorted((secret for secret in secrets if secret), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    text = "".join(char if char.isprintable() else " " for char in text)
+    return _truncate(text, ERROR_SUMMARY_LIMIT)
+
+
+@dataclass(frozen=True, slots=True)
+class _Attempt:
+    """One POST: its HTTP status, or the error class and summary, and whether to retry."""
+
+    ok: bool
+    retryable: bool
+    status_code: int | None = None
+    error_class: str | None = None
+    summary: str | None = None
+
+    def log_fields(self) -> dict[str, object]:
+        if self.status_code is not None:
+            return {"status_code": self.status_code}
+        return {"error_class": self.error_class}
+
+
 # --- notifiers ------------------------------------------------------------------------
 
 
@@ -337,7 +493,11 @@ class NullNotifier:
 
 
 class WebhookNotifier:
-    """POST each alert to one webhook URL from a background task (best effort, §8.6)."""
+    """POST each alert to one webhook from a background task, retrying transient failures.
+
+    Every delivery ends in one :class:`DeliveryOutcome`, handed to ``recorder`` (if any) and
+    logged as ``alert.sent`` or ``alert.failed``. Each retry logs ``alert.retrying``.
+    """
 
     def __init__(
         self,
@@ -346,18 +506,30 @@ class WebhookNotifier:
         *,
         timeout: float = ALERT_TIMEOUT_SECONDS,
         max_pending: int = MAX_PENDING_ALERTS,
+        max_attempts: int = ALERT_MAX_ATTEMPTS,
+        backoff_seconds: float = ALERT_RETRY_BACKOFF_SECONDS,
+        clock: Clock | None = None,
+        sleep: Sleep = asyncio.sleep,
+        recorder: DeliveryRecorder | None = None,
     ) -> None:
         self._client = client
         self._url = url
         # Logged instead of the URL, whose path may hold the webhook's secret.
         self._host = urlsplit(url).hostname or ""
+        self._secrets = url_secret_parts(url)
         self._timeout = timeout
         self._max_pending = max_pending
-        self._tasks: set[asyncio.Task[bool]] = set()
+        self._max_attempts = max(1, max_attempts)
+        self._backoff = backoff_seconds
+        self._clock: Clock = clock if clock is not None else SystemClock()
+        self._sleep = sleep
+        self._recorder = recorder
+        self._closing = asyncio.Event()
+        self._tasks: set[asyncio.Task[DeliveryOutcome]] = set()
 
     @property
     def pending(self) -> int:
-        """How many deliveries are in flight."""
+        """How many deliveries are in flight (retry waits included)."""
         return len(self._tasks)
 
     def notify(self, alert: Alert) -> None:
@@ -372,16 +544,43 @@ class WebhookNotifier:
             )
             return
         task = asyncio.get_running_loop().create_task(
-            self._deliver(alert.event, alert_payload(alert)), name=f"alert:{alert.event.value}"
+            self.deliver(alert), name=f"alert:{alert.event.value}"
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def deliver(self, alert: Alert) -> bool:
-        """Deliver ``alert`` now and return whether the webhook answered 2xx."""
-        return await self._deliver(alert.event, alert_payload(alert))
+    async def deliver(self, alert: Alert) -> DeliveryOutcome:
+        """Deliver ``alert`` now, with retries; record and return how it ended."""
+        payload = alert_payload(alert)
+        created_at = self._clock.now()
+        attempts = 0
+        abandoned = False
+        while True:
+            attempts += 1
+            result = await self._attempt(payload)
+            if result.ok or not result.retryable or attempts >= self._max_attempts:
+                break
+            delay = retry_delay(attempts, self._backoff)
+            log_event(
+                logger,
+                "alert.retrying",
+                level=logging.WARNING,
+                alert_event=alert.event.value,
+                host=self._host,
+                attempt=attempts,
+                delay_seconds=delay,
+                **result.log_fields(),
+            )
+            if not await self._pause(delay):
+                abandoned = True
+                break
+        outcome = self._outcome(alert, result, attempts, created_at, abandoned=abandoned)
+        self._log_outcome(outcome, result, abandoned=abandoned)
+        if self._recorder is not None:
+            await self._record(self._recorder, outcome)
+        return outcome
 
-    async def _deliver(self, event: AlertEvent, payload: JsonObject) -> bool:
+    async def _attempt(self, payload: JsonObject) -> _Attempt:
         try:
             async with (
                 asyncio.timeout(self._timeout),
@@ -390,28 +589,100 @@ class WebhookNotifier:
             ):
                 status_code, success = response.status_code, response.is_success
         except (httpx.HTTPError, httpx.InvalidURL, TimeoutError) as exc:
-            self._log_failure(event, error_class=type(exc).__name__)
-            return False
-        if not success:
-            self._log_failure(event, status_code=status_code)
-            return False
-        log_event(
-            logger, "alert.sent", alert_event=event.value, host=self._host, status_code=status_code
+            return _Attempt(
+                ok=False,
+                retryable=is_retryable_error(exc),
+                error_class=type(exc).__name__,
+                summary=describe_error(exc),
+            )
+        if success:
+            return _Attempt(ok=True, retryable=False, status_code=status_code)
+        return _Attempt(
+            ok=False,
+            retryable=is_retryable_status(status_code),
+            status_code=status_code,
+            summary=describe_status(status_code),
         )
-        return True
 
-    def _log_failure(self, event: AlertEvent, **fields: object) -> None:
-        log_event(
-            logger,
-            "alert.failed",
-            level=logging.WARNING,
-            alert_event=event.value,
-            host=self._host,
-            **fields,
+    async def _pause(self, delay: float) -> bool:
+        """Wait ``delay`` seconds before a retry; ``False`` at once when the notifier closes."""
+        if self._closing.is_set():
+            return False
+        sleeper = asyncio.ensure_future(self._sleep(delay))
+        closer = asyncio.ensure_future(self._closing.wait())
+        try:
+            await asyncio.wait({sleeper, closer}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeper.cancel()
+            closer.cancel()
+            await asyncio.wait({sleeper, closer})
+        return not self._closing.is_set()
+
+    def _outcome(
+        self,
+        alert: Alert,
+        result: _Attempt,
+        attempts: int,
+        created_at: datetime,
+        *,
+        abandoned: bool,
+    ) -> DeliveryOutcome:
+        summary = result.summary
+        if abandoned:
+            summary = f"Retry abandoned at shutdown after {attempts} attempt(s); last: {summary}"
+        return DeliveryOutcome(
+            id=uuid.uuid4(),
+            event_type=alert.event,
+            severity=alert.severity,
+            title=_truncate(alert.title, TITLE_LIMIT),
+            monitor_id=alert.monitor.id if alert.monitor is not None else None,
+            monitor_name=alert.monitor.name if alert.monitor is not None else None,
+            status=AlertDeliveryStatus.DELIVERED if result.ok else AlertDeliveryStatus.FAILED,
+            attempts=attempts,
+            http_status=result.status_code,
+            error_summary=(
+                sanitize_error_summary(summary, self._secrets) if summary is not None else None
+            ),
+            created_at=created_at,
+            completed_at=self._clock.now(),
         )
+
+    def _log_outcome(self, outcome: DeliveryOutcome, result: _Attempt, *, abandoned: bool) -> None:
+        fields: dict[str, object] = {
+            "alert_event": outcome.event_type.value,
+            "host": self._host,
+            "attempts": outcome.attempts,
+            **result.log_fields(),
+        }
+        if outcome.delivered:
+            log_event(logger, "alert.sent", **fields)
+            return
+        if abandoned:
+            fields["abandoned"] = True
+        log_event(logger, "alert.failed", level=logging.WARNING, **fields)
+
+    @staticmethod
+    async def _record(recorder: DeliveryRecorder, outcome: DeliveryOutcome) -> None:
+        """Hand ``outcome`` to the recorder; a storage failure is logged, never raised."""
+        try:
+            await recorder.record(outcome)
+        except (PulseOpsError, SQLAlchemyError) as exc:
+            log_event(
+                logger,
+                "alert.record_failed",
+                level=logging.WARNING,
+                alert_event=outcome.event_type.value,
+                delivery_id=str(outcome.id),
+                error_class=type(exc).__name__,
+            )
 
     async def aclose(self, grace_seconds: float = ALERT_SHUTDOWN_GRACE_SECONDS) -> None:
-        """Wait up to ``grace_seconds`` for deliveries in flight, then cancel the rest."""
+        """Wake retry waits at once, give attempts in flight ``grace_seconds``, cancel the rest.
+
+        A delivery woken from its backoff ends as ``failed`` (``abandoned``) and is still
+        recorded, so shutdown never waits for a retry.
+        """
+        self._closing.set()
         pending = set(self._tasks)
         if not pending:
             return
@@ -424,23 +695,45 @@ class WebhookNotifier:
 
 
 @asynccontextmanager
-async def open_alert_notifier(settings: Settings) -> AsyncIterator[AlertNotifier]:
-    """Yield the notifier for ``PULSEOPS_ALERT_WEBHOOK_URL``; drain and close it on exit.
+async def open_webhook_notifier(
+    url: str,
+    *,
+    recorder: DeliveryRecorder | None = None,
+    clock: Clock | None = None,
+    sleep: Sleep = asyncio.sleep,
+) -> AsyncIterator[WebhookNotifier]:
+    """Yield a :class:`WebhookNotifier` for ``url`` with its own client; drain it on exit.
 
-    An empty URL yields a :class:`NullNotifier`. Otherwise a :class:`WebhookNotifier` with
-    its own client: TLS verified, no redirects followed, a 5 s timeout.
+    The client verifies TLS, never follows redirects and times out after 5 s.
     """
-    url = settings.alert_webhook_url.get_secret_value()
-    if not url:
-        yield NullNotifier()
-        return
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(ALERT_TIMEOUT_SECONDS),
         follow_redirects=False,
         headers={"User-Agent": USER_AGENT},
     ) as client:
-        notifier = WebhookNotifier(client, url)
+        notifier = WebhookNotifier(client, url, recorder=recorder, clock=clock, sleep=sleep)
         try:
             yield notifier
         finally:
             await notifier.aclose()
+
+
+@asynccontextmanager
+async def open_alert_notifier(
+    settings: Settings,
+    *,
+    recorder: DeliveryRecorder | None = None,
+    clock: Clock | None = None,
+    sleep: Sleep = asyncio.sleep,
+) -> AsyncIterator[AlertNotifier]:
+    """Yield the notifier for ``PULSEOPS_ALERT_WEBHOOK_URL``; drain and close it on exit.
+
+    An empty URL yields a :class:`NullNotifier`. Otherwise a :class:`WebhookNotifier` that
+    hands every finished delivery to ``recorder``.
+    """
+    url = settings.alert_webhook_url.get_secret_value()
+    if not url:
+        yield NullNotifier()
+        return
+    async with open_webhook_notifier(url, recorder=recorder, clock=clock, sleep=sleep) as notifier:
+        yield notifier

@@ -23,6 +23,7 @@ from pulseops.core.config import Settings
 from pulseops.core.errors import NotFoundError, RateLimitedError
 from pulseops.db.models import Incident, Monitor, ProbeRun
 from pulseops.domain.enums import (
+    AlertDeliveryStatus,
     AlertEvent,
     IncidentStatus,
     MonitorStatus,
@@ -38,7 +39,8 @@ from pulseops.probes.result import ProbeSpec
 from pulseops.probes.tls import TlsInspector
 from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
 from pulseops.schemas.probes import ProbeRunRead
-from pulseops.services.alerts import Alert, WebhookNotifier
+from pulseops.services.alert_deliveries import AlertDeliveryService
+from pulseops.services.alerts import Alert, DeliveryOutcome, WebhookNotifier
 from pulseops.services.incidents import IncidentService
 from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import ProbeService, open_probe_service
@@ -707,20 +709,51 @@ async def test_failing_webhook_never_rolls_back_the_probe_or_incident(
         webhook.mock(side_effect=failure)
     else:
         webhook.mock(return_value=failure)
+    waits: list[float] = []
+
+    async def no_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    history = AlertDeliveryService(session_factory, frozen_clock, settings)
+    recorded = asyncio.Event()
+
+    class SignallingRecorder:
+        """Records through the real service, then signals that the delivery has ended."""
+
+        async def record(self, outcome: DeliveryOutcome) -> None:
+            await history.record(outcome)
+            recorded.set()
+
     async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL)
+        notifier = WebhookNotifier(
+            client, WEBHOOK_URL, sleep=no_wait, recorder=SignallingRecorder()
+        )
         service = ProbeService(session_factory, prober, frozen_clock, settings, notifier=notifier)
         with caplog.at_level(logging.INFO):
             for _ in range(3):
                 await _scheduled(service, route, frozen_clock, monitor.id, 500)
+            # Let the background delivery finish its retries (a safety net, never reached).
+            async with asyncio.timeout(5):
+                await recorded.wait()
             await notifier.aclose()
 
     snapshot = await _snapshot(session_factory, monitor.id)
     assert len(snapshot.runs) == 3
     assert [incident.status for incident in snapshot.incidents] == [IncidentStatus.OPEN]
     _assert_invariants(snapshot)
-    assert webhook.call_count == 1
-    assert _events(caplog)[-3:] == ["probe.completed", "incident.opened", "alert.failed"]
+    # Transient failures are retried (ADR-13), after the probe transaction has committed.
+    assert webhook.call_count == 3
+    assert waits == [1.0, 2.0]
+    events = _events(caplog)
+    assert events.index("incident.opened") < events.index("alert.retrying")
+    assert events[-1] == "alert.failed"
+    [delivery] = (await history.list()).items
+    assert (delivery.event_type, delivery.status, delivery.attempts) == (
+        AlertEvent.INCIDENT_OPENED,
+        AlertDeliveryStatus.FAILED,
+        3,
+    )
+    assert delivery.monitor_id == monitor.id
 
 
 async def test_hanging_webhook_does_not_delay_the_scheduled_probe(
