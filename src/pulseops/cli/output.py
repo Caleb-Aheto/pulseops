@@ -7,7 +7,8 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from pulseops.domain.enums import AuditStatus, Severity
+from pulseops.domain.enums import AlertDeliveryStatus, AuditStatus, Severity
+from pulseops.schemas.alerts import AlertDeliveryRead
 from pulseops.schemas.audits import AuditReportRead, AuditReportSummary, FindingRead
 from pulseops.schemas.common import Page
 from pulseops.schemas.incidents import IncidentRead
@@ -313,3 +314,64 @@ def print_audit_batch(report: AuditReportRead) -> None:
         _severity(report.max_severity),
     )
     console.print(line, soft_wrap=True)
+
+
+_DELIVERY_STATUS_STYLES: dict[AlertDeliveryStatus, str] = {
+    AlertDeliveryStatus.DELIVERED: "green",
+    AlertDeliveryStatus.FAILED: "red",
+}
+
+
+def _delivery_status(delivery: AlertDeliveryRead) -> Text:
+    return Text(delivery.status.value, style=_DELIVERY_STATUS_STYLES[delivery.status])
+
+
+def print_alert_deliveries(page: Page[AlertDeliveryRead]) -> None:
+    """Print a page of webhook deliveries as a table, followed by the paging position."""
+    # Seven columns on a narrow terminal: text columns fold, numbers never wrap, and the
+    # detail takes whatever width is left.
+    table = Table()
+    table.add_column("Time", min_width=10)
+    table.add_column("Event", overflow="fold")
+    table.add_column("Monitor", overflow="fold")
+    table.add_column("Status", overflow="fold")
+    table.add_column("Attempts", justify="right", no_wrap=True)
+    table.add_column("HTTP", justify="right", no_wrap=True)
+    table.add_column("Detail", ratio=1, overflow="fold")
+    for delivery in page.items:
+        # `Text` cells: titles and monitor names are user data and must not be parsed as markup.
+        table.add_row(
+            # A space, not ISO's "T", so a narrow terminal wraps the time under the date.
+            Text(delivery.created_at.strftime("%Y-%m-%d %H:%M:%SZ")),
+            Text(delivery.event_type.value),
+            Text(delivery.monitor_name or "-"),
+            _delivery_status(delivery),
+            Text(str(delivery.attempts)),
+            Text(str(delivery.http_status) if delivery.http_status is not None else "-"),
+            Text(delivery.error_summary or delivery.title),
+        )
+    console.print(table)
+    shown = len(page.items)
+    first = page.offset + 1 if shown else page.offset
+    print_message(f"Showing {first}-{page.offset + shown} of {page.total} deliveries.")
+
+
+def print_alert_delivery(delivery: AlertDeliveryRead) -> None:
+    """Print one webhook delivery as a two-column table."""
+    table = Table("Field", "Value", show_header=False)
+    rows: list[tuple[str, Text]] = [
+        ("ID", Text(str(delivery.id))),
+        ("Event", Text(delivery.event_type.value)),
+        ("Severity", Text(delivery.severity.value)),
+        ("Title", Text(delivery.title)),
+        ("Monitor", Text(delivery.monitor_name or "-")),
+        ("Status", _delivery_status(delivery)),
+        ("Attempts", Text(str(delivery.attempts))),
+        ("HTTP status", Text(str(delivery.http_status) if delivery.http_status else "-")),
+        ("Error", Text(delivery.error_summary or "-")),
+        ("Created", Text(_timestamp(delivery.created_at))),
+        ("Completed", Text(_timestamp(delivery.completed_at))),
+    ]
+    for field, value in rows:
+        table.add_row(Text(field), value)
+    console.print(table)
