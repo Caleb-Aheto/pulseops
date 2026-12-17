@@ -201,9 +201,25 @@ curl -s -H "$AUTH" "$API/alerts/deliveries?status=failed&limit=25"
 - **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, severity filter pills, findings AUD001–AUD007 with colour-coded rule badges grouped by severity on demand, and a drag-and-drop upload zone for a one-off log check.
 - **Auto-refresh** every 10 s (**Auto 10s**), toggled per tab. Notices appear as toasts in the bottom-right corner.
 
-The page follows your system's dark or light theme until you pick one with the **Dark / Light** toggle in the header; that choice is remembered in the browser. It honours reduced-motion settings.
+The page follows your system's dark or light theme until you pick one with the **Dark / Light** toggle in the header; that choice is remembered in the browser. It honours reduced-motion settings, and it works on tablets and phones: below 1100 px the summary cards reflow into two rows, and below 768 px every table turns into stacked, labelled rows with full-size action buttons, so nothing scrolls sideways. The header's **Status page** link opens the public page below.
 
 The page itself is unauthenticated, like `/healthz` and `/docs`, but holds no data. Everything it shows or changes goes through the bearer-protected API, under a strict nonce-based Content-Security-Policy. Details: [ARCHITECTURE §10.2](ARCHITECTURE.md#102-web-dashboard-get-dashboard-v02).
+
+### Public status page
+
+<http://127.0.0.1:8000/status> is a read-only status page you can share with people who should not hold the API token. It needs no login, even when `PULSEOPS_API_TOKEN` is set, and refreshes itself every 30 s:
+
+- an overall banner: **All systems operational**, **Degraded service** (some services down) or **Major outage** (services down and none up);
+- every **enabled** monitor by name, with its status, a 30-check heartbeat bar and its uptime over 24 h and 7 d (scheduled checks only);
+- the open incidents, with the service, when it started and how long it has lasted.
+
+Its data comes from `GET /api/v1/public/status`, which you can also poll yourself:
+
+```bash
+curl -s http://127.0.0.1:8000/api/v1/public/status | jq '.status, .monitors[].name'   # [#52]
+```
+
+It shows monitor **names**, states, uptime and incident start times only: never a URL, keyword, error message, HTTP status, latency, TLS detail, audit report or alert. Paused monitors are not listed, so pause a monitor to keep it off the page. Because names become public, give monitors names you are happy to show, or switch the page off with `PULSEOPS_PUBLIC_STATUS_ENABLED=false` (both routes then answer `404`). It uses the same strict Content-Security-Policy as the dashboard and stores nothing but your theme choice. Details: [ARCHITECTURE §10.3](ARCHITECTURE.md#103-public-status-page-get-status-get-apiv1publicstatus-v03).
 
 ### Webhook alerts
 
@@ -264,6 +280,7 @@ curl -s -H "Authorization: Bearer $PULSEOPS_API_TOKEN" \
 docker compose exec api pulseops monitor list
 
 # 5. Dashboard: open http://127.0.0.1:8000/dashboard and paste PULSEOPS_API_TOKEN       # [#38]
+#    Public status page (no token): http://127.0.0.1:8000/status                        # [#52]
 
 # Operate
 docker compose logs -f api worker
@@ -294,6 +311,7 @@ Environment variables prefixed `PULSEOPS_` (a `.env` file is also read). Full ta
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | `52428800` | Log upload cap (50 MiB); also the largest batch one watch poll reads |
 | `PULSEOPS_WATCH_PATHS` | *empty* | Comma-separated `path:format[:monitor_name]` files the worker tails and audits |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | `5` | Poll interval of the worker's log-watch jobs (1–3600) |
+| `PULSEOPS_PUBLIC_STATUS_ENABLED` | `true` | Serve the anonymous `/status` page and `/api/v1/public/status`; `false` answers `404` |
 | `PULSEOPS_ALERT_WEBHOOK_URL` | *empty* | `http(s)` webhook for incident, TLS, live-audit and test alerts (Discord and Slack ready). Empty: no alerts. |
 
 ## Engineering standards
@@ -377,6 +395,7 @@ pulseops/
 **v0.3.0**
 - [x] #48: TLS certificate expiry tracking and warning alerts
 - [x] #50: Reliable alerts: webhook retries, delivery history, test alert
+- [x] #52: Public status page, responsive mobile layout, favicon and typography polish
 
 **Post-0.1 (icebox)**
 - [ ] Email notifications, multiple alert targets, per-monitor routing and alert cooldowns

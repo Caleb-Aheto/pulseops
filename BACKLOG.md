@@ -845,6 +845,53 @@ history, several webhooks, per-monitor routing, signed payloads.
       KPI captions fit at 1366 and 1440 px; CSP/XSS dashboard tests green.
 - [x] ARCHITECTURE, README, BACKLOG and CHANGELOG updated.
 
+### #52: Public status page, mobile responsive layout, favicon, and typography polish
+
+**Labels:** `enhancement` `area:api` `accessibility`
+**Depends on:** #38, #46, #50
+**Branch:** `feat/52-status-page-and-ui-polish`
+**Refs:** ARCHITECTURE §1, §2, §5, §9.1, §10, §10.2, §10.3, §13, §15, §16, ADR-14.
+
+**Scope**
+- No new dependency (FastAPI, SQLAlchemy, the standard library); the image stays well under
+  300 MB.
+- `GET /api/v1/public/status`: anonymous (the only `/api/v1/public/*` route), sanitized
+  `PublicStatusRead`: overall `operational | degraded | major_outage`, `generated_at`, enabled
+  monitors' `name`, `status`, `uptime_24h`, `uptime_7d` and last 30 scheduled checks
+  (`status` + `checked_at`), and open incidents (`monitor_name`, `status`, `opened_at`, a
+  name-only `title`). Paused monitors and their incidents left out; at most five statements.
+- `PULSEOPS_PUBLIC_STATUS_ENABLED` (default `true`); `false` → `404 status_page_not_found`.
+- `GET /status`: self-contained page in the precision telemetry design, Dark / Light toggle,
+  30 s auto-refresh, the dashboard's CSP and headers, `textContent` only, theme-only storage.
+- `GET /favicon.svg` (not in OpenAPI) linked by both pages; the dashboard drops the version
+  subtitle, gets a 19 px / 700 wordmark, `<title>PulseOps</title>`, a Status page link and
+  stronger heading, label, header, tab, filter and name weights.
+- Responsive breakpoints at 1100 px (4-column KPI strip) and 768 px (stacked, labelled table
+  rows), and 2-column KPI cells on phones (≤ 560 px), on both pages.
+
+**Out of scope:** per-monitor opt-in to the public page, custom branding or domains, incident
+updates and maintenance windows, rate limiting of the public route, other uptime windows.
+
+**Acceptance criteria**
+- [x] No new runtime or dev dependency.
+- [x] `GET /api/v1/public/status` answers without a token even when `PULSEOPS_API_TOKEN` is set,
+      and returns exactly the documented fields; overall state follows the documented rule.
+- [x] Leakage tests: no monitor URL, keyword, probe error text, HTTP status code, latency,
+      incident `last_error`, audit report, alert delivery, webhook URL or API token; paused
+      monitors and their incidents are absent.
+- [x] A constant number of SQL statements whatever the number of monitors.
+- [x] `PULSEOPS_PUBLIC_STATUS_ENABLED=false` → `404 status_page_not_found` on both routes.
+- [x] `GET /status` with the `/dashboard` CSP and headers, a fresh nonce, no inline handlers,
+      `style` attributes, HTML sinks or `url(`, theme-only `localStorage`, 30 s refresh.
+- [x] `GET /favicon.svg` as `image/svg+xml` with cache and `nosniff` headers, outside OpenAPI,
+      referenced by both pages.
+- [x] Dashboard header without the version subtitle, 19 px / 700 wordmark, `<title>PulseOps</title>`,
+      Status page link; `<title>PulseOps · Status</title>`.
+- [x] Breakpoints at 1100 and 768 px; headless Chromium, dark and light, at 390, 768, 1366 and
+      1440 px: favicon loads, no CSP violation, no horizontal overflow, no clipped KPI caption
+      at 1366 and 1440 px.
+- [x] ARCHITECTURE, README, BACKLOG and CHANGELOG updated.
+
 ---
 
 ## Icebox (post-v0.1; not scheduled)
@@ -862,3 +909,5 @@ history, several webhooks, per-monitor routing, signed payloads.
 - Configurable audit rule thresholds per monitor, and additional formats (Apache, Caddy JSON).
 - Multi-arch (arm64) images and a Helm chart.
 - Long-range probe history in the web dashboard (#44 charts the latest 30 checks).
+- Status page follow-ups to #52: per-monitor opt-in and display names, incident updates and
+  maintenance windows, resolved-incident history, and rate limiting of the anonymous route.

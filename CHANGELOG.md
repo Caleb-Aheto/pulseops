@@ -9,6 +9,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Public status page** (#52): `GET /status` is a read-only page anyone can open, even with
+  `PULSEOPS_API_TOKEN` set: an overall banner (`All systems operational`, `Degraded service`,
+  `Major outage`), every enabled monitor's status, 30-check heartbeat and 24 h / 7 d uptime,
+  and the open incidents, refreshed every 30 s, with the dashboard's design, Dark / Light
+  toggle and strict CSP. Its data, `GET /api/v1/public/status`, is the first anonymous
+  `/api/v1` route and carries names, states, uptime and times only: never URLs, keywords,
+  errors, status codes, latencies, TLS, audits, alerts or settings. Paused monitors are not
+  listed. New setting `PULSEOPS_PUBLIC_STATUS_ENABLED` (default `true`; `false` makes both
+  routes `404 status_page_not_found`). **Monitor names become public on upgrade** unless you
+  turn it off. No new dependency, no migration.
+
+- **Favicon** (#52): `GET /favicon.svg`, the PulseOps pulse mark, now shows in the browser tab
+  of the dashboard and the status page.
+
 - **Reliable webhook alerts** (#50): a delivery now makes up to 3 attempts (5 s each, with 1 s
   and 2 s of backoff) when the webhook times out, drops the connection or answers `429` or
   `5xx`; other answers fail at once. Retries run in the background after the commit, as
@@ -39,6 +53,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `none` with no known expiry.
 
 ### Changed
+
+- **Dashboard header, type and layout** (#52): the tab title is now `PulseOps`; the header
+  drops the `v0.2.0 dashboard` subtitle for a larger, bold `PulseOps` wordmark and gains a
+  **Status page** link; panel headings, KPI labels, table headers, window tabs, filters and
+  monitor names are slightly heavier and clearer in both themes. The dashboard now works on
+  tablets and phones: the KPI strip reflows to 4 columns at 1100 px and 2 on phones, and at
+  768 px every table becomes stacked, labelled rows with full-size action buttons, with no
+  sideways scrolling. Desktop layouts at 1366 and 1440 px are unchanged.
 
 - **Dashboard KPI captions** (#50): the `UP`, `DOWN` and `PAUSED` cards read `last check ok`,
   `open incident` and `not scheduled` (the full meaning moved to their tooltips), and
