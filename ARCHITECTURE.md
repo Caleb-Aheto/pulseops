@@ -1,8 +1,9 @@
 # PulseOps Architecture
 
 > **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5), web dashboard (§10.2) and
-> webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3) and reliable
-> alerts (§8.6: retries, delivery history and a test alert).
+> webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3), reliable
+> alerts (§8.6: retries, delivery history and a test alert) and the public status page with a
+> responsive dashboard (§10.2, §10.3).
 > This is the source of truth
 > for structure, data model, API contract and runtime rules. Code that disagrees with this
 > document is a bug **in one of them**: fix the code, or change this document in the same PR and
@@ -65,6 +66,9 @@ against a set of deterministic rules.
 - **v0.3:** reliable alerts (§8.6, ADR-13): up to three delivery attempts with a short backoff
   for transient failures, a bounded `alert_deliveries` history (API, CLI and dashboard) and an
   on-demand `alert.test` alert.
+- **v0.3:** a public, read-only status page (§10.3, ADR-14) at `GET /status`, fed by the
+  anonymous, sanitized `GET /api/v1/public/status`, plus a favicon and a responsive layout for
+  phones and tablets on both pages (§10.2).
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
 
 **Non-goals (v0.1)**: deferred to the backlog icebox
@@ -79,8 +83,9 @@ against a set of deterministic rules.
 - A log shipping or indexing pipeline. The audit engine analyses batches and stores aggregates
   only, never raw log lines. The live watcher (§12.5) only polls files and feeds each batch of
   new lines to that same engine.
-- A web UI beyond the built-in dashboard (§10.2): no user accounts, server-side sessions,
-  charts or long-range history views (the dashboard shows each monitor's latest 10 checks only). Also multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
+- A web UI beyond the built-in dashboard (§10.2) and status page (§10.3): no user accounts,
+  server-side sessions, charts or long-range history views (the dashboard shows each monitor's
+  latest 10 checks only), and no status-page branding, incident updates or maintenance windows. Also multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
 
 ---
 
@@ -108,7 +113,7 @@ against a set of deterministic rules.
   │ Service layer: pulseops.services  (async, framework-free, unit-of-work per call) │
   │  MonitorService · ProbeService · IncidentService · UptimeService ·               │
   │  AuditService · LogWatcher · RetentionService · AlertNotifier ·                  │
-  │  AlertDeliveryService                                                            │
+  │  AlertDeliveryService · PublicStatusService                                      │
   └───────┬──────────────────────┬─────────────────────────┬─────────────────────────┘
           │                      │                         │
           ▼                      ▼                         ▼
@@ -140,6 +145,7 @@ against a set of deterministic rules.
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
 | Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE, or a worse TLS alert level) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL`, retried on transient failures → one `alert_deliveries` row (§8.6) |
 | Test alert | API `POST /alerts/test`, CLI `alert test` or the dashboard's **Test alert** → `AlertDeliveryService.send_test()` → the same delivery and retry path, awaited → one `alert_deliveries` row, returned (§8.6) |
+| Public status | Browser `GET /status` (static page, no auth) → the page's script calls `GET /api/v1/public/status` anonymously every 30 s → `PublicStatusService.snapshot()` → five read-only statements: enabled monitors' ids, names and states; 24 h and 7 d scheduled-run counts; the latest 30 scheduled outcomes; open incidents (§10.3) |
 | Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` (or `localStorage` when remembered) → the same routers and services as any API client (§10.2) |
 
 ---
@@ -253,6 +259,7 @@ pulseops/
 │   │   ├── enums.py                  # StrEnums shared by every layer (§6.2)
 │   │   ├── incident_policy.py        # pure state machine: evaluate(...) -> Decision (§8)
 │   │   ├── tls_policy.py             # TLS expiry thresholds and alert dedup (§7.3)
+│   │   ├── public_status.py          # overall status and public check rules (§10.3)
 │   │   └── stats.py                  # percentile(), uptime_pct(), window overlap math
 │   ├── db/
 │   │   ├── base.py                   # Base, naming convention, UTCDateTime, JSONType, str_enum
@@ -276,7 +283,8 @@ pulseops/
 │   │   ├── probes.py                 # ProbeRunRead, LatencyPercentiles, UptimeRead
 │   │   ├── incidents.py              # IncidentRead
 │   │   ├── audits.py                 # AuditReportRead, AuditReportSummary, FindingRead
-│   │   └── alerts.py                 # AlertDeliveryRead
+│   │   ├── alerts.py                 # AlertDeliveryRead
+│   │   └── public_status.py          # PublicStatusRead and its parts: the public data (§10.3)
 │   ├── services/
 │   │   ├── unit_of_work.py           # one session + transaction per call; driver errors → 503
 │   │   ├── monitors.py               # CRUD, pause/resume, name uniqueness
@@ -288,7 +296,8 @@ pulseops/
 │   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
 │   │   ├── retention.py              # prune probe_runs and alert_deliveries past retention
 │   │   ├── alerts.py                 # Alert builders, WebhookNotifier with retries (§8.6)
-│   │   └── alert_deliveries.py       # record and list deliveries, send_test() (§8.6)
+│   │   ├── alert_deliveries.py       # record and list deliveries, send_test() (§8.6)
+│   │   └── public_status.py          # snapshot(): the sanitized anonymous status (§10.3)
 │   ├── probes/
 │   │   ├── result.py                 # ProbeSpec, ProbeResult (frozen dataclasses)
 │   │   ├── http.py                   # HttpProber: execution, retries, classification
@@ -311,14 +320,19 @@ pulseops/
 │   │   ├── errors.py                 # exception handlers → application/problem+json
 │   │   ├── middleware.py             # X-Request-ID
 │   │   ├── static/
-│   │   │   └── dashboard.html        # the web dashboard: inline CSS + vanilla JS, no build (§10.2)
+│   │   │   ├── dashboard.html        # the web dashboard: inline CSS + vanilla JS, no build (§10.2)
+│   │   │   ├── status.html           # the public status page, same rules (§10.3)
+│   │   │   └── favicon.svg           # the pulse mark, served at /favicon.svg
 │   │   └── routers/
 │   │       ├── health.py
 │   │       ├── monitors.py
 │   │       ├── incidents.py
 │   │       ├── audits.py
 │   │       ├── alerts.py             # delivery history and the test alert (rows 20-21)
-│   │       └── dashboard.py          # GET /dashboard: the page, its CSP nonce and headers
+│   │       ├── dashboard.py          # GET /dashboard: the page, its CSP nonce and headers
+│   │       ├── status_page.py        # GET /status: the public page, the dashboard's headers
+│   │       ├── public.py             # GET /api/v1/public/status: anonymous data (row 23)
+│   │       └── favicon.py            # GET /favicon.svg (not in the OpenAPI)
 │   └── cli/
 │       ├── main.py                   # `app` (entry point), registers sub-apps
 │       ├── runtime.py                # run_async(), error → exit-code mapping
@@ -1179,7 +1193,7 @@ Every domain error carries a stable machine `code` (snake_case), an HTTP `status
 | `PulseOpsError` (base) | `internal_error` | 500 | 1 | Never raised directly. |
 | `ConfigurationError` | `configuration_error` | 500 | 78 | Invalid settings or an unsupported DB URL at startup |
 | `AuthenticationError` | `unauthorized` | 401 | n/a | Missing or invalid bearer token |
-| `NotFoundError` | `<entity>_not_found` | 404 | 3 | Monitor, incident or report does not exist |
+| `NotFoundError` | `<entity>_not_found` | 404 | 3 | Monitor, incident or report does not exist; `status_page_not_found` when `PULSEOPS_PUBLIC_STATUS_ENABLED=false` (§10.3) |
 | `ConflictError` | `monitor_name_taken`, `incident_resolved`, `webhook_not_configured` | 409 | 4 | Uniqueness or state conflict; a test alert with no `PULSEOPS_ALERT_WEBHOOK_URL` |
 | `DomainValidationError` | `validation_error` | 422 | 5 | A business-rule violation Pydantic cannot express |
 | `RateLimitedError(retry_after)` | `manual_probe_cooldown` | 429 | 6 | Manual probe cooldown |
@@ -1234,8 +1248,10 @@ not a success (for scripting): `monitor check` whose probe outcome was not `succ
 
 Base path `/api/v1`. JSON only (except the multipart upload). UUIDs in paths. All timestamps
 are ISO-8601 with `Z`. When `PULSEOPS_API_TOKEN` is set, every `/api/v1/*` route requires
-`Authorization: Bearer <token>`, compared with `secrets.compare_digest`. Health routes and the
-dashboard page (row 19, §10.2) are always open.
+`Authorization: Bearer <token>`, compared with `secrets.compare_digest`, **except**
+`/api/v1/public/*` (row 23), the anonymous status data (§10.3, ADR-14). Health routes, the
+dashboard page (row 19, §10.2) and the status page (row 22, §10.3) are always open; the two
+status routes can be switched off with `PULSEOPS_PUBLIC_STATUS_ENABLED=false` (§13).
 
 **Pagination**: list endpoints take `limit` (1–200, default 50) and `offset` (≥ 0, default 0) and
 return `{"items": [...], "total": int, "limit": int, "offset": int}`. Ordering is fixed per
@@ -1268,6 +1284,13 @@ later than `until`, is a 422 `validation_error`.
 | 19 | GET | `/dashboard` | Web dashboard page (static HTML, no data; §10.2) | n/a | `200 text/html` | n/a |
 | 20 | GET | `/api/v1/alerts/deliveries` | Webhook delivery history (by `created_at` desc; §8.6) | `status?=delivered\|failed`, `limit`, `offset` | `200 Page[AlertDeliveryRead]` | 401, 422 |
 | 21 | POST | `/api/v1/alerts/test` | Send an `alert.test` through the delivery and retry path, record and return it | n/a | `201 AlertDeliveryRead` (`status` may be `failed`) | 401, 409 `webhook_not_configured`, 503 |
+| 22 | GET | `/status` | Public status page (static HTML, no data; §10.3) | n/a | `200 text/html` | 404 `status_page_not_found` |
+| 23 | GET | `/api/v1/public/status` | Anonymous, sanitized status snapshot (**no bearer token**; §10.3) | n/a | `200 PublicStatusRead`, `Cache-Control: max-age=15` | 404 `status_page_not_found`, 503 |
+
+`GET /favicon.svg` serves the PulseOps mark (`image/svg+xml`, `Cache-Control: public,
+max-age=86400`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`)
+for both pages. It is an asset, not part of the contract: it stays out of the OpenAPI document
+(`include_in_schema=False`) and out of this table.
 
 ### 10.1 Schema constraints (`schemas/monitors.py`)
 
@@ -1296,7 +1319,7 @@ cross-field rules against the merged state in the service, and returns 422 when 
 `UptimeRead`: `{monitor_id, window, start, end, total_probes, successful_probes, uptime_pct,
 latency_ms: {p50, p95, p99} | null, incident_count, downtime_seconds}`.
 
-### 10.2 Web dashboard (`GET /dashboard`, v0.2)
+### 10.2 Web dashboard (`GET /dashboard`, v0.2, v0.3)
 
 `api/routers/dashboard.py` serves `api/static/dashboard.html`, one self-contained page with
 inline CSS and vanilla JavaScript. There is no build step, no third-party asset and no new
@@ -1321,7 +1344,9 @@ dependency. The template is read once at import and shipped in the wheel.
   and `Content-Security-Policy: default-src 'none'; script-src 'nonce-N'; style-src 'nonce-N';
   connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none';
   frame-ancestors 'none'`, where `N` is a fresh 128-bit nonce per response that tags the page's
-  one `<script>` and one `<style>`.
+  one `<script>` and one `<style>`. The page's one `<link>` is
+  `<link rel="icon" type="image/svg+xml" href="favicon.svg">` (relative, like the API calls),
+  which `img-src 'self'` allows (#52). `/status` sends exactly the same headers (§10.3).
 - **XSS.** Every API value reaches the DOM through `textContent`, `createElement` or
   `setAttribute`. The script never uses `innerHTML`, `outerHTML`, `insertAdjacentHTML`,
   `document.write`, `eval` or `new Function`, the markup has no inline event handlers or `style`
@@ -1344,13 +1369,29 @@ dependency. The template is read once at import and shipped in the wheel.
   bottom-right toasts that dismiss themselves (the 401 prompt stays until the next successful
   load). An empty table shows one full-width line of text under its header.
   `prefers-reduced-motion: reduce` stops every animation.
+- **Header and type** (#52). The tab title is `PulseOps`. The header shows the pulse mark and a
+  19 px, weight 700, `-0.02em` `PulseOps` wordmark, with no version subtitle, then the token
+  bar, a **Status page** link (`href="status"`, new tab, `rel="noopener noreferrer"`) and the
+  theme toggle. Panel headings are 12 px / 700, KPI labels, table headers, window tabs and the
+  toolbar label 600 in the secondary ink (`--ink-2`), filter pills 600 and monitor names
+  13.5 px / 600, in both themes.
+- **Responsive** (#52). Desktop (> 1100 px) is unchanged: seven KPI cells in one row and full
+  tables. At `≤ 1100 px` the KPI strip has 4 columns with **System readiness** spanning two (two
+  even rows) and the header and toolbar wrap. At `≤ 768 px` the header stops being sticky, and
+  the Monitors, Incidents, Alerts and Live audit reports tables (each in a
+  `<div class="table-wrap stack">`) become stacked rows: the header row is visually hidden and
+  each cell sits under its column label, which the script copies from the `<th>` text into
+  `data-label` after every render (`labelCells`) and CSS shows with `content: attr(data-label)`.
+  The monitor name heads each row, actions wrap as 30 px buttons, and drawers stay full width
+  (the Checks drawer's own runs table scrolls sideways inside its card). At `≤ 560 px` the KPI
+  strip has 2 columns. No width from 390 px up scrolls the page sideways.
 - **Contract.** Every call site passes its method and path template as literals
   (`api("POST", "api/v1/monitors/{monitor_id}/probe", ...)`), and a test checks each pair against
   the generated OpenAPI.
 
 | Panel | Data (rows of §10) | Actions |
 |---|---|---|
-| Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. **Dark / Light** theme toggle |
+| Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
 | Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `open incident`, `not scheduled`; **Last audit** shows the report's age, `5 min ago`); the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
 | Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
@@ -1381,6 +1422,59 @@ dropped, so an action's result always shows. One refresh costs five list request
 per 200 monitors, one uptime request per monitor (each at most three SQL statements, §8.5) and
 one probe-runs request (`limit=30`) per monitor, which feeds both its heartbeat bar and its
 drawer. Changing the time window triggers an immediate refresh.
+
+### 10.3 Public status page (`GET /status`, `GET /api/v1/public/status`, v0.3)
+
+A read-only page for people who must see service health but must not hold the API token
+(ADR-14). `api/routers/status_page.py` serves `api/static/status.html` under the same rules as the
+dashboard (§10.2): one self-contained page, inline CSS and vanilla JavaScript, no build step, no
+third-party asset, read once at import.
+
+- **Data boundary.** `GET /api/v1/public/status` returns `PublicStatusRead`, built by
+  `PublicStatusService.snapshot()`, which reads only monitor ids, names and states, scheduled
+  run times and outcomes, and open-incident times. Nothing else can reach it:
+
+  | Field | Content |
+  |---|---|
+  | `status` | `operational` \| `degraded` \| `major_outage` (`SystemStatus`): `major_outage` when at least one listed monitor is `down` and none is `up`; `degraded` when some are `down` and at least one is `up`; `operational` otherwise, including no monitor at all (`domain/public_status.py`). `unknown` monitors count neither way. |
+  | `generated_at` | the server's `clock.now()` |
+  | `monitors[]` | every **enabled** monitor, by `name`: `name`, `status` (`up` \| `down` \| `unknown`), `uptime_24h` and `uptime_7d` (§8.5 rules: scheduled runs only, half-open windows ending now, 3 dp, `null` without runs) and `checks`: the latest 30 **scheduled** runs, **oldest first**, each `{status: up \| down, checked_at}` (`up` only for `success`) |
+  | `incidents[]` | the open incidents of enabled monitors, newest first: `monitor_name`, `status` (`open`), `opened_at`, and `title` built as `"<monitor name> is down"` (the stored title names the error, §8.3) |
+
+  Never included: monitor ids, URLs, methods, keywords, expected codes or any other
+  configuration; HTTP status codes, latencies, attempts, error types or messages; TLS state;
+  incident ids, `last_error`, acknowledgements, counts or resolved incidents; audit reports;
+  alert deliveries; settings, the webhook URL or the token. **Paused monitors and their
+  incidents are left out entirely**, the usual status-page behaviour for a service that is not
+  being watched, so an internal monitor can be hidden by pausing it. Monitor **names are
+  public** on this page.
+- **Cost.** At most five SQL statements per request, whatever the number of monitors: the
+  enabled monitors (id, name, status only), one grouped count per window, one `UNION ALL` of
+  per-monitor `LIMIT 30` queries on the `(monitor_id, started_at)` index, and the open
+  incidents. With no enabled monitor only the first runs. Responses carry
+  `Cache-Control: max-age=15` (no `public`, so a shared cache never reuses it for a request with
+  credentials).
+- **Auth and switch.** Both routes are unauthenticated even with `PULSEOPS_API_TOKEN` set:
+  `/api/v1/public/*` is mounted without `require_token` and is the only such part of `/api/v1`.
+  A stray `Authorization` header is ignored. `PULSEOPS_PUBLIC_STATUS_ENABLED=false` (§13) turns
+  both into `404 status_page_not_found` (problem+json); `/dashboard` is unaffected.
+- **Page.** Title `PulseOps · Status`, the favicon, the dashboard's header mark and bold wordmark
+  with a `STATUS` tag, the **Dark / Light** toggle (`pulseops.theme`, shared with the
+  dashboard), an overall banner (`All systems operational`, `Degraded service`, `Major outage`,
+  or `Status unavailable` before a first successful load), four KPI cells (services,
+  operational, down, open incidents), a **Services** table (status, name, 30-tick heartbeat,
+  uptime 24 h and 7 d) and an **Incidents** table (status, service, title, opened, duration
+  counted from `generated_at`, so a skewed visitor clock is harmless). Same design system as
+  §10.2 and the same `≤ 1100 px` / `≤ 768 px` / `≤ 560 px` responsive rules (2-column KPI and
+  stacked tables on phones).
+- **Script.** It fetches `api/v1/public/status` (relative, `credentials: "omit"`, no
+  `Authorization` header) every 30 s while the tab is visible, and at once when a tab comes
+  back after a longer while; a failed refresh keeps the last good view and marks the update
+  line as failed. It holds no token: `localStorage` keeps only `pulseops.theme` (`dark` or
+  `light`) and `sessionStorage` is unused. Every value reaches the DOM through `textContent`,
+  `createElement` or `setAttribute`, with the same banned sinks as the dashboard.
+- **Headers.** Exactly the dashboard's (§10.2): the nonce CSP with a fresh nonce per response,
+  `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
 
 ---
 
@@ -1612,6 +1706,7 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | `PULSEOPS_AUDIT_TOP_N` | int 1–100 | `10` | |
 | `PULSEOPS_WATCH_PATHS` | str | `""` | Comma-separated `path:format[:monitor_name]` log files the worker tails (§12.5). Empty: no watching. |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | int 1–3600 | `5` | Poll interval of the worker's log-watch jobs |
+| `PULSEOPS_PUBLIC_STATUS_ENABLED` | bool | `true` | Serve `/status` and `/api/v1/public/status` (§10.3). `false`: both are `404 status_page_not_found`. |
 | `PULSEOPS_ALERT_WEBHOOK_URL` | `SecretStr` | `""` | Webhook that receives incident, TLS, live-audit and test alerts (§8.6). Empty: no alerts, and a test alert is a 409 `webhook_not_configured`. When set: an absolute `http`/`https` URL with a host and no userinfo. Never logged or stored. |
 
 ---
@@ -1658,6 +1753,14 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   and style, `connect-src 'self'`, no framing and no form posts. The script writes API values
   as text only. Anyone who can run script on the API's origin could read the token from
   `sessionStorage`, so serve nothing else from that origin.
+- **Public status** (§10.3, ADR-14): `/status` and `/api/v1/public/status` are anonymous by
+  design, even with a token configured. They disclose only enabled monitors' names and up/down
+  states, 24 h and 7 d uptime, the times and up/down result of their latest 30 scheduled checks
+  and when their open incidents started: never a URL, keyword, error text, status code,
+  latency, TLS detail, audit, delivery or setting, enforced by reading only those columns and by
+  leakage tests. Monitor names are therefore public: name monitors accordingly, pause one to
+  hide it, or set `PULSEOPS_PUBLIC_STATUS_ENABLED=false`. The route has no rate limit; each
+  request costs at most five statements, and `max-age=15` lets a reverse proxy absorb bursts.
 - **Alert webhook** (§8.6): the URL is a secret (chat webhook URLs carry their token in the
   path): it is a `SecretStr`, never logged and scrubbed from log lines. Redirects are not
   followed, so a webhook cannot bounce alerts to another host. Payloads carry no finding
@@ -1697,7 +1800,8 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | Log watcher | `tests/services/test_log_watch.py` | real files in `tmp_path`, fake `sleep` | Rotation, truncation, partial lines, rejection resilience, clean stop; no real waits |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
-| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states), the Alerts panel and **Test alert** states, short KPI captions |
+| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states), the Alerts panel and **Test alert** states, short KPI captions, the #52 title, favicon, wordmark, Status page link, type weights and responsive breakpoints |
+| Public status | `tests/domain/test_public_status.py`, `tests/services/test_public_status.py`, `tests/api/routers/test_public.py`, `test_status_page.py`, `test_favicon.py` | real DB, statement counter, ASGI client + `html.parser` | §10.3: overall-status table, enabled-only listing, uptime windows and triggers, the 30 checks oldest first, name-only incident titles, five statements whatever the monitor count, exact payload fields, leakage of URLs, tokens, errors, codes, latencies, audits, deliveries and paused monitors, anonymous with a token set, the off switch, the page's headers, nonce, sinks, theme-only `localStorage`, one public call site, 30 s refresh, responsive rules, the favicon's headers and inert SVG |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
 
@@ -1723,3 +1827,4 @@ deprecation warning is a failing test.
 | ADR-11 | Alerts go to one generic webhook. They are built in the probe or watch path, handed over after the commit and delivered from a background task with a 5 s deadline, no retries and no delivery log. The payload adds `content`/`text` for Discord and Slack. **Amended by ADR-13** (retries and delivery history). | No dependency and no schema change, and a slow or failing webhook can never delay or roll back probes, incidents or audits. Delivery is best effort: an alert lost to a webhook outage survives only as an `alert.failed` log line. |
 | ADR-12 | TLS expiry is read by a second, verified TLS handshake from the standard library, run beside each scheduled `https` probe, and alerts only when the stored level gets worse | No dependency and no coupling to httpx internals or redirect targets; the certificate checked is the monitored host's. One extra handshake per probe. A failed inspection never changes the probe's outcome. The stored level doubles as the dedup state, so a restart never re-sends an alert. |
 | ADR-13 | Amends ADR-11 (#50). A delivery makes up to 3 attempts, 5 s each, with 1 s and 2 s of in-memory backoff, retrying only transient failures (429, 5xx, network and timeout errors). Every finished delivery writes one `alert_deliveries` row in its own unit of work after the exchange; the daily retention job prunes it. An authenticated `alert.test` sends a harmless alert through the same path on demand. | Still no dependency, and webhook trouble still never delays or rolls back probes, incidents or audits: retries and recording happen in the background task. A short webhook blip no longer loses an alert, and operators can see and test delivery without reading logs. Retries are not durable: a restart, `alert.dropped` or the 2 s shutdown grace can still lose an alert, and `Retry-After` is not honoured. The history adds one table and one write per alert, and it never stores the URL. |
+| ADR-14 | A public status page (#52): `GET /status` plus an anonymous `GET /api/v1/public/status`, the only `/api/v1` route without bearer auth, built by a service that reads only monitor names and states, scheduled-run times and outcomes, and open-incident times; paused monitors are left out; on by default with `PULSEOPS_PUBLIC_STATUS_ENABLED` to turn it off | Health can be shared without sharing the token, with no new dependency, table or second auth path. The data boundary lives in what the query reads, not in filtering afterwards, and every field is named in §10.3, so adding one is a reviewed contract change. Monitor names become public on upgrade unless the switch is off. Versioned under `/api/v1` for clients, at the price of a documented exception to "every `/api/v1` route needs the token". No rate limit; at most five statements per request. |

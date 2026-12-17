@@ -15,12 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pulseops.core.clock import Clock
 from pulseops.core.config import Settings
-from pulseops.core.errors import AuthenticationError
+from pulseops.core.errors import AuthenticationError, NotFoundError
 from pulseops.services.alert_deliveries import AlertDeliveryService
 from pulseops.services.audits import AuditService
 from pulseops.services.incidents import IncidentService
 from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import ProbeService, open_probe_service
+from pulseops.services.public_status import PublicStatusService
 from pulseops.services.uptime import UptimeService
 
 
@@ -91,12 +92,18 @@ def get_alert_delivery_service(
     return AlertDeliveryService(session_factory, clock, settings)
 
 
+def get_public_status_service(session_factory: SessionDep, clock: ClockDep) -> PublicStatusService:
+    """A ``PublicStatusService`` on the app's session factory and clock."""
+    return PublicStatusService(session_factory, clock)
+
+
 type MonitorServiceDep = Annotated[MonitorService, Depends(get_monitor_service)]
 type ProbeServiceDep = Annotated[ProbeService, Depends(get_probe_service)]
 type UptimeServiceDep = Annotated[UptimeService, Depends(get_uptime_service)]
 type IncidentServiceDep = Annotated[IncidentService, Depends(get_incident_service)]
 type AuditServiceDep = Annotated[AuditService, Depends(get_audit_service)]
 type AlertDeliveryServiceDep = Annotated[AlertDeliveryService, Depends(get_alert_delivery_service)]
+type PublicStatusServiceDep = Annotated[PublicStatusService, Depends(get_public_status_service)]
 
 # `auto_error=False`: a missing or malformed header reaches `require_token`, which raises the
 # §9.1 `AuthenticationError` (401 problem+json) instead of FastAPI's own error body.
@@ -118,3 +125,9 @@ def require_token(
     supplied = credentials.credentials.encode() if credentials is not None else b""
     if credentials is None or not secrets.compare_digest(supplied, expected):
         raise AuthenticationError
+
+
+def require_public_status(settings: SettingsDep) -> None:
+    """Hide ``/status`` and ``/api/v1/public/status`` unless ``PUBLIC_STATUS_ENABLED`` (§10.3)."""
+    if not settings.public_status_enabled:
+        raise NotFoundError("status_page", "The public status page is disabled.")

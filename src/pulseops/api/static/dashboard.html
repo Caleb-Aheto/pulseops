@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark light">
-<title>PulseOps dashboard</title>
-<link rel="icon" href="data:,">
+<title>PulseOps</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <style nonce="__CSP_NONCE__">
 /* Precision telemetry console (ARCHITECTURE §10.2, #46): flat zinc surfaces, 1px hairlines,
    3–6px radii and monochrome actions; emerald, amber and crimson mark telemetry state only.
@@ -85,7 +85,7 @@ button.ghost:hover:not(:disabled) { background: var(--raised); border-color: var
 button.danger { color: var(--critical); }
 button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--critical-solid) 10%, transparent);
   border-color: color-mix(in srgb, var(--critical-solid) 45%, transparent); }
-.switch { display: inline-flex; align-items: center; gap: 8px; height: var(--control-h); font-size: 12px; color: var(--ink-2); cursor: pointer;
+.switch { display: inline-flex; align-items: center; gap: 8px; height: var(--control-h); font-size: 12px; font-weight: 500; color: var(--ink-2); cursor: pointer;
   white-space: nowrap; user-select: none; }
 .switch input {
   appearance: none; position: relative; flex: none; width: 26px; height: 14px; margin: 0; border-radius: var(--radius-xs);
@@ -108,10 +108,10 @@ header.top {
   background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
 }
 .brand-wrap { display: flex; align-items: center; gap: 10px; }
-.logo { display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--radius-sm); color: var(--primary-ink); background: var(--primary); }
-.logo svg { width: 15px; height: 15px; }
-.brand { margin: 0; display: flex; align-items: baseline; gap: 10px; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
-.brand small { font: 500 11px var(--mono); color: var(--ink-3); letter-spacing: 0; }
+.logo { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: var(--radius-sm); color: var(--primary-ink); background: var(--primary); }
+.logo svg { width: 16px; height: 16px; }
+/* The wordmark anchors the header (#52): larger, bold and tight, with no version subtitle. */
+.brand { margin: 0; font-size: 19px; font-weight: 700; line-height: 1; letter-spacing: -0.02em; color: var(--ink); white-space: nowrap; }
 form.token { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px 14px; margin-left: auto; }
 .token-entry {
   display: flex; align-items: center; height: 30px; overflow: hidden; border-radius: var(--radius-sm); background: var(--bg);
@@ -136,7 +136,11 @@ form.token[data-collapsed="true"] .token-entry { display: none; }
 .conn[data-state="error"] { color: var(--critical); --ind: var(--critical-solid); border-color: color-mix(in srgb, var(--critical-solid) 40%, transparent); }
 form.token[data-collapsed="true"] { gap: 10px 14px; }
 .header-rule { flex: none; width: 1px; height: 20px; background: var(--line-strong); }
-.theme-toggle { height: 30px; gap: 7px; padding: 0 10px 0 9px; font: 500 11px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase;
+.header-link { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 4px; font: 600 11px/1 var(--mono); letter-spacing: 0.06em;
+  text-transform: uppercase; color: var(--ink-2); text-decoration: none; white-space: nowrap; transition: color 0.2s var(--ease); }
+.header-link:hover { color: var(--ink); }
+.header-link svg { flex: none; width: 12px; height: 12px; }
+.theme-toggle { height: 30px; gap: 7px; padding: 0 10px 0 9px; font: 600 11px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase;
   color: var(--ink-2); }
 .theme-toggle[data-current="dark"] .icon-sun, .theme-toggle[data-current="light"] .icon-moon { display: none; }
 
@@ -144,12 +148,12 @@ form.token[data-collapsed="true"] { gap: 10px 14px; }
 main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 64px; display: grid; gap: 16px; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; color: var(--ink-2); }
 .toolbar .spacer { flex: 1; }
-.toolbar-label { font: 500 10.5px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-3); }
+.toolbar-label { font: 600 10.5px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-2); }
 .toolbar-rule { flex: none; width: 1px; height: 16px; background: var(--line-strong); }
 .segmented { display: inline-flex; height: var(--control-h); overflow: hidden; border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
   background: var(--panel); }
-.segmented button { height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--ink-3);
-  font: 500 11.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
+.segmented button { height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--ink-2);
+  font: 600 11.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
 .segmented button + button { border-left: 1px solid var(--line-strong); }
 .segmented button:hover:not(:disabled) { background: var(--raised); border-color: var(--line-strong); color: var(--ink); }
 .segmented button[aria-pressed="true"] { background: var(--raised-2); color: var(--ink); }
@@ -162,9 +166,8 @@ main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 64px; display: grid
 .refresh-icon[data-spin="true"] { animation: spin 0.8s linear infinite; }
 
 /* --- Summary cards: one flush strip of hairline-separated cells ------------------------ */
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); overflow: hidden; border-radius: var(--radius);
+.cards { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); overflow: hidden; border-radius: var(--radius);
   border: 1px solid var(--line); background: var(--panel); }
-@media (min-width: 1240px) { .cards { grid-template-columns: repeat(7, minmax(0, 1fr)); } }
 .card {
   display: grid; align-content: start; gap: 10px; min-width: 0; padding: 14px 16px 13px; background: var(--panel);
   box-shadow: 1px 0 0 var(--line), 0 1px 0 var(--line); --ind: var(--neutral-solid); --value-ink: var(--ink);
@@ -175,10 +178,10 @@ main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 64px; display: grid
 .card[data-tone="info"] { --ind: var(--info-solid); }
 .card[data-tone="ink"] { --ind: var(--ink); }
 .card[data-tone="paused"] { --ind: var(--ink-3); }
-.card .label { display: flex; align-items: center; gap: 8px; white-space: nowrap; font: 500 10.5px/1 var(--mono); letter-spacing: 0.09em;
-  text-transform: uppercase; color: var(--ink-3); }
+.card .label { display: flex; align-items: center; gap: 8px; white-space: nowrap; font: 600 10.5px/1 var(--mono); letter-spacing: 0.09em;
+  text-transform: uppercase; color: var(--ink-2); }
 .card .label::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--ind); transition: background-color 0.3s var(--ease); }
-.card .value { display: flex; align-items: center; min-height: 30px; font: 500 26px/1 var(--mono); letter-spacing: -0.02em;
+.card .value { display: flex; align-items: center; min-height: 30px; font: 600 26px/1 var(--mono); letter-spacing: -0.02em;
   color: var(--value-ink); font-variant-numeric: tabular-nums; }
 .card[data-kind="status"] .value { font-size: 15px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
 .card[data-kind="status"][data-tone="good"] { --value-ink: var(--good); }
@@ -218,10 +221,10 @@ section.panel[data-health="critical"] { --health: var(--critical-solid); }
 section.panel[data-health="warning"] { --health: var(--warning-solid); }
 section.panel > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 0; min-height: 46px; padding: 8px 16px;
   border-bottom: 1px solid var(--line); background: var(--panel-head); }
-section.panel h2 { display: inline-flex; align-items: center; gap: 9px; margin: 0; font: 600 11.5px/1 var(--mono); letter-spacing: 0.09em;
+section.panel h2 { display: inline-flex; align-items: center; gap: 9px; margin: 0; font: 700 12px/1 var(--mono); letter-spacing: 0.09em;
   text-transform: uppercase; color: var(--ink); }
 section.panel h2::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--health); transition: background-color 0.3s var(--ease); }
-.meta { font: 500 11.5px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap;
+.meta { font: 500 12px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap;
   font-variant-numeric: tabular-nums; }
 .meta::before { content: "·"; margin: 0 9px; }
 .meta:empty { display: none; }
@@ -232,7 +235,7 @@ table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 th:first-child, td:first-child { padding-left: 16px; }
 th:last-child, td:last-child { padding-right: 16px; }
-th { height: 34px; font: 500 10.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap;
+th { height: 34px; font: 600 10.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); white-space: nowrap;
   background: var(--panel); }
 tbody > tr { transition: background-color 0.2s var(--ease); }
 tbody > tr:not(.detail):not(.skeleton-row):hover { background: color-mix(in srgb, var(--raised) 70%, transparent); }
@@ -251,7 +254,7 @@ td.monitor { min-width: 170px; max-width: 250px; }
 td.status { white-space: nowrap; }
 td.status .badge { display: flex; width: max-content; }
 td.status .badge + .badge { margin: 4px 0 0; }
-.m-name { font-weight: 600; letter-spacing: -0.005em; }
+.m-name { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); }
 .m-url { margin-top: 2px; font: 11.5px/1.45 var(--mono); color: var(--ink-3); overflow-wrap: anywhere; }
 .m-url a { color: var(--ink-3); text-decoration-color: transparent; }
 .m-url a:hover { color: var(--ink); text-decoration-color: currentColor; }
@@ -409,7 +412,7 @@ dialog.modal[data-closing]::backdrop { animation: fade-out 0.18s ease-in forward
 
 /* --- Audit panel ----------------------------------------------------------------------- */
 .filters { display: inline-flex; flex-wrap: wrap; gap: 6px; }
-.filters button { height: 26px; padding: 0 9px 0 8px; font-size: 12px; color: var(--ink-2); background: transparent; border-color: var(--line-strong);
+.filters button { height: 26px; padding: 0 9px 0 8px; font-size: 12px; font-weight: 600; color: var(--ink-2); background: transparent; border-color: var(--line-strong);
   --tone: var(--ink-3); }
 .filters button::before { content: ""; width: 6px; height: 6px; background: var(--tone); }
 .filters button[data-severity="critical"] { --tone: var(--critical-solid); }
@@ -493,11 +496,55 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important; }
 }
-@media (max-width: 720px) {
+/* --- Responsive (#52): ≤ 1100px and ≤ 768px (tables stack), ≤ 560px phones; desktop unchanged */
+@media (max-width: 1100px) {
+  /* 4 + 4 cells: readiness spans two, so the seven cards fill two even rows. */
+  .cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #card-readiness { grid-column: span 2; }
+  form.token { flex: 1 1 auto; }
+}
+@media (max-width: 768px) {
   header.top, main { padding-left: 16px; padding-right: 16px; }
+  header.top { position: static; }
+  .brand-wrap { flex: 1 1 auto; }
   .token-entry input[type="password"] { width: 100%; }
   .token-entry { flex: 1 1 100%; }
-  .header-rule { display: none; }
+  form.token { justify-content: flex-start; margin-left: 0; }
+  .header-rule, .toolbar .spacer, .toolbar-rule, .hint { display: none; }
+  .card { padding: 12px 14px 11px; }
+  section.panel > header .actions { margin-left: 0; flex: 1 1 100%; }
+  /* Tables become stacked rows: each cell on its own line under the column's label, which
+     the script copies from the header into data-label. */
+  .stack > table > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .stack > table, .stack > table > tbody, .stack > table > tbody > tr, .stack > table > tbody > tr > td { display: block; width: 100%; }
+  .stack > table > tbody > tr { display: flex; flex-direction: column; padding: 10px 16px 12px; border-bottom: 1px solid var(--line); }
+  .stack > table > tbody > tr:last-child { border-bottom: 0; }
+  .stack > table > tbody > tr > td { position: relative; min-width: 0; max-width: none; min-height: 28px; padding: 5px 0 5px 116px; border: 0;
+    text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .stack > table > tbody > tr > td::before { content: attr(data-label); position: absolute; left: 0; top: 9px; width: 104px; font: 600 10px/1.2 var(--mono);
+    letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stack > table > tbody > tr > td.monitor { order: -1; padding: 2px 0 6px; }
+  .stack > table > tbody > tr > td.monitor::before, .stack > table > tbody > tr > td.actions::before { content: none; }
+  .stack > table > tbody > tr > td.actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0 0; text-align: left; }
+  .stack > table > tbody > tr > td.actions button { height: 30px; padding: 0 12px; font-size: 12px; }
+  .stack > table > tbody > tr > td.actions button + button { margin-left: 0; }
+  .stack > table > tbody > tr > td.actions:empty { display: none; }
+  .stack > table > tbody > tr > td.tls { width: 100%; }
+  .stack > table > tbody > tr.detail { padding: 0; }
+  .stack > table > tbody > tr.detail > td { padding: 12px 16px 16px; }
+  .stack > table > tbody > tr.detail > td::before { content: none; }
+  /* The drawer's own runs table stays a table and scrolls sideways inside its card. */
+  .stack > table > tbody > tr.detail > td { overflow-wrap: normal; }
+  .drawer .table-wrap td:not(.error), .drawer .table-wrap th { white-space: nowrap; }
+  .stack > table > tbody > tr.skeleton-row > td { padding-top: 6px; padding-bottom: 6px; }
+  .heartbeat { max-width: 100%; }
+  .chart { margin-left: 48px; }
+  .chart-axis { margin-left: 48px; }
+  .toasts { right: 12px; bottom: 12px; width: calc(100vw - 24px); }
+}
+@media (max-width: 560px) {
+  /* Phones: 2 columns; readiness spans the first row, then three even rows. */
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>
 </head>
@@ -505,7 +552,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
 <header class="top">
   <div class="brand-wrap">
     <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"><path d="M2 12h4l2.5-6 4.5 12 2.5-6H22"/></svg></span>
-    <h1 class="brand">PulseOps<small>v__PULSEOPS_VERSION__ dashboard</small></h1>
+    <h1 class="brand">PulseOps</h1>
   </div>
   <form class="token" id="token-form" autocomplete="off" data-collapsed="false">
     <span class="token-entry">
@@ -518,6 +565,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     <button type="button" class="ghost" id="disconnect-button" hidden>Disconnect</button>
   </form>
   <span class="header-rule" aria-hidden="true"></span>
+  <a class="header-link" id="status-link" href="status" target="_blank" rel="noopener noreferrer" title="The public, read-only status page (opens in a new tab)">Status page<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 3.5H3.5v9h9V10"/><path d="M9 3h4v4M13 3 7.5 8.5"/></svg></a>
   <button type="button" class="theme-toggle" id="theme-toggle" data-current="dark" title="Switch to the light theme">
     <svg class="icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13.5 9.7A5.6 5.6 0 1 1 6.3 2.5a4.4 4.4 0 0 0 7.2 7.2z"/></svg>
     <svg class="icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.75"/><path d="M8 1.25v1.5M8 13.25v1.5M1.25 8h1.5M13.25 8h1.5M3.2 3.2l1.07 1.07M11.73 11.73l1.07 1.07M3.2 12.8l1.07-1.07M11.73 4.27l1.07-1.07"/></svg>
@@ -557,7 +605,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       <span class="meta" id="monitors-window"></span>
       <div class="actions"><button type="button" class="primary" id="add-monitor-button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg>Add monitor</button></div>
     </header>
-    <div class="table-wrap">
+    <div class="table-wrap stack">
       <table id="monitors-table">
         <thead><tr><th>Status</th><th>Monitor</th><th>Last 30 checks</th><th class="num" id="uptime-heading">Uptime 24h</th><th class="num" id="p50-heading">p50</th><th class="num" id="p95-heading">p95</th><th class="num" id="p99-heading">p99</th><th class="num" id="tls-heading" title="Days until the TLS certificate expires">TLS</th><th>Last check</th><th class="num">Actions</th></tr></thead>
         <tbody id="monitors-body"></tbody>
@@ -572,7 +620,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       <span class="meta" id="incidents-count"></span>
       <span class="hint">open first, then most recent</span>
     </header>
-    <div class="table-wrap">
+    <div class="table-wrap stack">
       <table id="incidents-table">
         <thead><tr><th>Severity</th><th>Status</th><th>Monitor</th><th>Title</th><th>Opened</th><th>Resolved</th><th class="num">Failed probes</th><th class="num">Actions</th></tr></thead>
         <tbody id="incidents-body"></tbody>
@@ -588,7 +636,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       <span class="hint">webhook deliveries, newest first</span>
       <div class="actions"><button type="button" class="primary" id="test-alert-button" aria-busy="false" title="Send a harmless alert.test payload to PULSEOPS_ALERT_WEBHOOK_URL"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 2 7.5 8.5"/><path d="M14 2 9.75 14 7.5 8.5 2 6.25z"/></svg><span id="test-alert-label">Test alert</span></button></div>
     </header>
-    <div class="table-wrap">
+    <div class="table-wrap stack">
       <table id="alerts-table">
         <thead><tr><th>Time</th><th>Event</th><th>Monitor</th><th>Status</th><th class="num">Attempts</th><th class="num">HTTP</th><th>Detail</th></tr></thead>
         <tbody id="alerts-body"></tbody>
@@ -624,7 +672,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       </div>
       <div class="form-error" data-field="error" role="alert"></div>
     </form>
-    <div class="table-wrap">
+    <div class="table-wrap stack">
       <table id="audits-table">
         <thead><tr><th>Severity</th><th>Status</th><th>Source</th><th>Format</th><th>Monitor</th><th class="num">Lines parsed / total</th><th>Created</th><th class="num">Findings</th></tr></thead>
         <tbody id="audits-body"></tbody>
@@ -754,6 +802,17 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   function setVars(node, vars) {
     for (const [name, value] of Object.entries(vars)) node.style.setProperty(name, value);
     return node;
+  }
+
+  // Narrow screens stack each table row into labelled lines (#52): every body cell gets its
+  // column's header text as data-label, which CSS shows through attr(). Full-width detail rows
+  // (one colspan cell) keep none. Labels are static header text, written as attributes only.
+  function labelCells(table) {
+    const labels = Array.from(table.tHead.rows[0].cells, (cell) => cell.textContent.trim());
+    for (const row of table.tBodies[0].rows) {
+      if (row.cells.length !== labels.length) continue;
+      Array.from(row.cells).forEach((cell, index) => { cell.dataset.label = labels[index]; });
+    }
   }
 
   function badge(text, tone, title) {
@@ -1114,6 +1173,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     $("incidents-body").replaceChildren(...skeletonRows(8, 2));
     $("alerts-body").replaceChildren(...skeletonRows(ALERT_COLUMNS, 2));
     $("audits-body").replaceChildren(...skeletonRows(8, 2));
+    for (const table of ["monitors-table", "incidents-table", "alerts-table", "audits-table"]) labelCells($(table));
     for (const id of ["monitors-empty", "incidents-empty", "alerts-empty", "audits-empty"]) $(id).hidden = true;
     for (const card of document.querySelectorAll(".card")) {
       card.querySelector('[data-field="value"]').replaceChildren(el("span", { class: "skeleton sk-value", "aria-hidden": "true" }));
@@ -1493,6 +1553,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       if (checksOpen) rows.push(checksRow(monitor));
     });
     $("monitors-body").replaceChildren(...rows);
+    labelCells($("monitors-table"));
     $("monitors-empty").hidden = rows.length > 0;
     $("monitors-empty").textContent = "No monitors configured · use Add monitor";
     $("monitors-count").textContent = `${monitors.length} total`;
@@ -1608,6 +1669,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       );
     });
     $("incidents-body").replaceChildren(...rows);
+    labelCells($("incidents-table"));
     $("incidents-empty").hidden = rows.length > 0;
     $("incidents-empty").textContent = "No incidents recorded";
     $("incidents-count").textContent = `${openTotal} open`;
@@ -1634,6 +1696,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       );
     });
     $("alerts-body").replaceChildren(...rows);
+    labelCells($("alerts-table"));
     $("alerts-empty").hidden = rows.length > 0;
     $("alerts-empty").textContent = "No alert deliveries recorded";
     $("alerts-count").textContent = `${page.items.length} recent`;
@@ -1721,6 +1784,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       if (expanded) rows.push(reportDetailRow(report));
     }
     $("audits-body").replaceChildren(...rows);
+    labelCells($("audits-table"));
     $("audits-empty").hidden = rows.length > 0;
     $("audits-empty").textContent = page.items.length
       ? `No ${state.severity} reports among the ${page.items.length} newest.`

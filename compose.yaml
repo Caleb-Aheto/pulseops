@@ -26,6 +26,8 @@ x-pulseops-env: &pulseops-env
   PULSEOPS_API_TOKEN: ${PULSEOPS_API_TOKEN:?set PULSEOPS_API_TOKEN in .env}
   # Optional (ARCHITECTURE §8.6): empty disables webhook alerts.
   PULSEOPS_ALERT_WEBHOOK_URL: ${PULSEOPS_ALERT_WEBHOOK_URL:-}
+  # Optional (ARCHITECTURE §10.3): false hides /status and /api/v1/public/status (404).
+  PULSEOPS_PUBLIC_STATUS_ENABLED: ${PULSEOPS_PUBLIC_STATUS_ENABLED:-true}
 
 x-pulseops-hardening: &pulseops-hardening
   init: true
