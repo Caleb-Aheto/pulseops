@@ -52,6 +52,19 @@ class IncidentRepository:
         )
         return result.scalar_one_or_none()
 
+    async def open_since(
+        self, monitor_ids: Sequence[uuid.UUID]
+    ) -> list[tuple[uuid.UUID, datetime]]:
+        """Return ``(monitor_id, opened_at)`` of the OPEN incidents of ``monitor_ids``, newest first."""
+        if not monitor_ids:
+            return []
+        result = await self._session.execute(
+            select(Incident.monitor_id, Incident.opened_at)
+            .where(Incident.monitor_id.in_(monitor_ids), Incident.status == IncidentStatus.OPEN)
+            .order_by(Incident.opened_at.desc(), Incident.id)
+        )
+        return [(monitor_id, opened_at) for monitor_id, opened_at in result]
+
     async def intervals_overlapping(
         self, monitor_id: uuid.UUID, start: datetime, end: datetime
     ) -> list[tuple[datetime, datetime | None]]:

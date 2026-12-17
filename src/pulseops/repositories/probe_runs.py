@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, func, select
+from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pulseops.db.models import ProbeRun
@@ -58,6 +58,59 @@ class ProbeRunRepository:
             )
         )
         return [(outcome, duration_ms) for outcome, duration_ms in result]
+
+    async def window_counts(
+        self,
+        monitor_ids: Sequence[uuid.UUID],
+        start: datetime,
+        end: datetime,
+        trigger: ProbeTrigger,
+    ) -> dict[uuid.UUID, tuple[int, int]]:
+        """Return ``{monitor_id: (total, successful)}`` of runs with ``start < started_at ≤ end``.
+
+        One statement for all ``monitor_ids``; a monitor without such runs is absent.
+        """
+        if not monitor_ids:
+            return {}
+        successful = func.sum(case((ProbeRun.outcome == ProbeOutcome.SUCCESS, 1), else_=0))
+        result = await self._session.execute(
+            select(ProbeRun.monitor_id, func.count(), successful)
+            .where(
+                ProbeRun.monitor_id.in_(monitor_ids),
+                ProbeRun.trigger == trigger,
+                ProbeRun.started_at > start,
+                ProbeRun.started_at <= end,
+            )
+            .group_by(ProbeRun.monitor_id)
+        )
+        return {monitor_id: (total, int(ok)) for monitor_id, total, ok in result}
+
+    async def latest_outcomes(
+        self, monitor_ids: Sequence[uuid.UUID], limit: int, trigger: ProbeTrigger
+    ) -> dict[uuid.UUID, list[tuple[datetime, ProbeOutcome]]]:
+        """Return each monitor's ``limit`` latest ``(started_at, outcome)`` with ``trigger``.
+
+        Newest first. One ``UNION ALL`` statement of per-monitor ``LIMIT`` queries, so each
+        branch walks the ``(monitor_id, started_at)`` index instead of the whole history. A
+        monitor without such runs is absent.
+        """
+        if not monitor_ids:
+            return {}
+        branches = [
+            select(ProbeRun.monitor_id, ProbeRun.started_at, ProbeRun.outcome)
+            .where(ProbeRun.monitor_id == monitor_id, ProbeRun.trigger == trigger)
+            .order_by(ProbeRun.started_at.desc(), ProbeRun.id)
+            .limit(limit)
+            .subquery()
+            for monitor_id in monitor_ids
+        ]
+        result = await self._session.execute(union_all(*(select(branch) for branch in branches)))
+        latest: dict[uuid.UUID, list[tuple[datetime, ProbeOutcome]]] = {}
+        for monitor_id, started_at, outcome in result:
+            latest.setdefault(monitor_id, []).append((started_at, outcome))
+        for runs in latest.values():
+            runs.sort(key=lambda run: run[0], reverse=True)
+        return latest
 
     async def delete_started_before(self, cutoff: datetime) -> int:
         """Delete every run that started before ``cutoff`` and return how many there were.
