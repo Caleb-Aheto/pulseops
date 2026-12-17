@@ -68,6 +68,12 @@ REQUIRED_IDS: Final = (
     "theme-toggle",
     # #48: TLS certificate expiry column.
     "tls-heading",
+    # #50: alert delivery log and the test alert.
+    "alerts-panel",
+    "alerts-count",
+    "alerts-table",
+    "alerts-empty",
+    "test-alert-button",
 )
 
 
@@ -417,6 +423,8 @@ def test_every_route_the_dashboard_calls_is_in_the_openapi_contract(
         ("GET", "/api/v1/audit-reports"),
         ("GET", "/api/v1/audit-reports/{report_id}"),
         ("POST", "/api/v1/audit-reports"),
+        ("GET", "/api/v1/alerts/deliveries"),
+        ("POST", "/api/v1/alerts/test"),
     }
 
 
@@ -693,7 +701,8 @@ def test_section_headers_read_as_technical_breadcrumbs(page: PageInspector):
     script = page.script
     metas = [attrs["id"] for tag, attrs in page.tags if attrs.get("class") == "meta"]
 
-    assert metas == ["monitors-count", "monitors-window", "incidents-count"]
+    # #50 added ALERTS · 25 RECENT after the incidents panel.
+    assert metas == ["monitors-count", "monitors-window", "incidents-count", "alerts-count"]
     assert not [attrs for _, attrs in page.tags if attrs.get("class") == "chip"]
     # MONITORS · 1 TOTAL · 24H and INCIDENTS · 0 OPEN: the CSS adds the dots and the case.
     assert '.meta::before { content: "·";' in css
@@ -767,7 +776,8 @@ def test_empty_tables_show_one_full_width_line_without_a_placeholder_box(page: P
     assert "white-space: nowrap" in empty
     assert "display: grid" not in empty
     assert '$("incidents-empty").textContent = "No incidents recorded";' in page.script
-    for table in ("monitors", "incidents", "audits"):
+    assert '$("alerts-empty").textContent = "No alert deliveries recorded";' in page.script
+    for table in ("monitors", "incidents", "alerts", "audits"):
         rendered = dashboard.render_dashboard("n")
         assert rendered.index(f'id="{table}-table"') < rendered.index(f'id="{table}-empty"')
 
@@ -865,3 +875,105 @@ def test_the_checks_drawer_header_shows_the_exact_tls_expiry(page: PageInspector
     head = css.split(".drawer-head {", 1)[1].split("}", 1)[0]
     assert "border-bottom: 1px solid var(--line);" in head
     assert "text-transform: uppercase" in head
+
+
+# --- #50: alert delivery log, test alert, KPI captions -----------------------------------------
+
+
+def test_the_alerts_panel_follows_incidents_with_the_delivery_log_columns():
+    rendered = dashboard.render_dashboard("n")
+    head = rendered.split('<table id="alerts-table">', 1)[1].split("</thead>", 1)[0]
+    headings = re.findall(r"<th[^>]*>([^<]+)</th>", head)
+
+    assert headings == ["Time", "Event", "Monitor", "Status", "Attempts", "HTTP", "Detail"]
+    assert "const ALERT_COLUMNS = 7;" in rendered
+    order = [rendered.index(f'id="{panel}-panel"') for panel in ("incidents", "alerts")]
+    assert order == sorted(order)
+    assert '<h2 id="alerts-heading">Alerts</h2>' in rendered
+    # ALERTS · 25 RECENT: the CSS adds the dot and the case to the meta text.
+    assert '$("alerts-count").textContent = `${page.items.length} recent`;' in rendered
+
+
+def test_the_delivery_log_loads_the_newest_twenty_five_with_the_other_lists(page: PageInspector):
+    script = page.script
+
+    assert "const ALERT_LIMIT = 25;" in script
+    assert 'api("GET", "api/v1/alerts/deliveries", { query: { limit: ALERT_LIMIT } })' in script
+    # Rows are built with el()/textContent only: titles and errors are untrusted text.
+    render = script.split("function renderAlerts(page) {", 1)[1].split("\n  }\n", 1)[0]
+    assert "text: delivery.title" in render
+    assert "text: delivery.error_summary" in render
+    assert "innerHTML" not in render
+    assert 'const DELIVERY_TONES = { delivered: "good", failed: "critical" };' in script
+
+
+def test_the_test_alert_button_is_a_monochrome_primary_that_is_busy_while_sending(
+    page: PageInspector,
+):
+    [button] = [attrs for tag, attrs in page.tags if attrs.get("id") == "test-alert-button"]
+    script = page.script
+    busy = script.split("function setTestAlertBusy(busy) {", 1)[1].split("\n  }\n", 1)[0]
+
+    assert button["class"] == "primary"
+    assert button["type"] == "button"
+    assert button["aria-busy"] == "false"
+    assert "button.disabled = busy;" in busy
+    assert 'button.setAttribute("aria-busy", String(busy));' in busy
+    assert '"Sending…" : "Test alert"' in busy
+    assert '$("test-alert-button").addEventListener("click", sendTestAlert);' in script
+    assert '#test-alert-button[aria-busy="true"] { cursor: progress; }' in stylesheet()
+
+
+def test_the_test_alert_reports_every_outcome_as_a_toast(page: PageInspector):
+    send = page.script.split("async function sendTestAlert() {", 1)[1].split("\n  }\n", 1)[0]
+
+    assert 'api("POST", "api/v1/alerts/test")' in send
+    assert 'if ($("test-alert-button").getAttribute("aria-busy") === "true") return;' in send
+    assert '"ok", { key: "test-alert" }' in send
+    assert '"error", { key: "test-alert" }' in send
+    assert 'error.code === "webhook_not_configured"' in send
+    assert "set PULSEOPS_ALERT_WEBHOOK_URL and restart PulseOps to enable alerts." in send
+    assert "error.status === 401" in send
+    # The button is released on every path, and a sent alert refreshes the log.
+    assert "} finally {\n      setTestAlertBusy(false);" in send
+    assert send.rstrip().endswith("await refresh();")
+
+
+# The KPI caption is one 11px monospace line; at 1366px each card is about 150px wide.
+KPI_CAPTION_MAX: Final = 16
+
+
+def test_kpi_captions_are_short_enough_to_never_clip_mid_word():
+    rendered = dashboard.render_dashboard("n")
+    captions = dict(
+        re.findall(
+            r'<div class="card" id="(card-[a-z]+)"[^>]*>.*?<div class="sub" data-field="sub">'
+            r"([^<]*)</div>",
+            rendered,
+        )
+    )
+
+    assert captions["card-up"] == "last check ok"
+    assert captions["card-down"] == "open incident"
+    assert captions["card-paused"] == "not scheduled"
+    assert all(len(caption) <= KPI_CAPTION_MAX for caption in captions.values()), captions
+    # The long explanations moved into the card tooltips.
+    for card in ("card-up", "card-down", "card-paused"):
+        [attrs] = [attrs for _, attrs in inspect(rendered).tags if attrs.get("id") == card]
+        assert attrs["title"]
+
+
+def test_the_last_audit_caption_is_a_relative_age_with_the_source_in_its_tooltip(
+    page: PageInspector,
+):
+    script = page.script
+
+    assert (
+        'setCard("card-audit", latest.max_severity.toUpperCase(), ago(latest.created_at), '
+        "SEVERITY_TONES[latest.max_severity]);"
+    ) in script
+    assert (
+        '$("card-audit").querySelector(\'[data-field="sub"]\').title = '
+        "`${latest.source_name} · ${formatTime(latest.created_at)}`;"
+    ) in script
+    assert 'setCard("card-audit", "\u2013", "no reports yet", "neutral");' in script  # en dash

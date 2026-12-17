@@ -9,6 +9,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Reliable webhook alerts** (#50): a delivery now makes up to 3 attempts (5 s each, with 1 s
+  and 2 s of backoff) when the webhook times out, drops the connection or answers `429` or
+  `5xx`; other answers fail at once. Retries run in the background after the commit, as
+  before, and stopping the worker cuts a pending backoff short. Every finished delivery is
+  recorded in a new `alert_deliveries` table (event, severity, title, monitor, status,
+  attempts, final HTTP status and an error summary that never contains the webhook URL),
+  pruned after `PULSEOPS_RETENTION_DAYS`. New routes `GET /api/v1/alerts/deliveries` and
+  `POST /api/v1/alerts/test` (a harmless `alert.test` through the same retry path; `409
+  webhook_not_configured` without a webhook), new CLI commands `pulseops alert test` (exit 10
+  when the delivery fails) and `pulseops alert deliveries [--status] [--limit 25] [--json]`,
+  and an **Alerts** panel on the dashboard with a **Test alert** button. New log events
+  `alert.retrying`, `alert.record_failed` and `alert.test_sent`; `alert.sent` and
+  `alert.failed` now carry `attempts`. No new dependency. **Migration:** run
+  `pulseops db upgrade` (revision `575d9f726d17`).
+
 - **TLS certificate expiry tracking** (#48): every scheduled probe of an `https` monitor (with
   TLS verification on) also reads the leaf certificate's expiry over a verified, SNI-enabled
   handshake under the monitor's timeout, using only the standard library and the HTTP prober's
@@ -24,6 +39,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `none` with no known expiry.
 
 ### Changed
+
+- **Dashboard KPI captions** (#50): the `UP`, `DOWN` and `PAUSED` cards read `last check ok`,
+  `open incident` and `not scheduled` (the full meaning moved to their tooltips), and
+  `LAST AUDIT` shows the report's age (`5 min ago`) with its source and exact time in the tooltip,
+  so no caption is cut off mid-word at 1366 or 1440 px.
 
 - **Dashboard precision telemetry look** (#46): `GET /dashboard` drops pill shapes, glows and
   card meters for flat hairline panels with 3–6 px radii, uppercase monospace labels and

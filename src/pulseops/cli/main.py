@@ -6,7 +6,7 @@ import typer
 from rich.console import Console
 
 from pulseops import __version__
-from pulseops.cli.commands import audit, db, incident, monitor, serve, worker
+from pulseops.cli.commands import alert, audit, db, incident, monitor, serve, worker
 from pulseops.cli.runtime import CliState, configure_cli_logging, handle_errors
 
 app = typer.Typer(
@@ -18,6 +18,7 @@ app.add_typer(db.app, name="db")
 app.add_typer(monitor.app, name="monitor")
 app.add_typer(incident.app, name="incident")
 app.add_typer(audit.app, name="audit")
+app.add_typer(alert.app, name="alert")
 app.command("serve")(serve.serve_command)
 app.command("worker")(worker.worker_command)
 

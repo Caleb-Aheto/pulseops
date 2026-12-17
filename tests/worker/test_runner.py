@@ -31,9 +31,16 @@ from pulseops.core.clock import SystemClock, utcnow
 from pulseops.core.config import Settings
 from pulseops.core.errors import ConfigurationError, DatabaseUnavailableError, NotFoundError
 from pulseops.db.models import AuditReport, ProbeRun
-from pulseops.domain.enums import AuditStatus, LogFormat, ProbeOutcome, ProbeTrigger
+from pulseops.domain.enums import (
+    AlertDeliveryStatus,
+    AuditStatus,
+    LogFormat,
+    ProbeOutcome,
+    ProbeTrigger,
+)
 from pulseops.probes.http import ProbeHttpClients
 from pulseops.services import probing
+from pulseops.services.alert_deliveries import AlertDeliveryService
 from pulseops.services.log_watch import WatchTarget
 from pulseops.services.monitors import MonitorService
 from pulseops.worker.runner import (
@@ -648,14 +655,35 @@ async def test_a_failing_webhook_does_not_fail_the_probe_job(
         await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
 
     assert log_records(caplog, "worker.job_error") == []
+    # The refused connection is transient, so a retry was scheduled after 1 s; stopping the
+    # worker closed the notifier, which woke that wait at once instead of sleeping (ADR-13).
+    assert log_records(caplog, "alert.retrying") == [
+        {
+            "alert_event": "incident.opened",
+            "host": "hooks.example.test",
+            "attempt": 1,
+            "delay_seconds": 1.0,
+            "error_class": "ConnectError",
+        }
+    ]
     assert log_records(caplog, "alert.failed") == [
         {
             "alert_event": "incident.opened",
             "host": "hooks.example.test",
+            "attempts": 1,
             "error_class": "ConnectError",
+            "abandoned": True,
         }
     ]
     assert (await monitors.get(monitor.id)).status.value == "down"
+    # The worker's notifier records the abandoned delivery before the scope closes.
+    [delivery] = (await AlertDeliveryService(session_factory, frozen_clock, settings).list()).items
+    assert delivery.status is AlertDeliveryStatus.FAILED
+    assert delivery.attempts == 1
+    assert delivery.monitor_name == "checkout"
+    assert delivery.error_summary == (
+        "Retry abandoned at shutdown after 1 attempt(s); last: ConnectError: network error"
+    )
 
 
 async def test_without_a_webhook_url_the_worker_sends_no_alert(

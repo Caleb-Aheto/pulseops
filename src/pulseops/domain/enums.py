@@ -84,10 +84,18 @@ class TlsAlertLevel(enum.StrEnum):
 
 
 class AlertEvent(enum.StrEnum):
-    """What an outbound webhook alert reports (ARCHITECTURE §8.6). Not persisted."""
+    """What an outbound webhook alert reports (§8.6); persisted as ``alert_deliveries.event_type``."""
 
     INCIDENT_OPENED = "incident.opened"
     INCIDENT_REOPENED = "incident.reopened"
     INCIDENT_RESOLVED = "incident.resolved"
     AUDIT_FINDINGS = "audit.findings"
     TLS_EXPIRY = "tls.expiry"
+    TEST = "alert.test"  # a harmless test sent on demand (API, CLI, dashboard)
+
+
+class AlertDeliveryStatus(enum.StrEnum):
+    """How one webhook delivery ended, after its retries (ARCHITECTURE §8.6)."""
+
+    DELIVERED = "delivered"  # the webhook answered 2xx
+    FAILED = "failed"  # attempts exhausted, a non-retryable answer, or abandoned at shutdown

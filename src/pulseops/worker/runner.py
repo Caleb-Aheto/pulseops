@@ -8,7 +8,8 @@ same worker inside the API process on the API's session factory (``serve --embed
 Shutdown stops scheduling new runs, waits at most ``SHUTDOWN_GRACE_SECONDS`` for running jobs,
 cancels the rest, and only then closes the HTTP clients and the engine. The alert notifier
 (``PULSEOPS_ALERT_WEBHOOK_URL``, §8.6) is opened first and closed last, so alerts raised by the
-last jobs still get their short delivery grace.
+last jobs still get their short delivery grace; closing it wakes deliveries waiting between
+retries at once, so a backoff never delays the exit.
 """
 
 import asyncio
@@ -30,6 +31,7 @@ from pulseops.core.clock import Clock, SystemClock
 from pulseops.core.config import Settings
 from pulseops.core.logging import log_event
 from pulseops.db.engine import create_engine, create_session_factory
+from pulseops.services.alert_deliveries import AlertDeliveryService
 from pulseops.services.alerts import AlertNotifier, open_alert_notifier
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import (
@@ -171,9 +173,13 @@ async def worker_scope(
     paused: bool = False,
     rng: random.Random | None = None,
 ) -> AsyncIterator[Worker]:
-    """Open the alert notifier and probe HTTP clients, start a worker; stop it, then close them."""
+    """Open the alert notifier and probe HTTP clients, start a worker; stop it, then close them.
+
+    The notifier records every finished delivery in ``alert_deliveries`` (§8.6, ADR-13).
+    """
+    recorder = AlertDeliveryService(session_factory, clock, settings)
     async with (
-        open_alert_notifier(settings) as notifier,
+        open_alert_notifier(settings, recorder=recorder, clock=clock) as notifier,
         open_probe_service(session_factory, settings, clock, notifier=notifier) as probes,
     ):
         worker = Worker(

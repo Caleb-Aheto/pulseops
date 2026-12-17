@@ -66,6 +66,7 @@ def test_db_upgrade_creates_all_tables_and_current_prints_head(
         "probe_runs",
         "incidents",
         "audit_reports",
+        "alert_deliveries",
     }
 
     current = runner.invoke(app, ["db", "current"])
