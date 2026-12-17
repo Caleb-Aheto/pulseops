@@ -9,6 +9,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Edit monitors from the dashboard** (#54): every monitor row, and every stacked card on
+  phones, has an **Edit** button next to **Pause / Resume**. It opens the monitor modal
+  pre-filled with the monitor's name, URL, method, interval, timeout, expected status codes,
+  keyword and a new **Verify TLS certificate** switch (also on **Add monitor**), and **Save
+  changes** sends only what you changed through the existing `PATCH
+  /api/v1/monitors/{monitor_id}`, so the monitor keeps its probe history, incidents and alert
+  deliveries. Validation errors and name conflicts appear in the modal. No API change.
+
+- **Crash-safe live log watching** (#54): the worker now remembers how far it read each
+  `PULSEOPS_WATCH_PATHS` file in a new `log_watch_offsets` table, saved after every handled
+  batch and never past a half-written line. After a restart or crash it resumes there, so the
+  lines written while it was down are audited on the first poll; a file rotated or truncated in
+  the meantime is read from byte 0, and a file it has never watched still starts at its end. A
+  batch interrupted by a crash is audited again after the restart (at least once, never
+  skipped). `watch.started` gains a `start` field, and a failed save logs
+  `watch.offset_save_failed`. `pulseops audit watch` is unchanged. No new dependency.
+  **Migration:** run `pulseops db upgrade` (revision `e53e3a965238`).
+
 - **Public status page** (#52): `GET /status` is a read-only page anyone can open, even with
   `PULSEOPS_API_TOKEN` set: an overall banner (`All systems operational`, `Degraded service`,
   `Major outage`), every enabled monitor's status, 30-check heartbeat and 24 h / 7 d uptime,
@@ -53,6 +71,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `none` with no known expiry.
 
 ### Changed
+
+- **Dependabot and README** (#54): Dependabot no longer proposes PostgreSQL major upgrades
+  (`postgres` semver-major bumps in `compose.yaml` are ignored; 17-alpine still gets minor and
+  patch updates), since a major upgrade needs a dump/restore of the data volume. The README
+  shows the latest GitHub release instead of a hand-written status badge, lists every
+  Dependabot ecosystem, and describes the unreleased v0.3.0 work on `main`.
 
 - **Dashboard header, type and layout** (#52): the tab title is now `PulseOps`; the header
   drops the `v0.2.0 dashboard` subtitle for a larger, bold `PulseOps` wordmark and gains a

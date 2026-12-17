@@ -72,6 +72,13 @@ updates:
       # -> "build(deps): ..."
       prefix: "build"
       include: "scope"
+    ignore:
+      # Stay on postgres:17-alpine. A major PostgreSQL upgrade (18, 19, ...) cannot read the
+      # old data directory without a dump/restore or pg_upgrade, so it is planned by hand,
+      # together with the CI test-postgres service image in ci.yml. Minor and patch tags of 17
+      # still arrive here.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

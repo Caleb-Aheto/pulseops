@@ -19,25 +19,29 @@ from tests.conftest import FrozenClock
 
 from pulseops.audit.engine import MAX_LINE_BYTES
 from pulseops.core.config import Settings
-from pulseops.core.errors import ConfigurationError, NotFoundError
+from pulseops.core.errors import ConfigurationError, DatabaseUnavailableError, NotFoundError
 from pulseops.db.models import AuditReport
-from pulseops.domain.enums import AlertEvent, AuditStatus, LogFormat, Severity
+from pulseops.domain.enums import AlertEvent, AuditStatus, LogFormat, Severity, WatchStartMode
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.schemas.monitors import MonitorCreate
 from pulseops.services.alerts import Alert, AlertMonitor
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import (
+    MAX_PATH_KEY_LENGTH,
     MAX_PENDING_BYTES,
     MIN_READ_BYTES,
     FileIdentity,
     LogTailer,
     LogWatcher,
+    SavedOffset,
     WatchSpec,
     WatchTarget,
     file_identity,
     parse_watch_paths,
     resolve_watch_targets,
+    watch_path_key,
 )
+from pulseops.services.log_watch_offsets import LogWatchOffsetService
 from pulseops.services.monitors import MonitorService
 
 type SessionFactory = async_sessionmaker[AsyncSession]
@@ -68,6 +72,16 @@ def _write(path: Path, data: bytes) -> None:
 
 def _size(path: Path) -> int:
     return path.stat().st_size
+
+
+def _identity(path: Path) -> FileIdentity | None:
+    return file_identity(path.stat())
+
+
+def _rotate(path: Path, data: bytes) -> None:
+    """Rename ``path`` away (its inode stays in use) and create a new file in its place."""
+    path.rename(path.with_suffix(".1"))
+    path.write_bytes(data)
 
 
 def _make_directory(path: Path) -> None:
@@ -622,6 +636,7 @@ async def test_start_logs_watch_started_with_the_offset(
             "log_format": "jsonl",
             "monitor_id": None,
             "offset": _size(log_file),
+            "start": "end",
         }
     ]
 
@@ -839,3 +854,463 @@ def test_alert_monitor_needs_the_resolved_name_and_url(tmp_path: Path):
     assert WatchTarget(
         tmp_path, LogFormat.JSONL, monitor_id, "edge", "https://e.test/"
     ).alert_monitor == AlertMonitor(monitor_id, "edge", "https://e.test/")
+
+
+# --- #54: persisted offsets (§12.5, ADR-15) ---------------------------------------------------
+
+
+def test_tailer_start_reports_where_it_starts(tmp_path: Path, log_file: Path):
+    _write(log_file, b"old\n")
+
+    assert LogTailer(log_file).start() is WatchStartMode.END
+    assert LogTailer(log_file).start(from_beginning=True) is WatchStartMode.BEGINNING
+    assert LogTailer(tmp_path / "later.log").start() is WatchStartMode.MISSING
+
+
+def test_tailer_committed_offset_stops_before_an_unfinished_line(log_file: Path):
+    tailer = LogTailer(log_file)
+    tailer.start()
+    _append(log_file, b"one\ntw")
+
+    assert tailer.read(MAX_BYTES) == b"one\n"
+    assert (tailer.offset, tailer.committed_offset) == (6, 4)
+    assert tailer.position == SavedOffset(tailer.identity, 4)
+
+    _append(log_file, b"o\n")
+    assert tailer.read(MAX_BYTES) == b"two\n"
+    assert tailer.committed_offset == tailer.offset == 8
+
+
+def test_tailer_committed_offset_of_an_over_long_line_stays_at_its_start(log_file: Path):
+    tailer = LogTailer(log_file)
+    tailer.start()
+    _append(log_file, b"ok\n" + b"x" * (MAX_PENDING_BYTES + 10))
+
+    assert tailer.read(MAX_BYTES) == b"ok\n"
+    assert tailer.committed_offset == 3
+    _append(log_file, b"y" * 10)
+    assert tailer.read(MAX_BYTES) == b""
+    assert tailer.committed_offset == 3
+
+    _append(log_file, b"\nnext\n")
+    assert tailer.read(MAX_BYTES) == b"x" * MAX_PENDING_BYTES + b"\nnext\n"
+    assert tailer.committed_offset == _size(log_file)
+
+
+def test_tailer_committed_offset_follows_a_skipped_partial_first_line(log_file: Path):
+    _write(log_file, b"half")
+    tailer = LogTailer(log_file)
+    tailer.start()
+
+    # Mid-line, but only a fragment of a line from before the watch: safe to persist.
+    assert tailer.committed_offset == 4
+    _append(log_file, b"-rest\nwhole\n")
+    assert tailer.read(MAX_BYTES) == b"whole\n"
+    assert tailer.committed_offset == _size(log_file)
+
+
+def test_tailer_committed_offset_resets_on_rotation(log_file: Path):
+    tailer = LogTailer(log_file)
+    tailer.start()
+    _append(log_file, b"old\n")
+    tailer.read(MAX_BYTES)
+
+    log_file.rename(log_file.with_suffix(".1"))
+    log_file.write_bytes(b"new\npart")
+
+    assert tailer.read(MAX_BYTES) == b"new\n"
+    assert tailer.committed_offset == 4
+
+
+def test_tailer_resume_without_a_saved_offset_starts_at_the_end(log_file: Path):
+    _write(log_file, b"huge pre-existing log\n")
+    tailer = LogTailer(log_file)
+
+    assert tailer.resume(None) is WatchStartMode.END
+    assert tailer.offset == tailer.committed_offset == _size(log_file)
+    assert tailer.read(MAX_BYTES) == b""
+
+
+def test_tailer_resume_reads_lines_written_since_the_saved_offset(log_file: Path):
+    _write(log_file, b"audited\n")
+    first = LogTailer(log_file)
+    first.start(from_beginning=True)
+    assert first.read(MAX_BYTES) == b"audited\n"
+    saved = first.position
+    _append(log_file, b"written while down\n")
+
+    tailer = LogTailer(log_file)
+
+    assert tailer.resume(saved) is WatchStartMode.SAVED
+    assert tailer.offset == tailer.committed_offset == len(b"audited\n")
+    assert tailer.read(MAX_BYTES) == b"written while down\n"
+
+
+def test_tailer_resume_at_exactly_the_file_size_reads_nothing_old(log_file: Path):
+    _write(log_file, b"line\n")
+    tailer = LogTailer(log_file)
+
+    assert tailer.resume(SavedOffset(_identity(log_file), 5)) is WatchStartMode.SAVED
+    assert tailer.read(MAX_BYTES) == b""
+
+
+def test_tailer_resume_restarts_at_zero_after_a_rotation(
+    log_file: Path, caplog: pytest.LogCaptureFixture
+):
+    _write(log_file, b"old line\n")
+    saved = SavedOffset(_identity(log_file), 9)
+    log_file.rename(log_file.with_suffix(".1"))  # the old inode stays in use
+    log_file.write_bytes(b"new line one\nnew line two\n")
+    tailer = LogTailer(log_file)
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert tailer.resume(saved) is WatchStartMode.ROTATED
+
+    assert tailer.offset == tailer.committed_offset == 0
+    assert tailer.identity == _identity(log_file)
+    assert tailer.read(MAX_BYTES) == b"new line one\nnew line two\n"
+    assert _events(caplog, "watch.rotated") == [
+        {"path": str(log_file), "offset": 9, "dropped_partial_bytes": 0}
+    ]
+
+
+def test_tailer_resume_restarts_at_zero_after_a_truncation(
+    log_file: Path, caplog: pytest.LogCaptureFixture
+):
+    _write(log_file, b"a long first line\n")
+    saved = SavedOffset(_identity(log_file), 18)
+    with log_file.open("r+b") as handle:  # copytruncate keeps the same inode
+        handle.truncate(0)
+        handle.write(b"short\n")
+    tailer = LogTailer(log_file)
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert tailer.resume(saved) is WatchStartMode.TRUNCATED
+
+    assert tailer.read(MAX_BYTES) == b"short\n"
+    assert [event["offset"] for event in _events(caplog, "watch.truncated")] == [18]
+
+
+@pytest.mark.parametrize("which", ["saved", "current"])
+def test_tailer_resume_with_an_unknown_identity_compares_sizes_only(
+    log_file: Path, monkeypatch: pytest.MonkeyPatch, which: str
+):
+    _write(log_file, b"one\ntwo\n")
+    known = _identity(log_file)
+    saved = SavedOffset(None if which == "saved" else FileIdentity(1, 1), 4)
+    if which == "current":  # e.g. an SMB share that reports inode 0
+        monkeypatch.setattr("pulseops.services.log_watch.file_identity", lambda stat: None)
+    tailer = LogTailer(log_file)
+
+    assert tailer.resume(saved) is WatchStartMode.SAVED
+    assert tailer.read(MAX_BYTES) == b"two\n"
+    assert tailer.identity == (known if which == "saved" else None)
+
+
+def test_tailer_resume_inside_a_line_skips_the_rest_of_it(log_file: Path):
+    # Saved while skipping the tail of a pre-existing line: resume skips it again.
+    _write(log_file, b"half")
+    first = LogTailer(log_file)
+    first.start()
+    saved = first.position
+    _append(log_file, b"-rest\nwhole\n")
+    tailer = LogTailer(log_file)
+
+    assert tailer.resume(saved) is WatchStartMode.SAVED
+    assert tailer.read(MAX_BYTES) == b"whole\n"
+
+
+def test_tailer_resume_keeps_the_saved_position_while_the_file_is_missing(log_file: Path):
+    _write(log_file, b"seen\n")
+    saved = SavedOffset(_identity(log_file), 5)
+    moved = log_file.rename(log_file.with_suffix(".tmp"))
+    tailer = LogTailer(log_file)
+
+    assert tailer.resume(saved) is WatchStartMode.MISSING
+    assert tailer.position == saved
+    assert tailer.read(MAX_BYTES) == b""
+
+    moved.rename(log_file)  # the same file is back (a late mount), with a new line
+    _append(log_file, b"new\n")
+    assert tailer.read(MAX_BYTES) == b"new\n"
+
+
+def test_tailer_resume_detects_a_rotation_once_a_missing_file_returns(log_file: Path):
+    _write(log_file, b"seen\n")
+    saved = SavedOffset(_identity(log_file), 5)
+    log_file.rename(log_file.with_suffix(".1"))
+    tailer = LogTailer(log_file)
+    assert tailer.resume(saved) is WatchStartMode.MISSING
+
+    log_file.write_bytes(b"fresh file\n")
+
+    assert tailer.read(MAX_BYTES) == b"fresh file\n"
+
+
+def test_watch_path_key_is_absolute_and_case_normalised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    assert watch_path_key(Path("logs/../app.log")) == os.path.normcase(str(tmp_path / "app.log"))
+    assert watch_path_key(tmp_path / "app.log") == watch_path_key(Path("app.log"))
+
+
+def test_watch_path_key_refuses_a_path_too_long_to_store():
+    long_path = Path("/" + "d" * MAX_PATH_KEY_LENGTH) / "app.log"
+
+    with pytest.raises(ConfigurationError, match="longer than 1024 characters"):
+        watch_path_key(long_path)
+
+
+class RecordingOffsets:
+    """An in-memory ``OffsetStore`` that records each save and can fail on demand."""
+
+    def __init__(self, saved: dict[str, SavedOffset] | None = None) -> None:
+        self.rows: dict[str, SavedOffset] = dict(saved or {})
+        self.saves: list[tuple[str, SavedOffset, uuid.UUID | None]] = []
+        self.failures = 0
+        self.before_save: Callable[[], Awaitable[None]] | None = None
+
+    async def load(self, path_key: str) -> SavedOffset | None:
+        return self.rows.get(path_key)
+
+    async def save(self, path_key: str, saved: SavedOffset, monitor_id: uuid.UUID | None) -> None:
+        if self.before_save is not None:
+            await self.before_save()
+        if self.failures:
+            self.failures -= 1
+            raise DatabaseUnavailableError("Database unavailable: disk I/O error")
+        self.rows[path_key] = saved
+        self.saves.append((path_key, saved, monitor_id))
+
+
+def _stored(
+    audits: AuditService, path: Path, offsets: object, *, monitor_id: uuid.UUID | None = None
+) -> LogWatcher:
+    return LogWatcher(
+        audits,
+        WatchTarget(path, LogFormat.JSONL, monitor_id),
+        max_bytes=MAX_BYTES,
+        offsets=offsets,  # type: ignore[arg-type]  # a structural OffsetStore
+    )
+
+
+class CrashingAudits(AuditService):
+    """An ``AuditService`` whose next audit dies mid-batch, as a crashing process would."""
+
+    def __init__(self, inner: AuditService, error: BaseException) -> None:
+        self._inner = inner
+        self._error: BaseException | None = error
+
+    async def run_audit(self, *args: object, **kwargs: object) -> AuditReportRead:
+        if self._error is not None:
+            error, self._error = self._error, None
+            raise error
+        return await self._inner.run_audit(*args, **kwargs)  # type: ignore[arg-type]  # pass-through
+
+
+async def test_a_first_watch_saves_its_start_at_the_end_of_the_file(
+    audits: AuditService, log_file: Path, caplog: pytest.LogCaptureFixture
+):
+    _write(log_file, _jsonl(200, 200))
+    offsets = RecordingOffsets()
+    watcher = _stored(audits, log_file, offsets)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert await watcher.start() is WatchStartMode.END
+
+    key = watch_path_key(log_file)
+    assert offsets.saves == [(key, SavedOffset(_identity(log_file), _size(log_file)), None)]
+    assert [event["start"] for event in _events(caplog, "watch.started")] == ["end"]
+    assert await watcher.poll_once() is None  # pre-existing lines are not re-ingested
+
+
+async def test_a_restarted_watcher_audits_lines_written_while_it_was_down(
+    audits: AuditService,
+    log_file: Path,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+):
+    offsets = LogWatchOffsetService(session_factory, frozen_clock)
+    _write(log_file, _jsonl(200))
+    first = _stored(audits, log_file, offsets)
+    await first.start()
+    _append(log_file, _jsonl(200, 200))
+    assert (await first.poll_once()).lines_total == 2  # type: ignore[union-attr]
+
+    _append(log_file, _jsonl(500, 500, 500, minute=1))  # written while the worker is down
+    restarted = _stored(audits, log_file, offsets)
+
+    assert await restarted.start() is WatchStartMode.SAVED
+    report = await restarted.poll_once()
+    assert report is not None
+    assert (report.lines_total, report.lines_parsed) == (3, 3)
+    assert await offsets.load(watch_path_key(log_file)) == SavedOffset(
+        _identity(log_file), _size(log_file)
+    )
+
+
+async def test_the_offset_is_saved_only_after_the_batch_is_audited(
+    audits: AuditService, log_file: Path, session_factory: SessionFactory
+):
+    offsets = RecordingOffsets()
+    watcher = _stored(audits, log_file, offsets)
+    await watcher.start()
+    reports_at_save: list[int] = []
+
+    async def count_reports() -> None:
+        reports_at_save.append(await _report_count(session_factory))
+
+    offsets.before_save = count_reports
+    _append(log_file, _jsonl(200))
+
+    await watcher.poll_once()
+
+    assert reports_at_save == [1]
+    assert offsets.saves[-1][1].offset == _size(log_file)
+
+
+async def test_the_saved_offset_never_passes_an_unfinished_trailing_line(
+    audits: AuditService, log_file: Path
+):
+    offsets = RecordingOffsets()
+    watcher = _stored(audits, log_file, offsets)
+    await watcher.start()
+    whole = _jsonl(200)
+    _append(log_file, whole + b'{"ts": "2026-12-01T10:')
+
+    await watcher.poll_once()
+
+    assert offsets.saves[-1][1].offset == len(whole)
+    # A restart re-reads the unfinished line once it is complete: nothing is lost or split.
+    _append(log_file, b'05:00Z", "status": 503}\n')
+    restarted = _stored(audits, log_file, offsets)
+    assert await restarted.start() is WatchStartMode.SAVED
+    report = await restarted.poll_once()
+    assert report is not None
+    assert (report.lines_total, report.lines_rejected) == (1, 0)
+
+
+async def test_rejected_and_failed_batches_are_handled_and_move_the_offset(
+    audits: AuditService,
+    log_file: Path,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+):
+    offsets = RecordingOffsets()
+    monitors = MonitorService(session_factory, frozen_clock)
+    monitor = await monitors.create(
+        MonitorCreate(name="gone", url="https://gone.example.test/health")
+    )
+    watcher = _stored(audits, log_file, offsets, monitor_id=monitor.id)
+    await watcher.start()
+
+    _append(log_file, b"not json\n" * 3)
+    assert await watcher.poll_once() is None  # rejected: dropped by policy, not retried
+    assert offsets.saves[-1][1].offset == _size(log_file)
+    assert offsets.saves[-1][2] == monitor.id
+
+    await monitors.delete(monitor.id)
+    _append(log_file, _jsonl(200))
+    assert await watcher.poll_once() is None  # failed (monitor_not_found): dropped by policy
+    assert offsets.saves[-1][1].offset == _size(log_file)
+
+
+@pytest.mark.parametrize(
+    "crash", [RuntimeError("worker crashed"), asyncio.CancelledError()], ids=["error", "cancel"]
+)
+async def test_a_crash_mid_batch_keeps_the_offset_and_a_restart_re_audits_the_batch(
+    audits: AuditService,
+    log_file: Path,
+    session_factory: SessionFactory,
+    crash: BaseException,
+):
+    offsets = RecordingOffsets()
+    watcher = _stored(CrashingAudits(audits, crash), log_file, offsets)
+    await watcher.start()
+    start = offsets.rows[watch_path_key(log_file)]
+    _append(log_file, _jsonl(200, 200))
+
+    with pytest.raises(type(crash)):
+        await watcher.poll_once()
+
+    assert offsets.rows[watch_path_key(log_file)] == start
+    restarted = _stored(audits, log_file, offsets)
+    await restarted.start()
+    report = await restarted.poll_once()
+    assert report is not None
+    assert report.lines_total == 2
+    assert await _report_count(session_factory) == 1
+
+
+async def test_a_failed_offset_save_is_logged_and_retried_after_the_next_poll(
+    audits: AuditService, log_file: Path, caplog: pytest.LogCaptureFixture
+):
+    offsets = RecordingOffsets()
+    watcher = _stored(audits, log_file, offsets)
+    await watcher.start()
+    offsets.failures = 1
+    _append(log_file, _jsonl(200))
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        report = await watcher.poll_once()
+
+    assert report is not None  # the audit itself stands
+    assert _events(caplog, "watch.offset_save_failed") == [
+        {"path": str(log_file), "code": "database_unavailable", "offset": _size(log_file)}
+    ]
+    assert len(offsets.saves) == 1  # only the start position so far
+
+    assert await watcher.poll_once() is None  # nothing new, but the pending save goes through
+    assert offsets.saves[-1][1].offset == _size(log_file)
+
+
+async def test_an_unchanged_position_is_not_saved_again(audits: AuditService, log_file: Path):
+    offsets = RecordingOffsets()
+    watcher = _stored(audits, log_file, offsets)
+    await watcher.start()
+
+    await watcher.poll_once()
+    _append(log_file, b'{"ts": "2026-12-01T10:')  # only an unfinished line
+    await watcher.poll_once()
+
+    assert len(offsets.saves) == 1
+
+
+async def test_a_read_error_saves_nothing(
+    audits: AuditService, log_file: Path, caplog: pytest.LogCaptureFixture
+):
+    offsets = RecordingOffsets()
+    watcher = _stored(audits, log_file, offsets)
+    await watcher.start()
+    _make_directory(log_file)
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert await watcher.poll_once() is None
+
+    assert len(offsets.saves) == 1
+    assert len(_events(caplog, "watch.read_error")) == 1
+
+
+async def test_a_rotation_found_by_an_empty_poll_saves_the_reset_position(
+    audits: AuditService, log_file: Path
+):
+    offsets = RecordingOffsets()
+    _write(log_file, _jsonl(200))
+    watcher = _stored(audits, log_file, offsets)
+    await watcher.start()
+
+    _rotate(log_file, b"")
+    assert await watcher.poll_once() is None
+
+    assert offsets.saves[-1][1] == SavedOffset(_identity(log_file), 0)
+
+
+async def test_a_watcher_without_a_store_never_persists(audits: AuditService, log_file: Path):
+    # `pulseops audit watch`: the v0.2 behaviour, no offset store at all.
+    watcher = _watcher(audits, log_file)
+
+    assert await watcher.start(from_beginning=True) is WatchStartMode.BEGINNING
+    _append(log_file, _jsonl(200))
+    assert (await watcher.poll_once()) is not None

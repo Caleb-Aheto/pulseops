@@ -24,7 +24,7 @@ from pulseops.audit import rules
 from pulseops.core.config import Settings
 from pulseops.domain.enums import Severity, UptimeWindow
 from pulseops.domain.tls_policy import CRITICAL_WITHIN, WARNING_WITHIN
-from pulseops.schemas.monitors import MonitorCreate, MonitorRead
+from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
 
 HTTP_METHODS: Final = frozenset({"get", "put", "post", "patch", "delete", "head", "options"})
 # One `api("METHOD", "path/template", ...)` call site in the dashboard script.
@@ -74,6 +74,11 @@ REQUIRED_IDS: Final = (
     "alerts-table",
     "alerts-empty",
     "test-alert-button",
+    # #54: the monitor modal's edit mode.
+    "monitor-dialog-title",
+    "monitor-dialog-note",
+    "monitor-presets",
+    "monitor-submit-button",
 )
 
 
@@ -421,6 +426,7 @@ def test_every_route_the_dashboard_calls_is_in_the_openapi_contract(
         ("GET", "/api/v1/monitors/{monitor_id}/uptime"),
         ("GET", "/api/v1/monitors/{monitor_id}/probe-runs"),
         ("DELETE", "/api/v1/monitors/{monitor_id}"),
+        ("PATCH", "/api/v1/monitors/{monitor_id}"),
         ("POST", "/api/v1/monitors/{monitor_id}/probe"),
         ("POST", "/api/v1/monitors/{monitor_id}/pause"),
         ("POST", "/api/v1/monitors/{monitor_id}/resume"),
@@ -447,6 +453,8 @@ def test_the_token_form_has_only_the_token_field(page: PageInspector):
 
 def test_the_monitor_form_fields_are_monitor_create_fields(page: PageInspector):
     assert page.form_fields["monitor-form"] <= set(MonitorCreate.model_fields)
+    # #54: the same form edits a monitor, so every field is also a MonitorUpdate field.
+    assert page.form_fields["monitor-form"] <= set(MonitorUpdate.model_fields)
     assert page.form_fields["monitor-form"] == {
         "name",
         "url",
@@ -455,6 +463,7 @@ def test_the_monitor_form_fields_are_monitor_create_fields(page: PageInspector):
         "timeout_seconds",
         "expected_status_codes",
         "keyword",
+        "verify_tls",
     }
 
 
@@ -1084,3 +1093,137 @@ def test_tables_stack_into_labelled_rows_at_768px(page: PageInspector):
         ".drawer .table-wrap td:not(.error), .drawer .table-wrap th { white-space: nowrap; }"
         in phone
     )
+
+
+# --- #54: edit a monitor from the dashboard --------------------------------------------------
+
+
+def function_body(script: str, signature: str) -> str:
+    """The body of the top-level script function that starts with ``signature``."""
+    return script.split(signature, 1)[1].split("\n  }\n", 1)[0]
+
+
+def test_each_monitor_row_has_an_edit_action_between_pause_and_checks(page: PageInspector):
+    row = function_body(page.script, "function renderMonitors(monitors, uptimes) {")
+    actions = row.split('el("td", { class: "actions" },', 1)[1]
+    button = function_body(page.script, "function editButton(monitor) {")
+
+    order = [
+        actions.index('actionButton("Check now"'),
+        actions.index('actionButton(monitor.enabled ? "Pause" : "Resume"'),
+        actions.index("editButton(monitor)"),
+        actions.index("checksToggle"),
+        actions.index('actionButton("Delete"'),
+    ]
+    assert order == sorted(order)
+    # A plain monochrome action like Check now (no tone), findable after a refresh.
+    assert 'actionButton("Edit", () => openEditDialog(monitor))' in button
+    assert 'button.dataset.action = "edit";' in button
+
+
+def test_the_edit_button_is_in_the_stacked_mobile_card_actions():
+    css = stylesheet()
+    phone = css.split("@media (max-width: 768px) {", 1)[1].split("\n}\n", 1)[0]
+
+    # The same `td.actions` cell, so Edit wraps as a 30 px button with the others.
+    assert ".stack > table > tbody > tr > td.actions button { height: 30px;" in phone
+
+
+def test_edit_reuses_the_monitor_modal_prefilled_from_monitor_read(page: PageInspector):
+    script = page.script
+    opener = function_body(script, "function openEditDialog(monitor) {")
+    fill = function_body(script, "function fillMonitorForm(monitor) {")
+    mode = function_body(script, "function setDialogMode(monitor) {")
+    filled = set(re.findall(r'"(\w+)"', fill.split("]) {", 1)[0])) | set(
+        re.findall(r'field\(form, "(\w+)"\)', fill)
+    )
+
+    assert opener.index("resetMonitorForm();") < opener.index("fillMonitorForm(monitor);")
+    assert "showMonitorDialog();" in opener
+    # Every form field is prefilled, each from a MonitorRead field of the same name.
+    assert filled == page.form_fields["monitor-form"]
+    assert filled <= set(MonitorRead.model_fields)
+    assert 'monitor.expected_status_codes.join(", ")' in fill
+    assert 'field(form, "keyword").value = monitor.keyword || "";' in fill
+    assert 'field(form, "verify_tls").checked = monitor.verify_tls;' in fill
+    # Edit mode relabels the modal and hides the add-only presets.
+    assert '"Edit monitor" : "Add monitor"' in mode
+    assert '$("monitor-presets").hidden = editing;' in mode
+    assert '"Save changes" : "Create monitor"' in mode
+    assert "incidents and alert deliveries are kept" in mode
+
+
+def test_edit_patches_only_the_changed_fields_through_the_existing_route(
+    app: FastAPI, page: PageInspector
+):
+    script = page.script
+    changes = function_body(script, "function monitorChanges(form, monitor) {")
+    values = function_body(script, "function monitorValues(form) {")
+    save = function_body(script, "async function saveMonitorChanges(form, monitor) {")
+    patch = app.openapi()["paths"]["/api/v1/monitors/{monitor_id}"]["patch"]
+    body = patch["requestBody"]["content"]["application/json"]["schema"]
+
+    # The unchanged row 6 contract: PATCH with a MonitorUpdate body.
+    assert body == {"$ref": "#/components/schemas/MonitorUpdate"}
+    assert 'api("PATCH", "api/v1/monitors/{monitor_id}", {' in save
+    assert "json: changes," in save
+    # A field is sent only when it differs from the MonitorRead the modal opened with.
+    assert (
+        "if (JSON.stringify(value) !== JSON.stringify(current)) changes[name] = value;" in changes
+    )
+    # A cleared keyword becomes null (MonitorUpdate's one nullable field); TLS is a boolean.
+    assert 'keyword: String(data.get("keyword") || "").trim() || null,' in values
+    assert 'verify_tls: data.get("verify_tls") !== null,' in values
+    # An unchanged form closes without a request.
+    assert save.index("if (!Object.keys(changes).length) {") < save.index('api("PATCH"')
+    assert "No changes to ${monitor.name}." in save
+
+
+def test_create_still_sends_only_monitor_create_fields_without_nulls(page: PageInspector):
+    payload = function_body(page.script, "function monitorPayload(form) {")
+
+    assert "const payload = monitorValues(form);" in payload
+    assert "if (!payload.expected_status_codes.length) delete payload.expected_status_codes;" in (
+        payload
+    )
+    assert "if (payload.keyword === null) delete payload.keyword;" in payload
+
+
+def test_edit_errors_stay_in_the_modal_and_success_toasts_and_refreshes(page: PageInspector):
+    script = page.script
+    submit = function_body(script, "async function submitMonitor(event) {")
+    save = function_body(script, "async function saveMonitorChanges(form, monitor) {")
+
+    assert "if (state.editing) await saveMonitorChanges(form, state.editing);" in submit
+    # 422 validation, 409 monitor_name_taken and 404 problem details land in the form.
+    assert 'formError(form, error.status === 401 ? "Unauthorized: connect' in submit
+    assert "error.message" in submit
+    # The modal closes only once the PATCH succeeded (an error throws before it).
+    assert save.index('api("PATCH"') < save.rindex("closeMonitorDialog(true);")
+    assert (
+        'notify(`Monitor ${updated.name} updated; changes apply from its next check.`, "ok");'
+        in (save)
+    )
+    assert save.rstrip().endswith("await refresh();")
+
+
+def test_closing_an_edit_resets_the_modal_for_the_next_add(page: PageInspector):
+    close = function_body(page.script, "function closeMonitorDialog(reset) {")
+    opener = function_body(page.script, "function openMonitorDialog() {")
+
+    assert "if (reset || edited) resetMonitorForm();" in close
+    assert "if (edited) setDialogMode(null);" in close
+    # Focus goes back to the row's Edit button, found by id without building a selector.
+    assert "editButtonOf(edited.id)" in close
+    assert "setDialogMode(null);" in opener
+
+
+def test_the_verify_tls_toggle_is_a_monochrome_switch_checked_by_default(page: PageInspector):
+    rendered = dashboard.render_dashboard("n")
+    [toggle] = [
+        attrs for tag, attrs in page.tags if tag == "input" and attrs.get("name") == "verify_tls"
+    ]
+
+    assert toggle["type"] == "checkbox"
+    assert "checked" in toggle
+    assert '<label class="switch span-2"' in rendered

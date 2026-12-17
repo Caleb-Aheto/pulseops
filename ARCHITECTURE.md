@@ -2,8 +2,9 @@
 
 > **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5), web dashboard (§10.2) and
 > webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3), reliable
-> alerts (§8.6: retries, delivery history and a test alert) and the public status page with a
-> responsive dashboard (§10.2, §10.3).
+> alerts (§8.6: retries, delivery history and a test alert), the public status page with a
+> responsive dashboard (§10.2, §10.3), editing monitors from the dashboard (§10.2) and
+> restart-safe live log watcher offsets (§12.5, ADR-15).
 > This is the source of truth
 > for structure, data model, API contract and runtime rules. Code that disagrees with this
 > document is a bug **in one of them**: fix the code, or change this document in the same PR and
@@ -69,6 +70,12 @@ against a set of deterministic rules.
 - **v0.3:** a public, read-only status page (§10.3, ADR-14) at `GET /status`, fed by the
   anonymous, sanitized `GET /api/v1/public/status`, plus a favicon and a responsive layout for
   phones and tablets on both pages (§10.2).
+- **v0.3:** an **Edit** action on the dashboard (§10.2) that changes a monitor in place through
+  the existing `PATCH /api/v1/monitors/{monitor_id}`, keeping its history, incidents and alert
+  deliveries.
+- **v0.3:** crash-safe live log watching (§12.5, ADR-15): the worker saves each watched file's
+  position in `log_watch_offsets` after every handled batch and resumes from it after a
+  restart, so lines written while it was down are audited instead of skipped.
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
 
 **Non-goals (v0.1)**: deferred to the backlog icebox
@@ -141,7 +148,7 @@ against a set of deterministic rules.
 | Manual probe | API `POST /monitors/{id}/probe` or CLI `monitor check` → `ProbeService.run_manual()` → cooldown check → prober → insert `ProbeRun(trigger=manual)`. **No state-machine effect** (ADR-5). |
 | Config change | API/CLI → `MonitorService` → DB. Worker's reconcile job notices it (≤ 15 s) and adds, removes or reschedules jobs. |
 | Log audit | API multipart upload or CLI `audit run` → `AuditService` → `asyncio.to_thread(engine.run)` → persist `AuditReport` |
-| Live log watch | CLI `audit watch` loop or worker job `watch:<n>` → `LogWatcher.poll_once()` → `LogTailer.read()` (new complete lines) → `AuditService.run_audit()` → one `AuditReport` per non-empty batch (§12.5) |
+| Live log watch | CLI `audit watch` loop or worker job `watch:<n>` → `LogWatcher.poll_once()` → `LogTailer.read()` (new complete lines) → `AuditService.run_audit()` → one `AuditReport` per non-empty batch → worker only: `LogWatchOffsetService.save()` of the position after the batch (§12.5). At worker startup `LogWatchOffsetService.load()` → `LogTailer.resume()` picks the start position. |
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
 | Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE, or a worse TLS alert level) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL`, retried on transient failures → one `alert_deliveries` row (§8.6) |
 | Test alert | API `POST /alerts/test`, CLI `alert test` or the dashboard's **Test alert** → `AlertDeliveryService.send_test()` → the same delivery and retry path, awaited → one `alert_deliveries` row, returned (§8.6) |
@@ -243,6 +250,7 @@ pulseops/
 │   ├── workflows/release.yml         # v* tag → GHCR image with provenance + SBOM
 │   ├── scripts/docker-checks.sh      # image and Compose checks run by the CI docker job
 │   ├── dependabot.yml                # weekly uv, docker, docker-compose, github-actions updates
+│   │                                 #   (no postgres majors: it stays on 17-alpine)
 │   ├── CODEOWNERS
 │   ├── ISSUE_TEMPLATE/               # bug_report.yml, feature_request.yml, config.yml
 │   └── pull_request_template.md
@@ -263,7 +271,8 @@ pulseops/
 │   │   └── stats.py                  # percentile(), uptime_pct(), window overlap math
 │   ├── db/
 │   │   ├── base.py                   # Base, naming convention, UTCDateTime, JSONType, str_enum
-│   │   ├── models.py                 # Monitor, ProbeRun, Incident, AuditReport, AlertDelivery
+│   │   ├── models.py                 # Monitor, ProbeRun, Incident, AuditReport, AlertDelivery,
+│   │   │                             #   LogWatchOffset
 │   │   ├── engine.py                 # create_engine(settings), SQLite pragmas, session factory
 │   │   ├── migrate.py                # upgrade(), current_revision(), is_at_head() (Alembic API)
 │   │   └── migrations/
@@ -271,12 +280,14 @@ pulseops/
 │   │       ├── script.py.mako        # lint-clean revision template
 │   │       └── versions/             # 88c679eb5481 core tables → ec4f3bb1b9e7 TLS expiry
 │   │                                 #   → 575d9f726d17 alert_deliveries
+│   │                                 #   → e53e3a965238 log_watch_offsets
 │   ├── repositories/
 │   │   ├── monitors.py
 │   │   ├── probe_runs.py
 │   │   ├── incidents.py
 │   │   ├── audit_reports.py
-│   │   └── alert_deliveries.py
+│   │   ├── alert_deliveries.py
+│   │   └── log_watch_offsets.py
 │   ├── schemas/                      # Pydantic v2 I/O models shared by API and CLI --json
 │   │   ├── common.py                 # Page[T], ProblemDetail
 │   │   ├── monitors.py               # MonitorCreate, MonitorUpdate, MonitorRead, MonitorDetail
@@ -293,6 +304,7 @@ pulseops/
 │   │   ├── uptime.py                 # summarize(monitor_id, window)
 │   │   ├── audits.py                 # run_audit(stream, fmt, ...), list, get
 │   │   ├── log_watch.py              # LogTailer, LogWatcher, parse_watch_paths (§12.5)
+│   │   ├── log_watch_offsets.py      # load/save each watched file's position (§12.5, ADR-15)
 │   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
 │   │   ├── retention.py              # prune probe_runs and alert_deliveries past retention
 │   │   ├── alerts.py                 # Alert builders, WebhookNotifier with retries (§8.6)
@@ -389,6 +401,11 @@ pulseops/
 `alert_deliveries` (v0.3, §8.6) hangs off `monitors` by a nullable `monitor_id` with
 `ON DELETE SET NULL` and keeps a `monitor_name` snapshot, so deleting a monitor keeps its
 delivery history. It references nothing else.
+
+`log_watch_offsets` (v0.3, §12.5, ADR-15) holds one row per watched file, keyed by a unique
+`path_key`, with the file identity (`file_device`, `file_inode`), the `byte_offset` and an
+optional `monitor_id` with `ON DELETE SET NULL`, so deleting the watch's monitor keeps the
+position. It references nothing else.
 
 ### 6.2 Portable type conventions
 
@@ -509,6 +526,15 @@ class AlertEvent(enum.StrEnum):  # the `event` of a webhook alert (§8.6); persi
 class AlertDeliveryStatus(enum.StrEnum):  # how one delivery ended, after its retries
     DELIVERED = "delivered"  # the webhook answered 2xx
     FAILED = "failed"  # attempts exhausted, a non-retryable answer, or abandoned at shutdown
+
+
+class WatchStartMode(enum.StrEnum):  # not persisted; the `start` of watch.started (§12.5)
+    END = "end"  # no saved offset: the current end of the file
+    BEGINNING = "beginning"  # byte 0 on request (`audit watch --from-beginning`)
+    SAVED = "saved"  # the saved offset: same file identity and the file is not shorter
+    ROTATED = "rotated"  # a saved offset, but a new file identity: byte 0
+    TRUNCATED = "truncated"  # a saved offset, but the file is now shorter: byte 0
+    MISSING = "missing"  # the file does not exist yet: read once it appears
 ```
 
 ```python
@@ -595,7 +621,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import CheckConstraint, Float, ForeignKey, Index, String, text
+from sqlalchemy import BigInteger, CheckConstraint, Float, ForeignKey, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from pulseops.core.clock import utcnow
@@ -803,6 +829,28 @@ class AlertDelivery(Base):  # v0.3, §8.6: one row per finished webhook delivery
     error_summary: Mapped[str | None] = mapped_column(String(512))  # never holds the URL
     created_at: Mapped[datetime]
     completed_at: Mapped[datetime]
+
+
+class LogWatchOffset(Base):  # v0.3, §12.5, ADR-15: one watched file's saved position
+    __tablename__ = "log_watch_offsets"
+    __table_args__ = (
+        CheckConstraint("byte_offset >= 0", name="byte_offset_nonneg"),
+        CheckConstraint(
+            "(file_device IS NULL AND file_inode IS NULL)"
+            " OR (file_device IS NOT NULL AND file_inode IS NOT NULL)",
+            name="file_identity_complete",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    path_key: Mapped[str] = mapped_column(String(1024), unique=True)  # normcase(abspath)
+    file_device: Mapped[str | None] = mapped_column(String(40))  # st_dev, decimal
+    file_inode: Mapped[str | None] = mapped_column(String(40))  # st_ino, decimal
+    byte_offset: Mapped[int] = mapped_column(BigInteger)
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitors.id", ondelete="SET NULL"), index=True
+    )
+    updated_at: Mapped[datetime]
 ```
 
 ### 6.4 Invariants
@@ -817,6 +865,7 @@ class AlertDelivery(Base):  # v0.3, §8.6: one row per finished webhook delivery
 | I6 | All datetimes are timezone-aware UTC | `UTCDateTime`, ruff `DTZ`, `Clock` |
 | I7 | Monitor runtime-state columns (status, streaks, `last_*`, `tls_*`) are written only by `ProbeService` | Code review + `tests/test_architecture.py` grep rule |
 | I8 | `alert_deliveries.error_summary` never holds the webhook URL or any part of it | Built from status codes and error classes only, then scrubbed (§8.6); tests |
+| I9 | `log_watch_offsets.byte_offset` never passes a line that was not handed to an audit (or deliberately skipped, §12.5): it is written only after the batch is handled and stops before a buffered unfinished line | `LogWatcher` saves `LogTailer.committed_offset` after the batch; watcher and worker restart tests |
 
 ### 6.5 Engine and session rules
 
@@ -1385,6 +1434,26 @@ dependency. The template is read once at import and shipped in the wheel.
   The monitor name heads each row, actions wrap as 30 px buttons, and drawers stay full width
   (the Checks drawer's own runs table scrolls sideways inside its card). At `≤ 560 px` the KPI
   strip has 2 columns. No width from 390 px up scrolls the page sideways.
+- **Edit** (#54). Each monitor row, and each stacked card on phones, has an **Edit** action
+  between **Pause / Resume** and **Checks**: a plain monochrome button like **Check now**. It
+  opens the **Add monitor** modal in edit mode (`data-mode="edit"`): the title reads **Edit
+  monitor**, the presets are hidden, the submit button reads **Save changes**, and the form is
+  pre-filled from the row's `MonitorRead`: name, URL, method, interval, timeout, expected codes
+  (`200, 204`), keyword and a **Verify TLS certificate** switch (`verify_tls`, also on the add
+  form, checked by default). Saving compares each field with the values the modal opened with
+  and sends only the changed ones to the unchanged row 6, `PATCH /api/v1/monitors/{monitor_id}`
+  (`MonitorUpdate`): a cleared keyword is sent as `null`, so a field edited elsewhere in the
+  meantime is never overwritten, and an unchanged form closes with a `No changes to <name>.`
+  toast and no request. A `422` (schema or the merged cross-field rules), `409
+  monitor_name_taken` or `404` keeps the modal open with the problem's text; a `401` asks for
+  the token. Success closes the modal, toasts `Monitor <name> updated; changes apply from its
+  next check.` and refreshes. Closing an edit always resets the form, so the next **Add
+  monitor** starts empty, and focus returns to that row's **Edit** button. The monitor keeps
+  its id, probe runs, incidents and alert deliveries; the worker applies a new interval on its
+  next reconcile (§8.4). Renaming a monitor named in `PULSEOPS_WATCH_PATHS` makes the next
+  worker start fail with `monitor_not_found` until the setting is updated, as with
+  `monitor update --rename`. The desktop table still fits without sideways scrolling from
+  1366 px up.
 - **Contract.** Every call site passes its method and path template as literals
   (`api("POST", "api/v1/monitors/{monitor_id}/probe", ...)`), and a test checks each pair against
   the generated OpenAPI.
@@ -1394,7 +1463,7 @@ dependency. The template is read once at import and shipped in the wheel.
 | Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
 | Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `open incident`, `not scheduled`; **Last audit** shows the report's age, `5 min ago`); the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
-| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
+| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Edit** (6, #54: the monitor modal pre-filled, only changed fields sent; errors shown in the modal), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
 | Alerts (#50) | the 25 newest webhook deliveries (20) as `TIME`, `EVENT`, `MONITOR`, `STATUS`, `ATTEMPTS`, `HTTP`, `DETAIL` (title, plus the error summary when it failed), headed `ALERTS · <N> RECENT`; `No alert deliveries recorded` when empty | **Test alert** (21): disabled with a `Sending…` label until the delivery, retries included, ends; the outcome is a toast (delivered with its HTTP status and attempts, failed with its summary, or how to configure `PULSEOPS_ALERT_WEBHOOK_URL` on `webhook_not_configured`), then the panels refresh |
 | Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
@@ -1498,7 +1567,7 @@ It never calls the HTTP API.
 | `pulseops monitor check NAME [--force]` | Manual probe. Exit 10 if the outcome is not success. |
 | `pulseops incident list [--open] [--monitor NAME]` / `incident show ID` / `incident ack ID` | Incidents |
 | `pulseops audit run PATH --format jsonl\|nginx_combined [--monitor NAME]` | Run an audit and print the findings table, coloured by severity. Exit 7 if rejected, 5 if the file exceeds `AUDIT_MAX_UPLOAD_BYTES`, 3 for an unknown monitor. |
-| `pulseops audit watch PATH --format jsonl\|nginx_combined [--interval 5] [--monitor NAME] [--from-beginning] [--json]` | Tail a log and audit each batch of new complete lines every `--interval` seconds (1–3600) until SIGINT/SIGTERM (§12.5). Prints one summary line per report, or one JSON line with `--json`. Starts at the end of the file unless `--from-beginning`. Exit 0 on SIGINT/SIGTERM (not 130: stopping is the normal end), 3 for an unknown monitor, 2 for invalid arguments. A rejected batch is logged and watching goes on. |
+| `pulseops audit watch PATH --format jsonl\|nginx_combined [--interval 5] [--monitor NAME] [--from-beginning] [--json]` | Tail a log and audit each batch of new complete lines every `--interval` seconds (1–3600) until SIGINT/SIGTERM (§12.5). Prints one summary line per report, or one JSON line with `--json`. Starts at the end of the file unless `--from-beginning`, and keeps no position between runs (only the worker persists offsets, ADR-15). Exit 0 on SIGINT/SIGTERM (not 130: stopping is the normal end), 3 for an unknown monitor, 2 for invalid arguments. A rejected batch is logged and watching goes on. |
 | `pulseops audit list [--min-severity]` / `audit show ID` | Reports |
 | `pulseops alert test [--json]` | Send an `alert.test` to the webhook through the retry path and print the recorded delivery (§8.6). Exit 0 if delivered, 10 if it failed (still recorded), 4 `webhook_not_configured`, 8 database unavailable. |
 | `pulseops alert deliveries [--status delivered\|failed] [--limit 25] [--offset 0] [--json]` | Webhook delivery history, newest first (paging as in §10, default limit 25) |
@@ -1623,11 +1692,14 @@ threshold fires. Findings are listed in rule-ID order. Rule details:
 - **AUD007** still fires when the ratio is exactly `AUDIT_MAX_REJECT_RATIO`. Above that ratio the
   run is rejected instead.
 
-### 12.5 Live log watcher (`services/log_watch.py`, v0.2)
+### 12.5 Live log watcher (`services/log_watch.py`, v0.2; persisted offsets v0.3)
 
 ```text
 log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditService.run_audit() ─► AuditReport
              os.fstat identity + offset       partial line buffered      one report per non-empty batch
+                                                                               │ handled (audited,
+worker start: log_watch_offsets ─► LogTailer.resume()                          ▼ rejected or failed)
+              (saved identity + offset)  saved / rotated / truncated / end   log_watch_offsets ◄─ save
 ```
 
 - **Entry points.** `pulseops audit watch` runs one watcher in the foreground. The worker (and the
@@ -1637,10 +1709,48 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   unreliable across Docker bind mounts and network filesystems, and would add a dependency. Each
   poll opens the file, `fstat`s the open handle, reads and closes it. No handle stays open between
   polls, so the watcher never blocks a rename on Windows.
-- **Start position.** The current end of the file by default, byte 0 with `--from-beginning`. The
-  worker always starts at the end. When the file ends mid-line, the rest of that line is skipped,
-  so a fragment never reaches a parser. A missing file is waited for and read from byte 0 once it
-  appears.
+- **Start position.** `audit watch`: the current end of the file by default, byte 0 with
+  `--from-beginning`. The worker resumes from its saved offset (below), or starts at the end of
+  a file it has never watched. When the start position is inside a line, the rest of that line
+  is skipped, so a fragment never reaches a parser. A missing file is waited for and read from
+  byte 0 once it appears.
+- **Persisted offsets** (worker only, v0.3, #54, ADR-15). At startup each `PULSEOPS_WATCH_PATHS`
+  file loads its row from `log_watch_offsets` by `path_key` =
+  `os.path.normcase(os.path.normpath(Path(path).absolute()))`: absolute (relative paths resolve
+  against the worker's working directory), case-normalised on Windows, symlinks **not** resolved,
+  at most 1024 characters (longer: `ConfigurationError`, exit 78, before the scheduler starts).
+  `LogTailer.resume()` then picks the start, logged as `watch.started` with `start`:
+
+  | Saved row | File now | Start | `start` |
+  |---|---|---|---|
+  | none (first watch of this path) | any | end of file, as in v0.2, so a large existing log is not re-ingested | `end` |
+  | identity `(st_dev, st_ino)` equal, or unknown on either side | size ≥ `byte_offset` | `byte_offset`: the lines written while the worker was down are audited on the first poll | `saved` |
+  | identity differs (rotation by rename) | any | byte 0, logs `watch.rotated` | `rotated` |
+  | identity equal or unknown | size < `byte_offset` (truncation) | byte 0, logs `watch.truncated` | `truncated` |
+  | any | missing | keeps the saved identity and offset; the first read after the file appears applies the rotation and truncation checks | `missing` |
+
+  The start position is saved at once (so a crash before the first batch still resumes there),
+  then after **every handled batch**: completed, rejected or failed by the usual policy. The
+  value saved is `LogTailer.committed_offset`, the end of the last line handed out or skipped,
+  never inside the buffered unfinished line (an over-long line keeps its start until its newline
+  arrives), together with the file identity. A save happens only when the position or identity
+  changed, so an idle file costs no write. A crash, cancellation or unexpected error between the
+  read and the save leaves the previous row in place, so after a restart the batch is read and
+  audited **again**: delivery is at least once, never skipped, and a batch whose report was
+  committed just before the crash yields a duplicate report. A failed save (`PulseOpsError`, e.g.
+  the database is down) logs `watch.offset_save_failed` (WARNING, `code`, `offset`) and is
+  retried after the next poll; it never stops the watcher. `monitor_id` is stored for reference
+  and set to `NULL` if the monitor is gone. A path removed from `PULSEOPS_WATCH_PATHS` keeps its
+  row; adding it back resumes from it.
+- **Cross-platform identity.** `file_identity()` uses `os.fstat` on the open handle. On POSIX it
+  is the device and inode. On Windows, CPython fills `st_dev` with the volume serial number and
+  `st_ino` with the file index (up to 128 bits on ReFS), so both are stored as decimal strings,
+  not integers. A filesystem that reports `st_ino = 0` (some SMB/network shares, FAT) has no
+  identity: both columns are `NULL` and only the size check applies, so a rotation to a file at
+  least as long as the old offset is not detected. Inode reuse (a rotated file deleted and a new
+  one given the same inode while the worker was down) is indistinguishable from the same file;
+  when the saved offset then falls inside a line, that line's rest is skipped. Because no handle
+  stays open, Windows rotation is never blocked by the watcher.
 - **Rotation and truncation.** File identity is `(st_dev, st_ino)`. A new identity means rotation
   by rename; a size below the offset means truncation (`copytruncate`). Both restart at byte 0,
   drop any buffered partial line and log `watch.rotated` / `watch.truncated` (WARNING). A
@@ -1669,8 +1779,8 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   `ConfigurationError`.
 - **Shutdown.** In the CLI, SIGINT/SIGTERM set a stop event: the watcher wakes from its sleep at
   once, audits the complete lines already written one last time, logs `watch.stopped` and the
-  command exits 0. In the worker, watch jobs stop with the scheduler (§3). Offsets are not
-  persisted, so a restarted worker resumes at the end of each file.
+  command exits 0. In the worker, watch jobs stop with the scheduler (§3); a job cancelled
+  mid-batch saves nothing, so the restarted worker audits that batch again.
 - **`PULSEOPS_WATCH_PATHS` syntax.** Comma-separated `path:format` or `path:format:monitor_name`
   entries, split from the right so `C:\logs\app.log:jsonl` keeps its drive letter. The format
   is `jsonl` or `nginx_combined`; the monitor name follows the §10.1 slug rule. Blank entries are
@@ -1704,7 +1814,7 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | int | `52428800` (50 MiB) | |
 | `PULSEOPS_AUDIT_MAX_REJECT_RATIO` | float 0–1 | `0.2` | |
 | `PULSEOPS_AUDIT_TOP_N` | int 1–100 | `10` | |
-| `PULSEOPS_WATCH_PATHS` | str | `""` | Comma-separated `path:format[:monitor_name]` log files the worker tails (§12.5). Empty: no watching. |
+| `PULSEOPS_WATCH_PATHS` | str | `""` | Comma-separated `path:format[:monitor_name]` log files the worker tails (§12.5). Empty: no watching. Each file's position is saved in `log_watch_offsets` and resumed after a restart (ADR-15). |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | int 1–3600 | `5` | Poll interval of the worker's log-watch jobs |
 | `PULSEOPS_PUBLIC_STATUS_ENABLED` | bool | `true` | Serve `/status` and `/api/v1/public/status` (§10.3). `false`: both are `404 status_page_not_found`. |
 | `PULSEOPS_ALERT_WEBHOOK_URL` | `SecretStr` | `""` | Webhook that receives incident, TLS, live-audit and test alerts (§8.6). Empty: no alerts, and a test alert is a 409 `webhook_not_configured`. When set: an absolute `http`/`https` URL with a host and no userinfo. Never logged or stored. |
@@ -1724,7 +1834,8 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   `incident.opened|reopened|extended|resolved|acknowledged|conflict`,
   `audit.completed|failed|rejected`,
   `watch.started|audited|rejected|failed|read_error|rotated|truncated|stopped` (path, offset or
-  report_id, batch_bytes), `alert.sent|failed|dropped|cancelled` (alert_event, the webhook's
+  report_id, batch_bytes; `watch.started` adds `start`: `end`, `beginning`, `saved`, `rotated`,
+  `truncated` or `missing`), `watch.offset_save_failed` (path, code, offset; §12.5), `alert.sent|failed|dropped|cancelled` (alert_event, the webhook's
   host only, attempts, status_code or error_class; `abandoned` on a retry cut short at
   shutdown), `alert.retrying` (alert_event, host, attempt, delay_seconds, status_code or
   error_class), `alert.record_failed` (alert_event, delivery_id, error_class),
@@ -1776,13 +1887,18 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   token).
 - **Uploads**: size-capped, streamed, processed in a worker thread, never written to a permanent
   location and never executed. `source_name` stores the basename only.
+- **Watch offsets** (§12.5): `log_watch_offsets` stores the configured path, file identity numbers
+  and a byte offset, never log content.
 - **Data**: audit evidence can contain client IPs, which are personal data in some
   jurisdictions. It is truncated to the top N and deletable with the report (`DELETE` is in the
   icebox).
 - **SQL**: SQLAlchemy Core/ORM only. No string-built SQL apart from the static `text()` index
   predicates.
 - **Supply chain**: `uv.lock` is committed, CI uses `uv sync --locked`, and Dependabot runs weekly
-  for `uv`, Docker base images, Compose service images and GitHub Actions. Released images carry
+  for `uv`, Docker base images, Compose service images and GitHub Actions. It ignores semver-major
+  bumps of APScheduler (ADR-3), the Python base image (major and minor: builder and runtime must
+  match) and the `postgres` Compose image (a major upgrade needs a dump/restore or `pg_upgrade`,
+  so PostgreSQL stays on `17-alpine` until it is moved by hand with the CI service image). Released images carry
   provenance and SBOM attestations. The runtime image has no `uv`, source tree, tests or `.env`.
 
 ---
@@ -1794,13 +1910,13 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 | Pure domain | `tests/domain/`, `tests/audit/` | pytest | Table-driven. `incident_policy` covers every row of §8.3. |
 | Prober | `tests/probes/` | respx, fake sleep | Every row of §7.2. No real network, ever (`respx.mock(assert_all_mocked=True)`). |
 | TLS expiry | `tests/probes/test_tls.py`, `tests/domain/test_tls_policy.py`, `tests/services/test_probing.py` | fake `open_connection` streams, scripted inspectors | §7.3: `notAfter` parsing, SNI and verification settings, every failure non-fatal, http skipped, threshold boundaries, alert only on a worse level, renewal reset. An autouse fixture in `tests/conftest.py` refuses `open_tls_connection`, so no test opens a real TLS connection. |
-| Persistence | `tests/db/`, `tests/repositories/` | real SQLite file in `tmp_path`; Postgres when `PULSEOPS_TEST_DATABASE_URL` is set | No mocking of SQLAlchemy. Migration test: upgrade → downgrade → upgrade on an empty DB, plus `alembic check` (no drift). |
+| Persistence | `tests/db/`, `tests/repositories/` | real SQLite file in `tmp_path`; Postgres when `PULSEOPS_TEST_DATABASE_URL` is set | No mocking of SQLAlchemy. Migration test: upgrade → downgrade → upgrade on an empty DB, plus `alembic check` (no drift); each revision's own downgrade, CHECK constraints and `ON DELETE SET NULL`. |
 | Services | `tests/services/` | frozen `Clock`, respx | Full transaction semantics, invariants I1–I7 |
 | Alerts | `tests/services/test_alerts.py`, `tests/services/test_alert_deliveries.py`, plus the probing, log-watch, worker, API and CLI tests | respx, recording notifiers and recorders, a fake `sleep`, an `asyncio.Event` for a hanging webhook or backoff | Payload shape, triggers, hand-off after the commit, retry classification (429/5xx/network retried, other 4xx/3xx not), backoff delays, shutdown waking a backoff, history rows and their scrubbed summaries, `alert.test` configured and not, no URL in logs or rows, no real waits |
-| Log watcher | `tests/services/test_log_watch.py` | real files in `tmp_path`, fake `sleep` | Rotation, truncation, partial lines, rejection resilience, clean stop; no real waits |
+| Log watcher | `tests/services/test_log_watch.py`, `tests/services/test_log_watch_offsets.py`, `tests/worker/test_runner.py` | real files in `tmp_path`, fake `sleep`, an in-memory offset store and the real `LogWatchOffsetService` | Rotation, truncation, partial lines, rejection resilience, clean stop; #54: every row of the resume table, the committed offset (partial and over-long lines), save only after a handled batch, a crash or cancellation mid-batch re-audited after a restart, a failed save retried, identities beyond 64 bits, worker restarts on a real database; no real waits |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
-| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states), the Alerts panel and **Test alert** states, short KPI captions, the #52 title, favicon, wordmark, Status page link, type weights and responsive breakpoints |
+| Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states), the Alerts panel and **Test alert** states, short KPI captions, the #52 title, favicon, wordmark, Status page link, type weights and responsive breakpoints, the #54 **Edit** action (position, prefill from `MonitorRead`, changed-fields-only `PATCH` against the OpenAPI `MonitorUpdate` body, errors in the modal, reset for the next add). The layout (no sideways scroll at 390, 768, 1366 and 1440 px in both themes) and the edit flow are checked in headless Chromium before a UI PR, outside the suite (no browser dependency, no localhost services in tests) |
 | Public status | `tests/domain/test_public_status.py`, `tests/services/test_public_status.py`, `tests/api/routers/test_public.py`, `test_status_page.py`, `test_favicon.py` | real DB, statement counter, ASGI client + `html.parser` | §10.3: overall-status table, enabled-only listing, uptime windows and triggers, the 30 checks oldest first, name-only incident titles, five statements whatever the monitor count, exact payload fields, leakage of URLs, tokens, errors, codes, latencies, audits, deliveries and paused monitors, anonymous with a token set, the off switch, the page's headers, nonce, sinks, theme-only `localStorage`, one public call site, 30 s refresh, responsive rules, the favicon's headers and inert SVG |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
@@ -1822,9 +1938,10 @@ deprecation warning is a failing test.
 | ADR-6 | RFC 9457 problem details with a stable `code` | Clients branch on `code`, not on prose. |
 | ADR-7 | No `from __future__ import annotations` | FastAPI, Pydantic, Typer and SQLAlchemy evaluate annotations at runtime. Python 3.12 syntax (PEP 604/695) makes it unnecessary. |
 | ADR-8 | The audit engine is synchronous and pure, run through `asyncio.to_thread` | Easy to test deterministically. CPU work never blocks the event loop. |
-| ADR-9 | The live log watcher polls with `os.fstat` identity and a byte offset, and audits each batch as an ordinary report | No new dependency and the same behaviour on Linux, Windows and bind mounts. Detection lags by up to one interval; offsets are not persisted across restarts. |
+| ADR-9 | The live log watcher polls with `os.fstat` identity and a byte offset, and audits each batch as an ordinary report. **Amended by ADR-15** (offsets persisted by the worker). | No new dependency and the same behaviour on Linux, Windows and bind mounts. Detection lags by up to one interval; offsets are not persisted across restarts. |
 | ADR-10 | The web dashboard is one static page with inline vanilla JS, served by the API and calling the public `/api/v1` routes from the browser with the operator's bearer token | No dependency, no build step, no server-side session and no second auth path: the page can do only what its token can do through the API. Inline code needs a per-response CSP nonce. Refreshing costs one uptime request per monitor. |
 | ADR-11 | Alerts go to one generic webhook. They are built in the probe or watch path, handed over after the commit and delivered from a background task with a 5 s deadline, no retries and no delivery log. The payload adds `content`/`text` for Discord and Slack. **Amended by ADR-13** (retries and delivery history). | No dependency and no schema change, and a slow or failing webhook can never delay or roll back probes, incidents or audits. Delivery is best effort: an alert lost to a webhook outage survives only as an `alert.failed` log line. |
 | ADR-12 | TLS expiry is read by a second, verified TLS handshake from the standard library, run beside each scheduled `https` probe, and alerts only when the stored level gets worse | No dependency and no coupling to httpx internals or redirect targets; the certificate checked is the monitored host's. One extra handshake per probe. A failed inspection never changes the probe's outcome. The stored level doubles as the dedup state, so a restart never re-sends an alert. |
 | ADR-13 | Amends ADR-11 (#50). A delivery makes up to 3 attempts, 5 s each, with 1 s and 2 s of in-memory backoff, retrying only transient failures (429, 5xx, network and timeout errors). Every finished delivery writes one `alert_deliveries` row in its own unit of work after the exchange; the daily retention job prunes it. An authenticated `alert.test` sends a harmless alert through the same path on demand. | Still no dependency, and webhook trouble still never delays or rolls back probes, incidents or audits: retries and recording happen in the background task. A short webhook blip no longer loses an alert, and operators can see and test delivery without reading logs. Retries are not durable: a restart, `alert.dropped` or the 2 s shutdown grace can still lose an alert, and `Retry-After` is not honoured. The history adds one table and one write per alert, and it never stores the URL. |
 | ADR-14 | A public status page (#52): `GET /status` plus an anonymous `GET /api/v1/public/status`, the only `/api/v1` route without bearer auth, built by a service that reads only monitor names and states, scheduled-run times and outcomes, and open-incident times; paused monitors are left out; on by default with `PULSEOPS_PUBLIC_STATUS_ENABLED` to turn it off | Health can be shared without sharing the token, with no new dependency, table or second auth path. The data boundary lives in what the query reads, not in filtering afterwards, and every field is named in §10.3, so adding one is a reviewed contract change. Monitor names become public on upgrade unless the switch is off. Versioned under `/api/v1` for clients, at the price of a documented exception to "every `/api/v1` route needs the token". No rate limit; at most five statements per request. |
+| ADR-15 | Amends ADR-9 (#54). The worker persists each watched file's position in a `log_watch_offsets` row (path key, `st_dev`/`st_ino` as decimal strings or `NULL`, byte offset, optional monitor) and saves it only after a batch is handled, never past a buffered unfinished line. At startup it resumes from the saved offset when the identity matches (or is unknown) and the file is not shorter, restarts at byte 0 after a rotation or truncation, and starts at the end of a file it has never watched. `audit watch` persists nothing. | Lines written while the worker was down, or lost to a crash mid-batch, are now audited instead of skipped, with no new dependency: one small table and at most one write per batch. Delivery is at least once: a crash after a batch's report is committed but before its offset is saved audits that batch again (a duplicate report). Identity is as good as the filesystem's: inode-0 filesystems get size checks only, and inode reuse while the worker is down can pass for the same file. Stale rows of paths no longer watched stay until removed by hand. |

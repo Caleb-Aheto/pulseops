@@ -10,6 +10,11 @@ Each poll that finds new complete lines hands exactly those bytes to
 logged and dropped, never retried, and the watcher keeps going. A completed report whose
 ``max_severity`` is ``warning`` or ``critical`` is also handed to the ``AlertNotifier``
 (§8.6), which never blocks the watcher.
+
+Given an :class:`OffsetStore` (the worker's watches, ADR-15), a watcher resumes from the
+position saved by the previous run when the file is still the same file and not shorter, and
+saves its position after each handled batch, never past an unfinished trailing line. Without
+one (``pulseops audit watch``) nothing is persisted.
 """
 
 import asyncio
@@ -22,12 +27,12 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 from pulseops.audit.engine import MAX_LINE_BYTES
 from pulseops.core.errors import AuditRejectedError, ConfigurationError, PulseOpsError
 from pulseops.core.logging import log_event
-from pulseops.domain.enums import LogFormat
+from pulseops.domain.enums import LogFormat, WatchStartMode
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.services.alerts import AlertMonitor, AlertNotifier, NullNotifier, audit_alert
 from pulseops.services.audits import CHUNK_BYTES, AuditService
@@ -47,6 +52,8 @@ MIN_READ_BYTES: Final = CHUNK_BYTES
 _FORMATS: Final = frozenset(fmt.value for fmt in LogFormat)
 _SETTING: Final = "PULSEOPS_WATCH_PATHS"
 _MONITOR_NAME: Final = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+# The longest path key ``log_watch_offsets.path_key`` stores (§12.5).
+MAX_PATH_KEY_LENGTH: Final = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,10 +148,53 @@ class FileIdentity:
 
 
 def file_identity(stat: os.stat_result) -> FileIdentity | None:
-    """The identity of a stat result; ``None`` where the filesystem reports no inode (0)."""
+    """The identity of a stat result; ``None`` where the filesystem reports no inode (0).
+
+    On Windows ``st_dev`` is the volume serial number and ``st_ino`` the file index, both
+    filled by ``os.fstat`` on an open handle; some network shares and FAT volumes report 0.
+    """
     if stat.st_ino == 0:
         return None
     return FileIdentity(stat.st_dev, stat.st_ino)
+
+
+@dataclass(frozen=True, slots=True)
+class SavedOffset:
+    """A watch's persisted position: the file identity it was read from and the byte offset.
+
+    ``offset`` is the end of the last handled line (or the start position), never inside an
+    unfinished trailing line that is still buffered.
+    """
+
+    identity: FileIdentity | None
+    offset: int
+
+
+class OffsetStore(Protocol):
+    """Where a watcher loads and saves its position (``LogWatchOffsetService``, ADR-15)."""
+
+    async def load(self, path_key: str) -> SavedOffset | None:
+        """Return the saved position of ``path_key``, or ``None`` if there is none."""
+        ...
+
+    async def save(self, path_key: str, saved: SavedOffset, monitor_id: uuid.UUID | None) -> None:
+        """Store ``saved`` as the position of ``path_key``."""
+        ...
+
+
+def watch_path_key(path: Path) -> str:
+    """The key a watched file's offset is saved under: its absolute, case-normalised path.
+
+    Symlinks are not resolved, so the key names the configured path even when a symlink is
+    repointed. A key longer than ``MAX_PATH_KEY_LENGTH`` raises ``ConfigurationError``.
+    """
+    key = os.path.normcase(os.path.normpath(path.absolute()))
+    if len(key) > MAX_PATH_KEY_LENGTH:
+        raise ConfigurationError(
+            f"{_SETTING} path {path.name!r} is longer than {MAX_PATH_KEY_LENGTH} characters "
+            "once made absolute, so its offset cannot be saved."
+        )
+    return key
 
 
 class _Discard(enum.Enum):
@@ -163,13 +213,16 @@ class LogTailer:
     Tracks the byte offset and the file identity. A changed identity (rotation by rename) or
     a size below the offset (truncation, ``copytruncate``) restarts from byte 0 and drops any
     buffered partial line. An unfinished trailing line is buffered until its newline arrives.
-    Call the methods through ``asyncio.to_thread`` from async code.
+    ``committed_offset`` is the position that is safe to persist: every byte before it has been
+    handed out or deliberately skipped, and none of the buffered line. Call the methods through
+    ``asyncio.to_thread`` from async code.
     """
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.offset = 0
         self.identity: FileIdentity | None = None
+        self._committed = 0
         self._pending = b""
         self._discard = _Discard.NONE
 
@@ -178,27 +231,90 @@ class LogTailer:
         """How many bytes of an unfinished trailing line are buffered."""
         return len(self._pending)
 
-    def start(self, *, from_beginning: bool = False) -> None:
+    @property
+    def committed_offset(self) -> int:
+        """The end of the last line handed out (or skipped), never inside a buffered line."""
+        return self._committed
+
+    @property
+    def position(self) -> SavedOffset:
+        """The position to persist: the file identity and ``committed_offset``."""
+        return SavedOffset(self.identity, self._committed)
+
+    def start(self, *, from_beginning: bool = False) -> WatchStartMode:
         """Start at the current end of the file, or at byte 0 with ``from_beginning``.
 
         Starting at the end of a file whose last line is unfinished skips the rest of that
         line, so it never reaches a parser as a fragment. A missing file is watched from
-        byte 0 once it appears.
+        byte 0 once it appears. Returns where reading starts.
         """
-        self._pending = b""
-        self._discard = _Discard.NONE
+        self._reset_buffer()
         try:
             with self.path.open("rb") as handle:
                 stat = os.fstat(handle.fileno())
                 self.identity = file_identity(stat)
                 self.offset = 0 if from_beginning else stat.st_size
-                if self.offset > 0:
-                    handle.seek(self.offset - 1)
-                    if handle.read(1) != b"\n":
-                        self._discard = _Discard.PARTIAL
+                self._skip_partial_line(handle)
         except FileNotFoundError:
             self.identity = None
-            self.offset = 0
+            self.offset = self._committed = 0
+            return WatchStartMode.MISSING
+        self._committed = self.offset
+        return WatchStartMode.BEGINNING if from_beginning else WatchStartMode.END
+
+    def resume(self, saved: SavedOffset | None) -> WatchStartMode:
+        """Start from ``saved`` when it still applies, else as the rules of §12.5 say.
+
+        * No saved position: the end of the file, as :meth:`start`.
+        * Same identity (or one side unknown) and the file is at least ``saved.offset`` long:
+          resume there, so lines written while nobody watched are read on the first poll.
+        * A new identity (rotation) or a shorter file (truncation): byte 0, logged as
+          ``watch.rotated`` / ``watch.truncated``.
+        * A missing file keeps the saved position; :meth:`read` checks identity and size once
+          the file is back.
+
+        A saved offset inside a line (a start in the middle of a pre-existing line) skips the
+        rest of that line, exactly as the first start did.
+        """
+        if saved is None:
+            return self.start()
+        self._reset_buffer()
+        try:
+            with self.path.open("rb") as handle:
+                stat = os.fstat(handle.fileno())
+                identity = file_identity(stat)
+                if (
+                    saved.identity is not None
+                    and identity is not None
+                    and identity != saved.identity
+                ):
+                    mode = WatchStartMode.ROTATED
+                elif stat.st_size < saved.offset:
+                    mode = WatchStartMode.TRUNCATED
+                else:
+                    mode = WatchStartMode.SAVED
+                self.identity = identity
+                self.offset = saved.offset if mode is WatchStartMode.SAVED else 0
+                self._skip_partial_line(handle)
+        except FileNotFoundError:
+            self.identity = saved.identity
+            self.offset = self._committed = saved.offset
+            return WatchStartMode.MISSING
+        self._committed = self.offset
+        if mode is not WatchStartMode.SAVED:
+            self._log_restart(f"watch.{mode.value}", saved.offset, 0)
+        return mode
+
+    def _reset_buffer(self) -> None:
+        self._pending = b""
+        self._discard = _Discard.NONE
+
+    def _skip_partial_line(self, handle: io.BufferedReader) -> None:
+        """Skip the rest of the line ``offset`` points into, if it is not a line start."""
+        if self.offset > 0:
+            handle.seek(self.offset - 1)
+            if handle.read(1) != b"\n":
+                self._discard = _Discard.PARTIAL
 
     def read(self, max_bytes: int) -> bytes:
         """Return the new complete lines (each ending in ``\\n``), or ``b""`` if there are none.
@@ -229,17 +345,19 @@ class LogTailer:
         return self._complete_lines(chunk)
 
     def _restart(self, event: str) -> None:
+        self._log_restart(event, self.offset, len(self._pending))
+        self.offset = self._committed = 0
+        self._reset_buffer()
+
+    def _log_restart(self, event: str, offset: int, dropped_partial_bytes: int) -> None:
         log_event(
             logger,
             event,
             level=logging.WARNING,
             path=str(self.path),
-            offset=self.offset,
-            dropped_partial_bytes=len(self._pending),
+            offset=offset,
+            dropped_partial_bytes=dropped_partial_bytes,
         )
-        self.offset = 0
-        self._pending = b""
-        self._discard = _Discard.NONE
 
     def _complete_lines(self, chunk: bytes) -> bytes:
         """Join ``chunk`` to the buffered partial line; keep the new unfinished tail."""
@@ -256,6 +374,8 @@ class LogTailer:
         data = self._pending + chunk
         end = data.rfind(b"\n") + 1
         complete, tail = data[:end], data[end:]
+        # `data` is the file's bytes right up to `offset`: all but the unfinished tail is handled.
+        self._committed = self.offset - len(tail)
         if len(tail) > MAX_PENDING_BYTES - 1:
             self._discard = _Discard.OVERSIZED
             tail = tail[:MAX_PENDING_BYTES]
@@ -274,6 +394,7 @@ class LogWatcher:
         max_bytes: int,
         sleep: Sleep = asyncio.sleep,
         notifier: AlertNotifier | None = None,
+        offsets: OffsetStore | None = None,
     ) -> None:
         self.target = target
         self.tailer = LogTailer(target.path)
@@ -281,15 +402,27 @@ class LogWatcher:
         self._max_bytes = max_bytes
         self._sleep = sleep
         self._notifier: AlertNotifier = notifier if notifier is not None else NullNotifier()
+        self._offsets = offsets
+        self._path_key: str | None = None
+        self._saved: SavedOffset | None = None
 
-    async def start(self, *, from_beginning: bool = False) -> None:
-        """Position the tailer at the end of the file (or at byte 0) and log ``watch.started``.
+    async def start(self, *, from_beginning: bool = False) -> WatchStartMode:
+        """Position the tailer and log ``watch.started`` with where reading starts.
 
+        Without an offset store: the end of the file, or byte 0 with ``from_beginning``. With
+        one: the saved position when it still applies, byte 0 after a rotation or truncation,
+        and the end of the file when nothing was saved yet (§12.5); the start position is then
+        saved at once, so a crash before the first batch does not lose the lines written since.
         A file that exists but cannot be read (a directory, no permission) raises
         ``ConfigurationError``: a watch that could never work fails at startup, not silently.
         """
         try:
-            await asyncio.to_thread(self.tailer.start, from_beginning=from_beginning)
+            if self._offsets is None:
+                mode = await asyncio.to_thread(self.tailer.start, from_beginning=from_beginning)
+            else:
+                self._path_key = watch_path_key(self.target.path)
+                self._saved = await self._offsets.load(self._path_key)
+                mode = await asyncio.to_thread(self.tailer.resume, self._saved)
         except OSError as exc:
             raise ConfigurationError(
                 f"Cannot read the watched log file {self.target.path.name!r} "
@@ -302,7 +435,10 @@ class LogWatcher:
             log_format=self.target.fmt.value,
             monitor_id=str(self.target.monitor_id) if self.target.monitor_id else None,
             offset=self.tailer.offset,
+            start=mode.value,
         )
+        await self._save_position()
+        return mode
 
     async def poll_once(self) -> AuditReportRead | None:
         """Audit the new complete lines, if any; return the completed report.
@@ -311,6 +447,9 @@ class LogWatcher:
         file, rejected or failed audit) is logged as a warning and never raised, so the
         watcher keeps going. ``CancelledError`` still propagates. A completed report with
         ``max_severity`` ``warning`` or ``critical`` is handed to the notifier (§8.6).
+
+        With an offset store, the position is saved only once the batch is handled (audited,
+        rejected or failed), so a crash or cancellation mid-batch re-reads it after a restart.
         """
         path = str(self.target.path)
         try:
@@ -325,10 +464,33 @@ class LogWatcher:
                 errno=exc.errno,
             )
             return None
-        if not batch:
+        if batch:
+            report = await self._audit(batch)
+        else:
+            report = None
+        # The batch is handled (or there was none): only now may the position move past it.
+        await self._save_position()
+        if report is None:
             return None
+        log_event(
+            logger,
+            "watch.audited",
+            path=path,
+            report_id=str(report.id),
+            batch_bytes=len(batch),
+            lines_total=report.lines_total,
+            max_severity=report.max_severity.value,
+        )
+        alert = audit_alert(report, self.target.alert_monitor)
+        if alert is not None:
+            self._notifier.notify(alert)
+        return report
+
+    async def _audit(self, batch: bytes) -> AuditReportRead | None:
+        """Audit one batch; log and swallow a rejected or failed audit (§12.5), never retried."""
+        path = str(self.target.path)
         try:
-            report = await self._audits.run_audit(
+            return await self._audits.run_audit(
                 io.BytesIO(batch),
                 path,
                 self.target.fmt,
@@ -344,7 +506,6 @@ class LogWatcher:
                 report_id=str(exc.report_id),
                 batch_bytes=len(batch),
             )
-            return None
         except PulseOpsError as exc:
             log_event(
                 logger,
@@ -354,20 +515,32 @@ class LogWatcher:
                 code=exc.code,
                 batch_bytes=len(batch),
             )
-            return None
-        log_event(
-            logger,
-            "watch.audited",
-            path=path,
-            report_id=str(report.id),
-            batch_bytes=len(batch),
-            lines_total=report.lines_total,
-            max_severity=report.max_severity.value,
-        )
-        alert = audit_alert(report, self.target.alert_monitor)
-        if alert is not None:
-            self._notifier.notify(alert)
-        return report
+        return None
+
+    async def _save_position(self) -> None:
+        """Persist the tailer's position if it moved since the last save (offset store only).
+
+        A failed save (the database is unavailable) logs ``watch.offset_save_failed`` and is
+        retried after the next poll; it never stops the watcher.
+        """
+        if self._offsets is None or self._path_key is None:
+            return
+        position = self.tailer.position
+        if position == self._saved:
+            return
+        try:
+            await self._offsets.save(self._path_key, position, self.target.monitor_id)
+        except PulseOpsError as exc:
+            log_event(
+                logger,
+                "watch.offset_save_failed",
+                level=logging.WARNING,
+                path=str(self.target.path),
+                code=exc.code,
+                offset=position.offset,
+            )
+            return
+        self._saved = position
 
     async def run(
         self,
