@@ -4,7 +4,7 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from pulseops.domain.enums import HttpMethod, MonitorStatus, UptimeWindow
+from pulseops.domain.enums import HttpMethod, MonitorStatus, TlsAlertLevel, UptimeWindow
 from pulseops.schemas.monitors import MonitorDetail, MonitorRead
 from pulseops.schemas.probes import LatencyPercentiles, UptimeRead
 
@@ -70,6 +70,8 @@ def test_monitor_detail_still_reads_as_a_monitor():
         consecutive_successes=0,
         last_probe_at=None,
         last_status_change_at=None,
+        tls_expires_at=NOW + timedelta(days=64),
+        tls_alert_level=TlsAlertLevel.NONE,
         created_at=NOW,
         updated_at=NOW,
     )

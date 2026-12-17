@@ -19,7 +19,14 @@ from tests.conftest import FROZEN_START
 
 from pulseops import __version__
 from pulseops.core.config import Settings
-from pulseops.domain.enums import AlertEvent, AuditStatus, IncidentStatus, LogFormat, Severity
+from pulseops.domain.enums import (
+    AlertEvent,
+    AuditStatus,
+    IncidentStatus,
+    LogFormat,
+    Severity,
+    TlsAlertLevel,
+)
 from pulseops.domain.incident_policy import Action
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.schemas.incidents import IncidentRead
@@ -28,14 +35,17 @@ from pulseops.services.alerts import (
     USER_AGENT,
     Alert,
     AlertMonitor,
+    AlertTls,
     NullNotifier,
     WebhookNotifier,
     alert_payload,
     audit_alert,
     chat_text,
+    days_left,
     format_duration,
     incident_alert,
     open_alert_notifier,
+    tls_alert,
 )
 
 LOGGER = "pulseops.services.alerts"
@@ -227,6 +237,128 @@ def test_format_duration_shows_at_most_two_units(duration: timedelta, text: str)
     assert format_duration(duration) == text
 
 
+# --- TLS expiry (#48) ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("level", "expires_in", "severity", "title"),
+    [
+        (
+            TlsAlertLevel.WARNING,
+            timedelta(days=12, hours=5),
+            Severity.WARNING,
+            "payments-api: TLS certificate expires in 12 days",
+        ),
+        (
+            TlsAlertLevel.CRITICAL,
+            timedelta(days=1, hours=2),
+            Severity.CRITICAL,
+            "payments-api: TLS certificate expires in 1 day",
+        ),
+        (
+            TlsAlertLevel.CRITICAL,
+            timedelta(hours=3),
+            Severity.CRITICAL,
+            "payments-api: TLS certificate expires in less than a day",
+        ),
+        (
+            TlsAlertLevel.EXPIRED,
+            timedelta(days=-2),
+            Severity.CRITICAL,
+            "payments-api: TLS certificate has expired",
+        ),
+    ],
+)
+def test_tls_alert_names_the_level_the_host_and_the_exact_expiry(
+    level: TlsAlertLevel, expires_in: timedelta, severity: Severity, title: str
+):
+    expires_at = FROZEN_START + expires_in
+
+    alert = tls_alert(MONITOR, level, expires_at, FROZEN_START)
+
+    assert alert is not None
+    assert alert.event is AlertEvent.TLS_EXPIRY
+    assert alert.severity is severity
+    assert alert.title == title
+    assert alert.occurred_at == FROZEN_START
+    assert alert.monitor == MONITOR
+    assert alert.tls == AlertTls(level, expires_at, days_left(expires_at, FROZEN_START))
+    assert "payments.example.test" in alert.summary
+    assert expires_at.isoformat().replace("+00:00", "Z") in alert.summary
+    assert alert.incident is None
+    assert alert.audit_report is None
+
+
+def test_tls_alert_for_a_certificate_rejected_as_expired_has_no_date():
+    alert = tls_alert(MONITOR, TlsAlertLevel.EXPIRED, None, FROZEN_START)
+
+    assert alert is not None
+    assert alert.severity is Severity.CRITICAL
+    assert alert.title == "payments-api: TLS certificate has expired"
+    assert "verification rejects it" in alert.summary
+    assert alert.tls == AlertTls(TlsAlertLevel.EXPIRED, None, None)
+
+
+def test_tls_alert_skips_none_and_levels_without_a_date():
+    in_sixty_days = FROZEN_START + timedelta(days=60)
+
+    assert tls_alert(MONITOR, TlsAlertLevel.NONE, in_sixty_days, FROZEN_START) is None
+    assert tls_alert(MONITOR, TlsAlertLevel.WARNING, None, FROZEN_START) is None
+    assert tls_alert(MONITOR, TlsAlertLevel.CRITICAL, None, FROZEN_START) is None
+
+
+@pytest.mark.parametrize(
+    ("expires_in", "days"),
+    [
+        (timedelta(days=64, hours=23), 64),
+        (timedelta(hours=23), 0),
+        (timedelta(0), 0),
+        (timedelta(seconds=-1), -1),
+        (timedelta(days=-2, hours=1), -2),
+    ],
+)
+def test_days_left_rounds_down_to_whole_days(expires_in: timedelta, days: int):
+    assert days_left(FROZEN_START + expires_in, FROZEN_START) == days
+
+
+def test_tls_payload_carries_the_level_the_expiry_and_the_days_left():
+    expires_at = FROZEN_START + timedelta(days=5, hours=6)
+    alert = tls_alert(MONITOR, TlsAlertLevel.CRITICAL, expires_at, FROZEN_START)
+    assert alert is not None
+
+    payload = alert_payload(alert)
+
+    assert payload["event"] == "tls.expiry"
+    assert payload["severity"] == "critical"
+    assert payload["tls"] == {
+        "alert_level": "critical",
+        "expires_at": "2026-01-06T18:00:00Z",
+        "days_left": 5,
+    }
+    assert payload["incident"] is None
+    assert payload["audit_report"] is None
+    assert payload["monitor"] == {
+        "id": str(MONITOR.id),
+        "name": "payments-api",
+        "url": "https://payments.example.test/health",
+    }
+    assert str(payload["content"]).startswith(
+        "[PulseOps] CRITICAL: payments-api: TLS certificate expires in 5 days\n"
+    )
+    json.dumps(payload)  # serialisable as is
+
+
+def test_tls_payload_of_an_undated_expiry_has_null_date_fields():
+    alert = tls_alert(MONITOR, TlsAlertLevel.EXPIRED, None, FROZEN_START)
+    assert alert is not None
+
+    assert alert_payload(alert)["tls"] == {
+        "alert_level": "expired",
+        "expires_at": None,
+        "days_left": None,
+    }
+
+
 # --- payload -------------------------------------------------------------------------------
 
 
@@ -244,10 +376,12 @@ def test_incident_payload_has_the_documented_shape():
         "monitor",
         "incident",
         "audit_report",
+        "tls",
         "content",
         "text",
         "allowed_mentions",
     }
+    assert payload["tls"] is None
     assert payload["source"] == "pulseops"
     assert payload["version"] == __version__
     assert payload["event"] == "incident.opened"

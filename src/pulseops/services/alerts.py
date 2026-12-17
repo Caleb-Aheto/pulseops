@@ -1,4 +1,4 @@
-"""Outbound webhook alerts for incidents and live-audit findings (ARCHITECTURE §8.6, ADR-11).
+"""Outbound webhook alerts: incidents, live-audit findings, TLS expiry (ARCHITECTURE §8.6).
 
 Callers build an :class:`Alert` with the pure builders here, **after** their transaction has
 committed, and hand it to an :class:`AlertNotifier`. The webhook notifier posts it from a
@@ -12,6 +12,7 @@ ready-to-read message, so a chat incoming webhook renders it without any adapter
 
 import asyncio
 import logging
+import math
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,7 +26,7 @@ import httpx
 from pulseops import __version__
 from pulseops.core.config import Settings
 from pulseops.core.logging import log_event
-from pulseops.domain.enums import AlertEvent, AuditStatus, Severity
+from pulseops.domain.enums import AlertEvent, AuditStatus, Severity, TlsAlertLevel
 from pulseops.domain.incident_policy import Action
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.schemas.incidents import IncidentRead
@@ -50,6 +51,12 @@ ALERTING_ACTIONS: Final[dict[Action, AlertEvent]] = {
 }
 # A completed live-audit report alerts when its ``max_severity`` is one of these.
 ALERTING_SEVERITIES: Final = frozenset({Severity.WARNING, Severity.CRITICAL})
+# The severity of a ``tls.expiry`` alert for each level that alerts (§7.3); ``none`` never does.
+TLS_SEVERITIES: Final[dict[TlsAlertLevel, Severity]] = {
+    TlsAlertLevel.WARNING: Severity.WARNING,
+    TlsAlertLevel.CRITICAL: Severity.CRITICAL,
+    TlsAlertLevel.EXPIRED: Severity.CRITICAL,
+}
 
 type JsonObject = dict[str, object]
 
@@ -64,6 +71,15 @@ class AlertMonitor:
 
 
 @dataclass(frozen=True, slots=True)
+class AlertTls:
+    """The TLS certificate state a ``tls.expiry`` alert reports (§7.3)."""
+
+    alert_level: TlsAlertLevel
+    expires_at: datetime | None  # None: verification refused it as expired, date unknown
+    days_left: int | None  # whole days until expiry, rounded down; negative once expired
+
+
+@dataclass(frozen=True, slots=True)
 class Alert:
     """One alert: what happened, how bad it is, and the records it concerns."""
 
@@ -75,6 +91,7 @@ class Alert:
     monitor: AlertMonitor | None = None
     incident: IncidentRead | None = None
     audit_report: AuditReportRead | None = None
+    tls: AlertTls | None = None
 
 
 # --- pure alert builders -------------------------------------------------------------
@@ -153,6 +170,59 @@ def audit_alert(report: AuditReportRead, monitor: AlertMonitor | None) -> Alert 
     )
 
 
+def days_left(expires_at: datetime, now: datetime) -> int:
+    """Whole days from ``now`` until ``expires_at``, rounded down (negative once expired)."""
+    return math.floor((expires_at - now) / timedelta(days=1))
+
+
+def _in_days(days: int) -> str:
+    if days <= 0:
+        return "in less than a day"
+    return "in 1 day" if days == 1 else f"in {days} days"
+
+
+def tls_alert(
+    monitor: AlertMonitor, level: TlsAlertLevel, expires_at: datetime | None, now: datetime
+) -> Alert | None:
+    """The ``tls.expiry`` alert for a monitor whose certificate reached ``level`` (§7.3).
+
+    ``None`` for ``none``, and for ``warning`` or ``critical`` without a date (impossible from
+    the policy). The caller sends it only when the level got worse.
+    """
+    severity = TLS_SEVERITIES.get(level)
+    if severity is None:
+        return None
+    host = urlsplit(monitor.url).hostname or monitor.url
+    expired = level is TlsAlertLevel.EXPIRED
+    if expires_at is None:
+        if not expired:
+            return None
+        left = None
+        title = f"{monitor.name}: TLS certificate has expired"
+        summary = f"The TLS certificate of {host} has expired: verification rejects it."
+    else:
+        left = days_left(expires_at, now)
+        when = _iso_z(expires_at)
+        if expired:
+            title = f"{monitor.name}: TLS certificate has expired"
+            summary = f"The TLS certificate of {host} expired at {when}."
+        else:
+            title = f"{monitor.name}: TLS certificate expires {_in_days(left)}"
+            summary = (
+                f"The TLS certificate of {host} expires at {when} "
+                f"({level.value}: {left} whole day(s) left). Renew it before it expires."
+            )
+    return Alert(
+        AlertEvent.TLS_EXPIRY,
+        title,
+        severity,
+        summary,
+        now,
+        monitor=monitor,
+        tls=AlertTls(level, expires_at, left),
+    )
+
+
 def _truncate(text: str, limit: int = CHAT_TEXT_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -211,6 +281,14 @@ def _audit_part(report: AuditReportRead) -> JsonObject:
     return part
 
 
+def _tls_part(tls: AlertTls) -> JsonObject:
+    return {
+        "alert_level": tls.alert_level.value,
+        "expires_at": _iso_z(tls.expires_at) if tls.expires_at is not None else None,
+        "days_left": tls.days_left,
+    }
+
+
 def alert_payload(alert: Alert) -> JsonObject:
     """The JSON body POSTed to the webhook (§8.6)."""
     text = chat_text(alert)
@@ -231,6 +309,7 @@ def alert_payload(alert: Alert) -> JsonObject:
         "audit_report": (
             _audit_part(alert.audit_report) if alert.audit_report is not None else None
         ),
+        "tls": _tls_part(alert.tls) if alert.tls is not None else None,
         # Chat renderings: Discord reads `content`, Slack reads `text`. Mentions are disabled
         # so no monitor name, error text or file name can ever ping a channel.
         "content": text,

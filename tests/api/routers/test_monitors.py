@@ -15,8 +15,8 @@ from tests.api.conftest import assert_problem
 from tests.conftest import FROZEN_START, FrozenClock
 
 from pulseops.core.config import Settings
-from pulseops.db.models import Incident, ProbeRun
-from pulseops.domain.enums import IncidentStatus, ProbeOutcome, ProbeTrigger
+from pulseops.db.models import Incident, Monitor, ProbeRun
+from pulseops.domain.enums import IncidentStatus, ProbeOutcome, ProbeTrigger, TlsAlertLevel
 
 type SessionFactory = async_sessionmaker[AsyncSession]
 
@@ -163,6 +163,47 @@ async def test_get_returns_the_monitor(client: httpx.AsyncClient):
 
     assert response.status_code == 200
     assert response.json() == created
+
+
+async def test_a_new_monitor_has_no_known_tls_certificate(client: httpx.AsyncClient):
+    created = await create(client, "fresh")
+
+    assert created["tls_expires_at"] is None
+    assert created["tls_alert_level"] == "none"
+
+
+async def test_get_and_list_return_the_tls_certificate_state(
+    client: httpx.AsyncClient, session_factory: SessionFactory
+):
+    # #48: the probe pipeline writes these columns (§7.3); here they are set directly.
+    created = await create(client, "secure")
+    async with session_factory() as session, session.begin():
+        monitor = await session.get(Monitor, uuid.UUID(str(created["id"])))
+        assert monitor is not None
+        monitor.tls_expires_at = FROZEN_START + timedelta(days=12)
+        monitor.tls_alert_level = TlsAlertLevel.WARNING
+
+    one = (await client.get(f"{MONITORS}/{created['id']}")).json()
+    listed = (await client.get(MONITORS)).json()["items"]
+
+    assert one["tls_expires_at"] == "2026-01-13T12:00:00Z"
+    assert one["tls_alert_level"] == "warning"
+    assert listed == [one]
+
+
+@pytest.mark.parametrize(
+    "field", [{"tls_expires_at": "2027-01-01T00:00:00Z"}, {"tls_alert_level": "none"}]
+)
+async def test_clients_cannot_write_the_tls_state(client: httpx.AsyncClient, field: dict[str, str]):
+    created = await create(client, "readonly")
+
+    posted = await client.post(
+        MONITORS, json={"name": "other", "url": "https://other.example.test/"} | field
+    )
+    patched = await client.patch(f"{MONITORS}/{created['id']}", json=field)
+
+    assert_problem(posted, 422, "validation_error")
+    assert_problem(patched, 422, "validation_error")
 
 
 async def test_get_an_unknown_monitor_returns_404_monitor_not_found(client: httpx.AsyncClient):
