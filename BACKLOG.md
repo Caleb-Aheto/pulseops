@@ -800,12 +800,59 @@ thresholds, inspecting less often than every scheduled probe.
       unchanged.
 - [ ] ARCHITECTURE, README, BACKLOG and CHANGELOG updated.
 
+### #50: Webhook retries, delivery history, test alert, and KPI subtitle polish
+
+**Labels:** `enhancement` `area:db` `area:api` `area:cli` `area:worker`
+**Depends on:** #40, #46, #48
+**Branch:** `feat/50-reliable-alerts`
+**Refs:** ARCHITECTURE §1, §2, §5, §6.1, §6.3, §6.4, §8.6, §9.1, §10, §10.2, §11, §13, §14, §15,
+§16, ADR-11, ADR-13.
+
+**Scope**
+- No new dependency (httpx, stdlib, SQLAlchemy, Alembic, FastAPI, Typer).
+- Bounded retries: up to 3 attempts per alert, 5 s each, with 1 s and 2 s of backoff, only for
+  network and timeout errors, HTTP 429 and 5xx. Dispatch stays after the commit and off the
+  caller's path; closing the notifier wakes a pending backoff at once.
+- Alembic revision `575d9f726d17`: `alert_deliveries` (`event_type` incl. `alert.test`,
+  `severity`, `title`, `monitor_id` FK `ON DELETE SET NULL`, `monitor_name` snapshot, `status`
+  `delivered | failed`, `attempts`, `http_status`, sanitized `error_summary`, `created_at`,
+  `completed_at`), one row per finished delivery, pruned by the daily retention job.
+- `GET /api/v1/alerts/deliveries` (`status?`, `limit`, `offset`) and `POST /api/v1/alerts/test`
+  (`409 webhook_not_configured` without a webhook); `pulseops alert test` and
+  `pulseops alert deliveries` with `--json`.
+- Dashboard `ALERTS · <N> RECENT` panel with a **Test alert** button and a delivery log; KPI
+  captions that never clip mid-word at 1366 and 1440 px.
+
+**Out of scope:** a durable retry queue, honouring `Retry-After`, re-sending a delivery from the
+history, several webhooks, per-monitor routing, signed payloads.
+
+**Acceptance criteria**
+- [x] No new runtime or dev dependency.
+- [x] At most 3 attempts with 1 s / 2 s backoff; only network/timeout errors, 429 and 5xx retry;
+      other 4xx fail after one attempt; tests use an injected sleep (no real waits).
+- [x] Shutdown interrupts a pending backoff at once and still records the delivery as failed.
+- [x] Probe, incident, TLS and audit transactions are unaffected by webhook failures and never
+      wait on a delivery.
+- [x] The webhook URL and its tokens never appear in logs, `error_summary` or API/CLI output.
+- [x] Migration with a working downgrade; round trip and `alembic check` pass; deleting a
+      monitor sets `monitor_id` to `NULL` and keeps the name snapshot.
+- [x] Retention prunes delivery rows older than the retention window.
+- [x] `GET /api/v1/alerts/deliveries` lists newest first with an optional `status` filter.
+- [x] `POST /api/v1/alerts/test` delivers and records an `alert.test`; `409
+      webhook_not_configured` (problem+json) when no webhook is set.
+- [x] `pulseops alert test` / `pulseops alert deliveries` with `--json` and documented exit codes.
+- [x] Dashboard Alerts panel, Test alert busy state and toasts, delivery table and empty state;
+      KPI captions fit at 1366 and 1440 px; CSP/XSS dashboard tests green.
+- [x] ARCHITECTURE, README, BACKLOG and CHANGELOG updated.
+
 ---
 
 ## Icebox (post-v0.1; not scheduled)
 
 - Notifications beyond the #40 webhook: email, several targets, per-monitor routing and alert
-  cooldowns, retries with a delivery log, signed (HMAC) payloads.
+  cooldowns, signed (HMAC) payloads.
+- Alert follow-ups to #50: a durable retry queue that survives restarts, honouring
+  `Retry-After`, and re-sending a failed delivery from the history.
 - Prometheus `/metrics` (probe latency histogram, incident gauges) and OpenTelemetry traces.
 - Custom request headers and bodies (with secret masking), TCP/DNS probes.
 - TLS follow-ups to #48: expiry for `verify_tls=false` monitors, intermediate-certificate expiry,
