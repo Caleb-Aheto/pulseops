@@ -1,12 +1,13 @@
 """Tests for the programmatic Alembic API and the packaged revisions (ARCHITECTURE §6.5, §16)."""
 
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlalchemy import inspect, text
+from sqlalchemy import Uuid, bindparam, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -261,12 +262,13 @@ async def test_alert_deliveries_check_constraints_reject_invalid_rows(
 
 # --- #54: log_watch_offsets --------------------------------------------------------------------
 
-_OFFSET_INSERT = (
+# `id` is bound as a Uuid so each dialect gets its own form (CHAR(32) on SQLite, UUID on Postgres).
+_OFFSET_INSERT = text(
     "INSERT INTO log_watch_offsets (id, path_key, file_device, file_inode, byte_offset,"
     " monitor_id, updated_at)"
     " VALUES (:id, :path_key, :file_device, :file_inode, :byte_offset,"
     " '0123456789abcdef0123456789abcdef', CURRENT_TIMESTAMP)"
-)
+).bindparams(bindparam("id", type_=Uuid()))
 
 
 async def _insert_offset(
@@ -280,9 +282,9 @@ async def _insert_offset(
 ) -> None:
     async with engine.begin() as connection:
         await connection.execute(
-            text(_OFFSET_INSERT),
+            _OFFSET_INSERT,
             {
-                "id": row_id,
+                "id": uuid.UUID(row_id),
                 "path_key": path_key,
                 "file_device": file_device,
                 "file_inode": file_inode,
