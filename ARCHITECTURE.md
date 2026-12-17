@@ -1,7 +1,7 @@
 # PulseOps Architecture
 
 > **Status:** v0.1 baseline plus the v0.2 live log watcher (§12.5), web dashboard (§10.2) and
-> webhook alerts (§8.6).
+> webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3).
 > This is the source of truth
 > for structure, data model, API contract and runtime rules. Code that disagrees with this
 > document is a bug **in one of them**: fix the code, or change this document in the same PR and
@@ -57,13 +57,18 @@ against a set of deterministic rules.
 - **v0.2:** outbound webhook alerts (§8.6): an optional `PULSEOPS_ALERT_WEBHOOK_URL` receives a
   JSON alert (Discord- and Slack-ready) when an incident opens, reopens or resolves, and when a
   live-watcher batch has warning or critical findings.
+- **v0.3:** TLS certificate expiry tracking (§7.3): every scheduled probe of an `https` monitor
+  also reads the leaf certificate's `notAfter` over a verified, SNI-enabled handshake, stores it
+  with a `none | warning | critical | expired` alert level and sends a `tls.expiry` webhook alert
+  when that level gets worse.
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
 
 **Non-goals (v0.1)**: deferred to the backlog icebox
 
 - Notifications beyond one generic webhook (§8.6): no email, several targets, per-monitor
   routing, alert cooldowns, retries, signed payloads or a delivery log.
-- Non-HTTP probes (TCP, ICMP, DNS, TLS-expiry), custom request headers and bodies.
+- Non-HTTP probes (TCP, ICMP, DNS), custom request headers and bodies. TLS expiry is tracked
+  only as a side check of `https` monitors (§7.3), not as a probe type of its own.
 - Multiple worker replicas or distributed locking. There is exactly one scheduler.
 - A log shipping or indexing pipeline. The audit engine analyses batches and stores aggregates
   only, never raw log lines. The live watcher (§12.5) only polls files and feeds each batch of
@@ -120,13 +125,13 @@ against a set of deterministic rules.
 
 | Flow | Path |
 |---|---|
-| Scheduled probe | worker job `probe:<id>` → `ProbeService.run_scheduled()` → `HttpProber.probe()` → one transaction: insert `ProbeRun` → `incident_policy.evaluate()` → update `Monitor` runtime state → open / extend / reopen / resolve `Incident` |
+| Scheduled probe | worker job `probe:<id>` → `ProbeService.run_scheduled()` → `HttpProber.probe()` and, concurrently, `TlsInspector.inspect()` (§7.3) → one transaction: insert `ProbeRun` → `incident_policy.evaluate()` → update `Monitor` runtime state → open / extend / reopen / resolve `Incident` → `tls_policy.evaluate()` → update the monitor's TLS state |
 | Manual probe | API `POST /monitors/{id}/probe` or CLI `monitor check` → `ProbeService.run_manual()` → cooldown check → prober → insert `ProbeRun(trigger=manual)`. **No state-machine effect** (ADR-5). |
 | Config change | API/CLI → `MonitorService` → DB. Worker's reconcile job notices it (≤ 15 s) and adds, removes or reschedules jobs. |
 | Log audit | API multipart upload or CLI `audit run` → `AuditService` → `asyncio.to_thread(engine.run)` → persist `AuditReport` |
 | Live log watch | CLI `audit watch` loop or worker job `watch:<n>` → `LogWatcher.poll_once()` → `LogTailer.read()` (new complete lines) → `AuditService.run_audit()` → one `AuditReport` per non-empty batch (§12.5) |
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
-| Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL` (§8.6) |
+| Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE, or a worse TLS alert level) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL` (§8.6) |
 | Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` (or `localStorage` when remembered) → the same routers and services as any API client (§10.2) |
 
 ---
@@ -137,7 +142,7 @@ against a set of deterministic rules.
 |---|---|---|---|
 | CLI | `pulseops <cmd>` | Admin, local checks, audits, live log watches, migrations | ad hoc |
 | API | `pulseops serve` | HTTP API, health/readiness | 1..N (stateless) |
-| Worker | `pulseops worker` | Scheduling, probing, incident evaluation, retention, log watching (`PULSEOPS_WATCH_PATHS`), webhook alerts (`PULSEOPS_ALERT_WEBHOOK_URL`) | **exactly 1** |
+| Worker | `pulseops worker` | Scheduling, probing, TLS expiry inspection (§7.3), incident evaluation, retention, log watching (`PULSEOPS_WATCH_PATHS`), webhook alerts (`PULSEOPS_ALERT_WEBHOOK_URL`) | **exactly 1** |
 | Migrations | `pulseops db upgrade` | Alembic upgrade to `head` | once per deploy, before API and worker start |
 
 **Topologies**
@@ -239,6 +244,7 @@ pulseops/
 │   ├── domain/
 │   │   ├── enums.py                  # StrEnums shared by every layer (§6.2)
 │   │   ├── incident_policy.py        # pure state machine: evaluate(...) -> Decision (§8)
+│   │   ├── tls_policy.py             # TLS expiry thresholds and alert dedup (§7.3)
 │   │   └── stats.py                  # percentile(), uptime_pct(), window overlap math
 │   ├── db/
 │   │   ├── base.py                   # Base, naming convention, UTCDateTime, JSONType, str_enum
@@ -248,7 +254,7 @@ pulseops/
 │   │   └── migrations/
 │   │       ├── env.py                # async env; URL from Settings; render_as_batch on SQLite
 │   │       ├── script.py.mako        # lint-clean revision template
-│   │       └── versions/
+│   │       └── versions/             # 88c679eb5481 core tables → ec4f3bb1b9e7 TLS expiry
 │   ├── repositories/
 │   │   ├── monitors.py
 │   │   ├── probe_runs.py
@@ -270,10 +276,11 @@ pulseops/
 │   │   ├── log_watch.py              # LogTailer, LogWatcher, parse_watch_paths (§12.5)
 │   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
 │   │   ├── retention.py              # prune probe_runs older than retention
-│   │   └── alerts.py                 # Alert, payload builders, Null/WebhookNotifier (§8.6)
+│   │   └── alerts.py                 # Alert, incident/audit/TLS builders, notifiers (§8.6)
 │   ├── probes/
 │   │   ├── result.py                 # ProbeSpec, ProbeResult (frozen dataclasses)
-│   │   └── http.py                   # HttpProber: execution, retries, classification
+│   │   ├── http.py                   # HttpProber: execution, retries, classification
+│   │   └── tls.py                    # TlsInspector: leaf-certificate expiry (§7.3)
 │   ├── audit/
 │   │   ├── records.py                # LogRecord, ParseRejected
 │   │   ├── parsers/
@@ -452,11 +459,19 @@ class Severity(enum.StrEnum):
     CRITICAL = "critical"
 
 
+class TlsAlertLevel(enum.StrEnum):  # §7.3, least to most severe
+    NONE = "none"  # more than 14 days left, or no certificate known
+    WARNING = "warning"  # 14 days or less
+    CRITICAL = "critical"  # 7 days or less
+    EXPIRED = "expired"  # expired
+
+
 class AlertEvent(enum.StrEnum):  # not persisted; the `event` of a webhook alert (§8.6)
     INCIDENT_OPENED = "incident.opened"
     INCIDENT_REOPENED = "incident.reopened"
     INCIDENT_RESOLVED = "incident.resolved"
     AUDIT_FINDINGS = "audit.findings"
+    TLS_EXPIRY = "tls.expiry"
 ```
 
 ```python
@@ -557,6 +572,7 @@ from pulseops.domain.enums import (
     ProbeOutcome,
     ProbeTrigger,
     Severity,
+    TlsAlertLevel,
 )
 
 
@@ -603,6 +619,13 @@ class Monitor(TimestampMixin, Base):
     consecutive_successes: Mapped[int] = mapped_column(default=0)
     last_probe_at: Mapped[datetime | None]
     last_status_change_at: Mapped[datetime | None]
+    # The leaf TLS certificate of an https target (§7.3; revision ec4f3bb1b9e7).
+    tls_expires_at: Mapped[datetime | None]
+    tls_alert_level: Mapped[TlsAlertLevel] = mapped_column(
+        str_enum(TlsAlertLevel, "tls_alert_level"),
+        default=TlsAlertLevel.NONE,
+        server_default=TlsAlertLevel.NONE.value,
+    )
 
     probe_runs: Mapped[list["ProbeRun"]] = relationship(
         back_populates="monitor", lazy="raise", passive_deletes=True
@@ -727,7 +750,7 @@ class AuditReport(Base):
 | I4 | `0 < timeout_seconds < interval_seconds`, `10 ≤ interval ≤ 86400` | CHECK + Pydantic validation (422 before the DB) |
 | I5 | `consecutive_failures > 0` ⇒ `consecutive_successes = 0`, and vice versa | `incident_policy.evaluate()` + unit tests |
 | I6 | All datetimes are timezone-aware UTC | `UTCDateTime`, ruff `DTZ`, `Clock` |
-| I7 | Monitor runtime-state columns are written only by `ProbeService` | Code review + `tests/test_architecture.py` grep rule |
+| I7 | Monitor runtime-state columns (status, streaks, `last_*`, `tls_*`) are written only by `ProbeService` | Code review + `tests/test_architecture.py` grep rule |
 
 ### 6.5 Engine and session rules
 
@@ -797,6 +820,60 @@ loop:
 | `httpx.InvalidURL` / `UnsupportedProtocol` | `error` | `invalid_url` | no |
 | Any other `Exception` | `error` | `internal` (logged with traceback) | no |
 | `asyncio.CancelledError` | **re-raised**, never recorded | n/a | n/a |
+
+### 7.3 TLS certificate expiry (`probes/tls.py`, `domain/tls_policy.py`, v0.3)
+
+```text
+ProbeService.run_scheduled ─┬─► HttpProber.probe()      ──► ProbeResult ──────────────┐
+   (scheduled probes only)  └─► TlsInspector.inspect()  ──► TlsObservation | None ──┐  │
+                                  concurrent, never raise                           ▼  ▼
+                     one transaction: ProbeRun + incident decision + tls_policy.evaluate()
+                                      ── commit ──► tls.expiry alert if the level got worse
+```
+
+- **Which monitors.** Only `https://` URLs with `verify_tls=true`, and only on **scheduled**
+  probes (ADR-5: manual probes never touch runtime state). An `http://` target, or one with TLS
+  verification off, is not inspected (`NOT_APPLICABLE`) and its TLS state is cleared to
+  `tls_expires_at = null`, `tls_alert_level = none`.
+- **The inspection.** One extra TLS connection per scheduled probe, run concurrently with the
+  HTTP request: `asyncio.open_connection(host, port, ssl=context, server_hostname=host)`, so
+  SNI is sent and the hostname is checked. The context requires a valid chain
+  (`CERT_REQUIRED`, `check_hostname=True`) and uses the same CA bundle as the HTTP prober's
+  verifying client (httpx's, or `SSL_CERT_FILE`/`SSL_CERT_DIR`). Port: the URL's, else 443. The
+  whole connect + handshake runs under `asyncio.timeout(monitor.timeout_seconds)` and a semaphore
+  of `PULSEOPS_MAX_CONCURRENT_PROBES`. The leaf certificate's `notAfter` (from `getpeercert()`)
+  becomes an aware UTC datetime; the connection is then closed without waiting for the peer.
+  Redirects are not followed: the certificate is the monitored host's own. Only the standard
+  library touches the network (`ssl`, `socket` through `asyncio`), so there is no new dependency.
+- **Non-fatal.** `TlsInspector.inspect` never raises except `CancelledError`. DNS errors,
+  refused connections, the deadline, handshake and verification failures, and a missing or
+  malformed `notAfter` log `tls.inspection_failed` (WARNING, host and error class only, never the
+  URL) and return `None`: the stored TLS state is kept unchanged, and the probe run, streaks,
+  status and incidents are exactly what they would be without the inspection. One exception:
+  when verification refuses the certificate **as expired** (`X509_V_ERR_CERT_HAS_EXPIRED`), the
+  observation is `rejected_as_expired` and the level becomes `expired`, keeping the last known
+  date (`null` if none was ever read).
+- **Thresholds** (inclusive, on the exact time left, `tls_policy.alert_level`):
+
+  | Time left until `notAfter` | `tls_alert_level` | Alert `severity` |
+  |---|---|---|
+  | more than 14 days | `none` | no alert |
+  | ≤ 14 days | `warning` | `warning` |
+  | ≤ 7 days | `critical` | `critical` |
+  | ≤ 0 (expired) | `expired` | `critical` |
+
+- **Deduplication by transition.** The stored level is the alert state. `tls_policy.evaluate`
+  computes the new level from each successful inspection and the probe time; a `tls.expiry`
+  alert (§8.6) is built only when the new level is **worse** than the stored one
+  (`none → warning → critical → expired`). The same level again sends nothing. A better level
+  (a renewed certificate) is stored without an alert, so a renewal resets to `none` cleanly and
+  the next approach to expiry alerts again. The level and expiry are written in the probe
+  transaction; the alert is handed to the notifier after the commit, like incident alerts.
+  `tls.level_changed` is logged whenever the stored level changes.
+- **Cost and limits.** One handshake per scheduled probe of each `https` monitor. Only the leaf
+  certificate is checked: no intermediates, OCSP or CRL. A monitor with `verify_tls=false` has
+  no expiry (reading an unverified certificate would need DER parsing outside the standard
+  library's verified path). Thresholds are module constants.
 
 ---
 
@@ -928,7 +1005,7 @@ LogWatcher.poll_once ──── report ────► audit_alert() ───
   `NullNotifier` and no outbound request at all. A set value must be an absolute `http`/`https`
   URL with a host and without userinfo; anything else fails settings validation
   (`ConfigurationError`, exit 78) without echoing the value.
-- **Triggers.** Only these four:
+- **Triggers.** Only these five:
 
   | Source | `event` | `severity` | When |
   |---|---|---|---|
@@ -936,9 +1013,11 @@ LogWatcher.poll_once ──── report ────► audit_alert() ───
   | Scheduled probe | `incident.reopened` | `critical` | the decision is `REOPEN` |
   | Scheduled probe | `incident.resolved` | `info` | the decision is `RESOLVE` |
   | Live log watcher (§12.5) | `audit.findings` | the report's `max_severity` | a `completed` batch report whose `max_severity` is `warning` or `critical` |
+  | Scheduled probe (§7.3) | `tls.expiry` | `warning`, or `critical` for `critical` and `expired` | the monitor's `tls_alert_level` moved to a worse level |
 
   `EXTEND` and `NONE` decisions, manual probes (ADR-5), `info`/`none` reports, rejected or failed
-  batches and uploaded audits (`audit run`, §10 row 16) never alert.
+  batches, uploaded audits (`audit run`, §10 row 16), an unchanged or better TLS level and a
+  failed TLS inspection never alert.
 - **After the commit, off the caller's path.** `ProbeService` builds the alert inside the probe
   transaction (it reads the incident it just wrote) but hands it over only after the commit, so
   a webhook never hears about state that could still roll back, and a notifier failure cannot
@@ -972,6 +1051,7 @@ LogWatcher.poll_once ──── report ────► audit_alert() ───
     "incident": {"id": "…", "status": "open", "title": "…", "opened_at": "…", "resolved_at": null,
                  "acknowledged_at": null, "reopen_count": 0, "failed_probe_count": 3, "last_error": "…"},
     "audit_report": null,
+    "tls": null,
     "content": "[PulseOps] CRITICAL: payments-api is down: status_mismatch\n…\nMonitor: payments-api (https://…)",
     "text": "[PulseOps] CRITICAL: payments-api is down: status_mismatch\n…",
     "allowed_mentions": {"parse": []}
@@ -985,6 +1065,12 @@ LogWatcher.poll_once ──── report ────► audit_alert() ───
   - `audit_report` (for `audit.findings`) holds `id`, `source_name`, `log_format`, `status`,
     `max_severity`, the line counts, the window and `findings` as `rule_id`, `severity`, `title`
     and `detail`. Finding `evidence` (client IPs, paths) and `summary` stay in the report (§15).
+  - `tls` (for `tls.expiry`, else `null`, #48) is
+    `{"alert_level": "warning", "expires_at": "2027-01-01T12:00:00Z", "days_left": 12}`:
+    `days_left` is whole days rounded down (negative once expired); `expires_at` and
+    `days_left` are `null` when verification refused the certificate as expired before any date
+    was read. The title reads `"<name>: TLS certificate expires in 12 days"` or `"<name>: TLS
+    certificate has expired"`, and the summary names the host and the exact expiry.
   - `content` (Discord) and `text` (Slack) carry the same ready-to-read message: severity and
     title, the summary, and the monitor. `content` is capped at 2000 characters; `text` escapes
     `&`, `<` and `>` as Slack requires. `allowed_mentions` stops Discord from turning any text
@@ -1047,7 +1133,7 @@ the probe outcome was not `success` (for scripting), `130` interrupted.
 |---|---|
 | Repositories | No exception translation, except `IntegrityError` on a **named** constraint → `ConflictError` (match on the constraint name, never on message text). PostgreSQL reports the name; SQLite reports only the `table.column` list of a UNIQUE violation, which `repositories/integrity.py` maps back to the named constraint in the model metadata. |
 | Services | Raise domain errors. Wrap driver `OperationalError` / `InterfaceError` in `DatabaseUnavailableError`. Never catch bare `Exception`. |
-| Probes | Return a `ProbeResult` for every failure mode in §7.2. Only `CancelledError` propagates. |
+| Probes | Return a `ProbeResult` for every failure mode in §7.2. Only `CancelledError` propagates. `TlsInspector.inspect` (§7.3) returns `None` for every failure, logging `tls.inspection_failed`; its final `except Exception` fallback logs with traceback, like the prober's. |
 | Worker jobs | Each job body sits in `try/except Exception`: log `worker.job_error` with traceback and `monitor_id`, then return. The scheduler must never die from a job. A failure to persist a probe result is logged and dropped (no retry, no buffering). Log-watch jobs log a failed batch themselves (§12.5), so it never reaches the guard. |
 | API | Handlers map `PulseOpsError` → problem+json. Routers contain no `try/except`. |
 | CLI | `cli/runtime.py` catches `PulseOpsError` → a red one-line `rich` message on stderr and its `exit_code`. Tracebacks only with `--verbose`. |
@@ -1112,7 +1198,9 @@ All request models use `ConfigDict(extra="forbid")`. All response models use
 `ConfigDict(from_attributes=True)`. `MonitorUpdate` has every field optional, re-validates
 cross-field rules against the merged state in the service, and returns 422 when empty.
 `MonitorRead` adds `id`, `status`, `consecutive_failures`, `consecutive_successes`,
-`last_probe_at`, `last_status_change_at`, `created_at` and `updated_at`.
+`last_probe_at`, `last_status_change_at`, `tls_expires_at` (ISO-8601 `Z` or `null`),
+`tls_alert_level` (`none | warning | critical | expired`, §7.3), `created_at` and
+`updated_at`. The TLS fields are read-only: `MonitorCreate` and `MonitorUpdate` reject them (422).
 
 `UptimeRead`: `{monitor_id, window, start, end, total_probes, successful_probes, uptime_pct,
 latency_ms: {p50, p95, p99} | null, incident_count, downtime_seconds}`.
@@ -1174,7 +1262,7 @@ dependency. The template is read once at import and shipped in the wheel.
 | Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
 | Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17) | n/a |
-| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
+| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
 | Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
 
@@ -1187,6 +1275,10 @@ Derived values, computed in the browser only:
 - **Latest audit severity** is the `max_severity` of the newest report.
 - The **severity filter** keeps the loaded reports whose `max_severity` equals the pill (no extra
   request); an expanded report then shows only that severity's findings.
+- The **TLS** cell shows whole days left, rounded down (`64d`), counted from the browser's
+  clock with the §7.3 thresholds: a 6 px amber square from 14 days down, crimson from 7 days
+  down, and `exp` (crimson) once expired or when the level is `expired`. `—` for an `http`
+  target or an unknown certificate. Its tooltip and the drawer header give the exact UTC expiry.
 - The drawer's **p50/p95/p99 pills** use the §8.5 nearest-rank rule over the *successful* runs
   among the 30 charted (any trigger), so they can differ from the table's window percentiles,
   which count scheduled runs only.
@@ -1214,7 +1306,7 @@ It never calls the HTTP API.
 | `pulseops worker` | Run the scheduler until SIGINT/SIGTERM, with graceful shutdown (waits ≤ 10 s for running probes) |
 | `pulseops monitor add NAME URL [--interval] [--timeout] [--expect 200 --expect 204] [--keyword] [--method] ...` | Create |
 | `pulseops monitor list [--enabled/--disabled] [--status] [--limit 50] [--offset 0]` | Rich table, ordered by name (paging as in §10) |
-| `pulseops monitor show NAME` | Details, latest 10 runs (any trigger, newest first) and 24 h uptime. `--json` prints `MonitorDetail`: the `MonitorRead` fields plus `latest_probe_runs: [ProbeRunRead]` and `uptime: UptimeRead`. |
+| `pulseops monitor show NAME` | Details (including **TLS expires** and **TLS alert level**, §7.3), latest 10 runs (any trigger, newest first) and 24 h uptime. `--json` prints `MonitorDetail`: the `MonitorRead` fields (with `tls_expires_at` and `tls_alert_level`) plus `latest_probe_runs: [ProbeRunRead]` and `uptime: UptimeRead`. |
 | `pulseops monitor update NAME [--rename NEW] [--clear-keyword] [--field ...]` | Partial update (the `add` options, all optional) |
 | `pulseops monitor pause NAME` / `resume NAME` / `remove NAME [--yes/-y]` | Lifecycle. `remove` asks for confirmation unless `--yes`. |
 | `pulseops monitor check NAME [--force]` | Manual probe. Exit 10 if the outcome is not success. |
@@ -1438,6 +1530,8 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 - Event catalogue: `monitor.created|updated|deleted|paused|resumed`,
   `probe.completed` (monitor_id, outcome, status_code, duration_ms, attempts, trigger),
   `probe.internal_error` (error_class, with traceback; §7.2 last row),
+  `tls.inspection_failed` (host, error_class; §7.3), `tls.level_changed` (monitor_id,
+  previous_level, alert_level, expires_at),
   `incident.opened|reopened|extended|resolved|acknowledged|conflict`,
   `audit.completed|failed|rejected`,
   `watch.started|audited|rejected|failed|read_error|rotated|truncated|stopped` (path, offset or
@@ -1472,6 +1566,10 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
   followed, so a webhook cannot bounce alerts to another host. Payloads carry no finding
   evidence and disable chat mentions. Error text in an incident's `last_error` comes from the
   probed service and is sent as is.
+- **TLS inspection** (§7.3): connects only to the monitor's own host and port, with the
+  verifying context of the HTTP prober, reads the certificate and hangs up. It sends no
+  request, and its failures are logged with the host only, never the URL (a query may hold a
+  token).
 - **Uploads**: size-capped, streamed, processed in a worker thread, never written to a permanent
   location and never executed. `source_name` stores the basename only.
 - **Data**: audit evidence can contain client IPs, which are personal data in some
@@ -1491,6 +1589,7 @@ log file ─► LogTailer.read()  every N s ─► complete lines ─► AuditSe
 |---|---|---|---|
 | Pure domain | `tests/domain/`, `tests/audit/` | pytest | Table-driven. `incident_policy` covers every row of §8.3. |
 | Prober | `tests/probes/` | respx, fake sleep | Every row of §7.2. No real network, ever (`respx.mock(assert_all_mocked=True)`). |
+| TLS expiry | `tests/probes/test_tls.py`, `tests/domain/test_tls_policy.py`, `tests/services/test_probing.py` | fake `open_connection` streams, scripted inspectors | §7.3: `notAfter` parsing, SNI and verification settings, every failure non-fatal, http skipped, threshold boundaries, alert only on a worse level, renewal reset. An autouse fixture in `tests/conftest.py` refuses `open_tls_connection`, so no test opens a real TLS connection. |
 | Persistence | `tests/db/`, `tests/repositories/` | real SQLite file in `tmp_path`; Postgres when `PULSEOPS_TEST_DATABASE_URL` is set | No mocking of SQLAlchemy. Migration test: upgrade → downgrade → upgrade on an empty DB, plus `alembic check` (no drift). |
 | Services | `tests/services/` | frozen `Clock`, respx | Full transaction semantics, invariants I1–I7 |
 | Alerts | `tests/services/test_alerts.py`, plus the probing, log-watch, worker and CLI tests | respx, recording notifiers, an `asyncio.Event` for a hanging webhook | Payload shape, triggers, hand-off after the commit, failure and hang resilience, no URL in logs, no real waits |
@@ -1521,3 +1620,4 @@ deprecation warning is a failing test.
 | ADR-9 | The live log watcher polls with `os.fstat` identity and a byte offset, and audits each batch as an ordinary report | No new dependency and the same behaviour on Linux, Windows and bind mounts. Detection lags by up to one interval; offsets are not persisted across restarts. |
 | ADR-10 | The web dashboard is one static page with inline vanilla JS, served by the API and calling the public `/api/v1` routes from the browser with the operator's bearer token | No dependency, no build step, no server-side session and no second auth path: the page can do only what its token can do through the API. Inline code needs a per-response CSP nonce. Refreshing costs one uptime request per monitor. |
 | ADR-11 | Alerts go to one generic webhook. They are built in the probe or watch path, handed over after the commit and delivered from a background task with a 5 s deadline, no retries and no delivery log. The payload adds `content`/`text` for Discord and Slack. | No dependency and no schema change, and a slow or failing webhook can never delay or roll back probes, incidents or audits. Delivery is best effort: an alert lost to a webhook outage survives only as an `alert.failed` log line. |
+| ADR-12 | TLS expiry is read by a second, verified TLS handshake from the standard library, run beside each scheduled `https` probe, and alerts only when the stored level gets worse | No dependency and no coupling to httpx internals or redirect targets; the certificate checked is the monitored host's. One extra handshake per probe. A failed inspection never changes the probe's outcome. The stored level doubles as the dedup state, so a restart never re-sends an alert. |
