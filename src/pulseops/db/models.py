@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import CheckConstraint, Float, ForeignKey, Index, String, text
+from sqlalchemy import BigInteger, CheckConstraint, Float, ForeignKey, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from pulseops.core.clock import utcnow
@@ -227,3 +227,35 @@ class AlertDelivery(Base):
     error_summary: Mapped[str | None] = mapped_column(String(512))
     created_at: Mapped[datetime]
     completed_at: Mapped[datetime]
+
+
+class LogWatchOffset(Base):
+    """The persisted read position of one watched log file (ARCHITECTURE §12.5, ADR-15).
+
+    One row per ``PULSEOPS_WATCH_PATHS`` file, written by the worker only after a batch is
+    handled. ``byte_offset`` never passes an unfinished trailing line. The file identity is
+    stored as decimal strings (Windows file ids can exceed a signed 64-bit integer) and is
+    ``NULL`` on filesystems that report no inode.
+    """
+
+    __tablename__ = "log_watch_offsets"
+    __table_args__ = (
+        CheckConstraint("byte_offset >= 0", name="byte_offset_nonneg"),
+        CheckConstraint(
+            "(file_device IS NULL AND file_inode IS NULL)"
+            " OR (file_device IS NOT NULL AND file_inode IS NOT NULL)",
+            name="file_identity_complete",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    # os.path.normcase(os.path.abspath(<configured path>)): no symlink resolution (§12.5).
+    path_key: Mapped[str] = mapped_column(String(1024), unique=True)
+    file_device: Mapped[str | None] = mapped_column(String(40))  # st_dev, decimal
+    file_inode: Mapped[str | None] = mapped_column(String(40))  # st_ino, decimal
+    byte_offset: Mapped[int] = mapped_column(BigInteger)
+    # SET NULL: deleting the watch's monitor keeps the position.
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitors.id", ondelete="SET NULL"), index=True
+    )
+    updated_at: Mapped[datetime]

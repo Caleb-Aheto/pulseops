@@ -38,7 +38,9 @@ from pulseops.services.log_watch import (
     LogWatcher,
     parse_watch_paths,
     resolve_watch_targets,
+    watch_path_key,
 )
+from pulseops.services.log_watch_offsets import LogWatchOffsetService
 from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import ProbeService, open_probe_service
 from pulseops.services.retention import RetentionService
@@ -76,6 +78,7 @@ class Worker:
         self._watch_specs = parse_watch_paths(settings.watch_paths)
         self._monitors = MonitorService(session_factory, clock)
         self._audits = AuditService(session_factory, clock, settings)
+        self._offsets = LogWatchOffsetService(session_factory, clock)
         self.scheduler = build_scheduler()
         self.guard = JobGuard()
         self.reconciler = Reconciler(self.scheduler, self._monitors, probes, self.guard, clock, rng)
@@ -86,12 +89,16 @@ class Worker:
         """Reconcile once, add the reconcile, retention and log-watch jobs, then start scheduling.
 
         The reconcile job repeats every ``reconcile_interval_seconds``. Retention runs at
-        startup and then daily. Each watched log file starts at its current end and is
-        polled every ``watch_interval_seconds``; an unknown monitor in ``PULSEOPS_WATCH_PATHS``
+        startup and then daily. Each watched log file resumes from its saved offset when it is
+        still the same file and not shorter, restarts at byte 0 after a rotation or truncation,
+        and starts at its current end when no offset was saved yet (§12.5, ADR-15); it is
+        polled every ``watch_interval_seconds``. An unknown monitor in ``PULSEOPS_WATCH_PATHS``
         raises ``NotFoundError`` before the scheduler starts. With ``paused=True`` no job runs
         until the scheduler is resumed (tests fire jobs by hand).
         """
         targets = await resolve_watch_targets(self._watch_specs, self._monitors)
+        for target in targets:
+            watch_path_key(target.path)  # an unstorable path fails before the scheduler starts
         self.scheduler.start(paused=True)
         await self.reconciler.sync()
         now = self._clock.now()
@@ -117,6 +124,7 @@ class Worker:
                 target,
                 max_bytes=self._settings.audit_max_upload_bytes,
                 notifier=self._notifier,
+                offsets=self._offsets,
             )
             await watcher.start()
             self.watchers.append(watcher)

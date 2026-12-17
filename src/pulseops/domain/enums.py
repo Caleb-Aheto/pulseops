@@ -107,3 +107,14 @@ class SystemStatus(enum.StrEnum):
     OPERATIONAL = "operational"  # no listed monitor is down
     DEGRADED = "degraded"  # some listed monitors are down, at least one is up
     MAJOR_OUTAGE = "major_outage"  # at least one listed monitor is down and none is up
+
+
+class WatchStartMode(enum.StrEnum):
+    """Where a live log watch started reading (ARCHITECTURE §12.5); never persisted."""
+
+    END = "end"  # no saved offset: the current end of the file
+    BEGINNING = "beginning"  # byte 0 on request (`audit watch --from-beginning`)
+    SAVED = "saved"  # the saved offset: same file identity and the file is not shorter
+    ROTATED = "rotated"  # a saved offset, but a new file identity: byte 0
+    TRUNCATED = "truncated"  # a saved offset, but the file is now shorter: byte 0
+    MISSING = "missing"  # the file does not exist yet: read once it appears

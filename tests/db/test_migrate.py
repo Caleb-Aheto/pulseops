@@ -16,11 +16,19 @@ from pulseops.db import migrate
 from pulseops.db.engine import create_engine
 
 CORE_TABLES = frozenset(
-    {"monitors", "probe_runs", "incidents", "audit_reports", "alert_deliveries"}
+    {
+        "monitors",
+        "probe_runs",
+        "incidents",
+        "audit_reports",
+        "alert_deliveries",
+        "log_watch_offsets",
+    }
 )
 BASELINE = "88c679eb5481"
 TLS_EXPIRY = "ec4f3bb1b9e7"  # #48: monitors.tls_expires_at and monitors.tls_alert_level
 ALERT_DELIVERIES = "575d9f726d17"  # #50: the alert_deliveries table
+LOG_WATCH_OFFSETS = "e53e3a965238"  # #54: the log_watch_offsets table
 
 
 async def _table_names(engine: AsyncEngine) -> set[str]:
@@ -35,14 +43,21 @@ def test_packaged_scripts_are_one_linear_chain_from_the_core_tables_baseline():
     # Newest first.
     revisions = list(scripts.walk_revisions())
 
-    assert [revision.revision for revision in revisions] == [ALERT_DELIVERIES, TLS_EXPIRY, BASELINE]
+    assert [revision.revision for revision in revisions] == [
+        LOG_WATCH_OFFSETS,
+        ALERT_DELIVERIES,
+        TLS_EXPIRY,
+        BASELINE,
+    ]
     assert revisions[-1].down_revision is None
     assert revisions[-1].doc == "create core tables"
-    assert revisions[1].down_revision == BASELINE
-    assert revisions[1].doc.startswith("add monitor tls expiry columns")
-    assert revisions[0].down_revision == TLS_EXPIRY
-    assert revisions[0].doc.startswith("create alert deliveries table")
-    assert migrate.head_revision() == ALERT_DELIVERIES
+    assert revisions[2].down_revision == BASELINE
+    assert revisions[2].doc.startswith("add monitor tls expiry columns")
+    assert revisions[1].down_revision == TLS_EXPIRY
+    assert revisions[1].doc.startswith("create alert deliveries table")
+    assert revisions[0].down_revision == ALERT_DELIVERIES
+    assert revisions[0].doc.startswith("create log watch offsets table")
+    assert migrate.head_revision() == LOG_WATCH_OFFSETS
 
 
 async def _monitor_columns(engine: AsyncEngine) -> dict[str, dict[str, object]]:
@@ -107,7 +122,7 @@ async def test_tls_expiry_revision_downgrades_to_the_baseline_and_back(
     assert await migrate.current_revision(empty_engine) == BASELINE
     assert {"tls_expires_at", "tls_alert_level"}.isdisjoint(await _monitor_columns(empty_engine))
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == ALERT_DELIVERIES
+    assert await migrate.current_revision(empty_engine) == LOG_WATCH_OFFSETS
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -205,7 +220,7 @@ async def test_alert_deliveries_revision_creates_the_table_and_downgrades_cleanl
     assert "alert_deliveries" not in await _table_names(empty_engine)
     assert await migrate.current_revision(empty_engine) == TLS_EXPIRY
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == ALERT_DELIVERIES
+    assert await migrate.current_revision(empty_engine) == LOG_WATCH_OFFSETS
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -242,3 +257,144 @@ async def test_alert_deliveries_check_constraints_reject_invalid_rows(
 
     with pytest.raises(IntegrityError, match=constraint):
         await _insert_delivery(empty_engine, **values)  # type: ignore[arg-type]  # mixed test values
+
+
+# --- #54: log_watch_offsets --------------------------------------------------------------------
+
+_OFFSET_INSERT = (
+    "INSERT INTO log_watch_offsets (id, path_key, file_device, file_inode, byte_offset,"
+    " monitor_id, updated_at)"
+    " VALUES (:id, :path_key, :file_device, :file_inode, :byte_offset,"
+    " '0123456789abcdef0123456789abcdef', CURRENT_TIMESTAMP)"
+)
+
+
+async def _insert_offset(
+    engine: AsyncEngine,
+    *,
+    row_id: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    path_key: str = "/var/log/app.jsonl",
+    file_device: str | None = "2049",
+    file_inode: str | None = "18446744073709551615",  # 2**64 - 1: beyond a signed BIGINT
+    byte_offset: int = 4096,
+) -> None:
+    async with engine.begin() as connection:
+        await connection.execute(
+            text(_OFFSET_INSERT),
+            {
+                "id": row_id,
+                "path_key": path_key,
+                "file_device": file_device,
+                "file_inode": file_inode,
+                "byte_offset": byte_offset,
+            },
+        )
+
+
+async def _offset_columns(engine: AsyncEngine) -> dict[str, dict[str, object]]:
+    async with engine.connect() as connection:
+        columns = await connection.run_sync(
+            lambda sync: inspect(sync).get_columns("log_watch_offsets")
+        )
+    return {column["name"]: column for column in columns}
+
+
+async def test_log_watch_offsets_revision_creates_the_table_and_downgrades_cleanly(
+    empty_engine: AsyncEngine,
+):
+    await migrate.upgrade(empty_engine, ALERT_DELIVERIES)
+    assert "log_watch_offsets" not in await _table_names(empty_engine)
+
+    await migrate.upgrade(empty_engine, LOG_WATCH_OFFSETS)
+    columns = await _offset_columns(empty_engine)
+    assert set(columns) == {
+        "id",
+        "path_key",
+        "file_device",
+        "file_inode",
+        "byte_offset",
+        "monitor_id",
+        "updated_at",
+    }
+    nullable = {name for name, column in columns.items() if column["nullable"]}
+    assert nullable == {"file_device", "file_inode", "monitor_id"}
+    await _insert_baseline_monitor(empty_engine)
+    await _insert_offset(empty_engine)
+
+    await migrate.run_command(
+        empty_engine, lambda config: command.downgrade(config, ALERT_DELIVERIES)
+    )
+    assert "log_watch_offsets" not in await _table_names(empty_engine)
+    assert await migrate.current_revision(empty_engine) == ALERT_DELIVERIES
+    await migrate.upgrade(empty_engine)
+    assert await migrate.current_revision(empty_engine) == LOG_WATCH_OFFSETS
+    await migrate.run_command(empty_engine, command.check)
+
+
+async def test_log_watch_offsets_store_identities_wider_than_a_signed_bigint(
+    empty_engine: AsyncEngine,
+):
+    await migrate.upgrade(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+    await _insert_offset(empty_engine, byte_offset=2**40)  # a 1 TiB log needs a BIGINT
+
+    async with empty_engine.connect() as connection:
+        row = (
+            await connection.execute(
+                text("SELECT file_device, file_inode, byte_offset FROM log_watch_offsets")
+            )
+        ).one()
+
+    assert tuple(row) == ("2049", "18446744073709551615", 2**40)
+
+
+async def test_deleting_a_monitor_keeps_its_watch_offset_with_a_null_id(
+    empty_engine: AsyncEngine,
+):
+    await migrate.upgrade(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+    await _insert_offset(empty_engine)
+
+    async with empty_engine.begin() as connection:
+        await connection.execute(text("DELETE FROM monitors"))
+    async with empty_engine.connect() as connection:
+        row = (
+            await connection.execute(text("SELECT monitor_id, byte_offset FROM log_watch_offsets"))
+        ).one()
+
+    assert tuple(row) == (None, 4096)
+
+
+@pytest.mark.parametrize(
+    ("values", "constraint"),
+    [
+        ({"byte_offset": -1}, "ck_log_watch_offsets_byte_offset_nonneg"),
+        ({"file_device": None}, "ck_log_watch_offsets_file_identity_complete"),
+        ({"file_inode": None}, "ck_log_watch_offsets_file_identity_complete"),
+    ],
+)
+async def test_log_watch_offsets_check_constraints_reject_invalid_rows(
+    empty_engine: AsyncEngine, values: dict[str, object], constraint: str
+):
+    await migrate.upgrade(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+
+    with pytest.raises(IntegrityError, match=constraint):
+        await _insert_offset(empty_engine, **values)  # type: ignore[arg-type]  # mixed test values
+
+
+async def test_log_watch_offsets_allow_one_row_per_path_key(empty_engine: AsyncEngine):
+    await migrate.upgrade(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+    await _insert_offset(empty_engine)
+    # An unknown identity (inode 0 filesystems) stores both columns as NULL.
+    await _insert_offset(
+        empty_engine,
+        row_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        path_key="c:\\logs\\app.log",
+        file_device=None,
+        file_inode=None,
+    )
+
+    with pytest.raises(IntegrityError, match="log_watch_offsets"):
+        await _insert_offset(empty_engine, row_id="cccccccccccccccccccccccccccccccc")

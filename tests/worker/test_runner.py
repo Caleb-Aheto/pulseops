@@ -30,7 +30,7 @@ from tests.worker.conftest import create_monitor, fire_due, log_records, url_of
 from pulseops.core.clock import SystemClock, utcnow
 from pulseops.core.config import Settings
 from pulseops.core.errors import ConfigurationError, DatabaseUnavailableError, NotFoundError
-from pulseops.db.models import AuditReport, ProbeRun
+from pulseops.db.models import AuditReport, LogWatchOffset, ProbeRun
 from pulseops.domain.enums import (
     AlertDeliveryStatus,
     AuditStatus,
@@ -41,7 +41,8 @@ from pulseops.domain.enums import (
 from pulseops.probes.http import ProbeHttpClients
 from pulseops.services import probing
 from pulseops.services.alert_deliveries import AlertDeliveryService
-from pulseops.services.log_watch import WatchTarget
+from pulseops.services.audits import AuditService
+from pulseops.services.log_watch import WatchTarget, watch_path_key
 from pulseops.services.monitors import MonitorService
 from pulseops.worker.runner import (
     EMBEDDED_WORKER_ATTR,
@@ -556,6 +557,176 @@ async def test_malformed_watch_paths_stop_the_worker_before_it_starts(
     with pytest.raises(ConfigurationError, match="PULSEOPS_WATCH_PATHS entry 1"):
         async with worker_scope(watching, session_factory, frozen_clock, paused=True):
             pytest.fail("the worker must not start")
+
+
+# --- #54: crash-safe watch offsets across restarts (§12.5, ADR-15) ---------------------------
+
+
+async def _run_watch_job(
+    settings: Settings, session_factory: SessionFactory, clock: FrozenClock, polls: int = 1
+) -> None:
+    """One worker lifetime: start, fire the first watch job ``polls`` times, stop."""
+    async with worker_scope(settings, session_factory, clock, paused=True) as worker:
+        for _ in range(polls):
+            await worker.scheduler.get_job(watch_job_id(0)).func()
+
+
+async def _saved_offsets(session_factory: SessionFactory) -> list[LogWatchOffset]:
+    async with session_factory() as session:
+        return list(await session.scalars(select(LogWatchOffset)))
+
+
+def _rotate(path: Path, data: bytes) -> None:
+    path.rename(path.with_suffix(".1"))
+    path.write_bytes(data)
+
+
+def _truncate(path: Path, data: bytes) -> None:
+    with path.open("r+b") as handle:  # copytruncate keeps the inode
+        handle.truncate(0)
+        handle.write(data)
+
+
+async def test_a_restarted_worker_audits_lines_written_while_it_was_down(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO)
+    app_log = _log(tmp_path / "app.jsonl", JSONL_LINE * 5)  # history from before any watch
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:jsonl"})
+    await _run_watch_job(watching, session_factory, frozen_clock)
+    # First watch: started at the end, and that start position is already saved.
+    [row] = await _saved_offsets(session_factory)
+    assert row.byte_offset == len(JSONL_LINE) * 5
+    assert row.path_key == watch_path_key(app_log)
+    assert await _audit_reports(session_factory) == []
+
+    _append(app_log, JSONL_LINE * 3)  # the worker is down
+    await _run_watch_job(watching, session_factory, frozen_clock)
+
+    [report] = await _audit_reports(session_factory)
+    assert report.lines_total == 3
+    starts = [record["start"] for record in log_records(caplog, "watch.started")]
+    assert starts == ["end", "saved"]
+    [row] = await _saved_offsets(session_factory)
+    assert row.byte_offset == len(JSONL_LINE) * 8
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_start"),
+    [(_rotate, "rotated"), (_truncate, "truncated")],
+    ids=["rotated", "truncated"],
+)
+async def test_a_restarted_worker_reads_a_rotated_or_truncated_file_from_byte_zero(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    change: Callable[[Path, bytes], None],
+    expected_start: str,
+):
+    caplog.set_level(logging.INFO)
+    app_log = _log(tmp_path / "app.jsonl", JSONL_LINE * 4)
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:jsonl"})
+    await _run_watch_job(watching, session_factory, frozen_clock)
+
+    change(app_log, JSONL_LINE * 2)  # shorter than the saved offset either way
+    await _run_watch_job(watching, session_factory, frozen_clock)
+
+    [report] = await _audit_reports(session_factory)
+    assert report.lines_total == 2
+    assert [record["start"] for record in log_records(caplog, "watch.started")][-1] == (
+        expected_start
+    )
+    assert len(log_records(caplog, f"watch.{expected_start}")) == 1
+
+
+async def test_a_crash_mid_batch_re_audits_the_batch_after_a_restart(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO)
+    app_log = _log(tmp_path / "app.jsonl")
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:jsonl"})
+    real_run_audit = AuditService.run_audit
+    crashes = [RuntimeError("the process died mid-batch")]
+
+    async def crash_once(self: AuditService, *args: object, **kwargs: object) -> object:
+        if crashes:
+            raise crashes.pop()
+        return await real_run_audit(self, *args, **kwargs)  # type: ignore[arg-type]  # pass-through
+
+    monkeypatch.setattr(AuditService, "run_audit", crash_once)
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        _append(app_log, JSONL_LINE * 2)
+        await worker.scheduler.get_job(watch_job_id(0)).func()  # the guard logs the crash
+    assert len(log_records(caplog, "worker.job_error")) == 1
+    [row] = await _saved_offsets(session_factory)
+    assert row.byte_offset == 0  # still the start: the crashed batch was never handled
+
+    await _run_watch_job(watching, session_factory, frozen_clock)
+
+    [report] = await _audit_reports(session_factory)
+    assert report.lines_total == 2
+
+
+async def test_a_partial_line_at_shutdown_is_audited_whole_after_a_restart(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    app_log = _log(tmp_path / "app.jsonl")
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:jsonl"})
+    head, rest = JSONL_LINE[:20], JSONL_LINE[20:]
+    async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+        _append(app_log, JSONL_LINE + head)
+        await worker.scheduler.get_job(watch_job_id(0)).func()
+    [row] = await _saved_offsets(session_factory)
+    assert row.byte_offset == len(JSONL_LINE)  # not past the unfinished line
+
+    _append(app_log, rest)
+    await _run_watch_job(watching, session_factory, frozen_clock)
+
+    reports = await _audit_reports(session_factory)
+    assert [(report.lines_total, report.lines_rejected) for report in reports] == [(1, 0), (1, 0)]
+
+
+async def test_a_watch_offset_keeps_the_monitor_until_it_is_deleted(
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    tmp_path: Path,
+):
+    monitor = await create_monitor(monitors, "edge")
+    app_log = _log(tmp_path / "access.log")
+    watching = settings.model_copy(update={"watch_paths": f"{app_log}:nginx_combined:edge"})
+    await _run_watch_job(watching, session_factory, frozen_clock)
+    assert [row.monitor_id for row in await _saved_offsets(session_factory)] == [monitor.id]
+
+    await monitors.delete(monitor.id)
+
+    assert [row.monitor_id for row in await _saved_offsets(session_factory)] == [None]
+
+
+async def test_a_watch_path_too_long_to_save_stops_the_worker_before_it_starts(
+    settings: Settings, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    long_path = "/" + "d" * 1100 + "/app.log"
+    watching = settings.model_copy(update={"watch_paths": f"{long_path}:jsonl"})
+
+    with pytest.raises(ConfigurationError, match="longer than 1024 characters"):
+        async with worker_scope(watching, session_factory, frozen_clock, paused=True) as worker:
+            pytest.fail(f"the worker must not start: {worker}")
 
 
 # --- alerts (§8.6) ---------------------------------------------------------------------------
