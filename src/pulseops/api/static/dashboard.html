@@ -259,6 +259,15 @@ td[data-tone="good"] { color: var(--good); }
 td[data-tone="warning"] { color: var(--warning); }
 td[data-tone="critical"] { color: var(--critical); }
 table[data-stale="true"] td.num { opacity: 0.45; transition: opacity 0.3s var(--ease); }
+/* TLS certificate expiry (#48): whole days left, with a 6px square marker from 14 days down. */
+td.tls { width: 1%; color: var(--ink-3); }
+.tls-days { display: inline-flex; align-items: center; gap: 6px; font: 12px/1 var(--mono); color: var(--ink-2);
+  font-variant-numeric: tabular-nums; }
+.tls-days::before { content: ""; flex: none; width: 6px; height: 6px; background: transparent; }
+.tls-days[data-tone="warning"] { color: var(--warning); }
+.tls-days[data-tone="warning"]::before { background: var(--warning-solid); }
+.tls-days[data-tone="critical"] { color: var(--critical); }
+.tls-days[data-tone="critical"]::before { background: var(--critical-solid); }
 /* An empty table is its header row plus one full-width line of text: no placeholder box. */
 .empty { padding: 13px 16px; font: 12px/1.4 var(--mono); color: var(--ink-3); text-align: center; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
@@ -299,6 +308,11 @@ tr.detail > td { padding: 14px 16px 18px; background: var(--bg); box-shadow: ins
 .drawer .table-wrap { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
 .drawer table th { background: transparent; }
 .drawer td.error { max-width: 420px; overflow-wrap: anywhere; color: var(--ink-3); }
+.drawer-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 0; padding: 0 2px 11px; border-bottom: 1px solid var(--line);
+  font: 500 10.5px/1.4 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
+.drawer-head .dh-item + .dh-item::before { content: "·"; margin: 0 9px; }
+.drawer-head .dh-label { color: var(--ink-2); font-weight: 600; }
+.drawer-head .tls-days { font-size: 11px; letter-spacing: 0.04em; }
 .chart-card { padding: 12px 14px 10px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); }
 .chart-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 14px; }
 .chart-head h3 { margin: 0; font: 600 11px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; }
@@ -539,7 +553,7 @@ form.upload .form-error { grid-column: 1 / -1; }
     </header>
     <div class="table-wrap">
       <table id="monitors-table">
-        <thead><tr><th>Status</th><th>Monitor</th><th>Last 30 checks</th><th class="num" id="uptime-heading">Uptime 24h</th><th class="num" id="p50-heading">p50</th><th class="num" id="p95-heading">p95</th><th class="num" id="p99-heading">p99</th><th>Last check</th><th class="num">Actions</th></tr></thead>
+        <thead><tr><th>Status</th><th>Monitor</th><th>Last 30 checks</th><th class="num" id="uptime-heading">Uptime 24h</th><th class="num" id="p50-heading">p50</th><th class="num" id="p95-heading">p95</th><th class="num" id="p99-heading">p99</th><th class="num" id="tls-heading" title="Days until the TLS certificate expires">TLS</th><th>Last check</th><th class="num">Actions</th></tr></thead>
         <tbody id="monitors-body"></tbody>
       </table>
     </div>
@@ -650,7 +664,11 @@ form.upload .form-error { grid-column: 1 / -1; }
   const DEFAULT_WINDOW = "24h";
   const SEVERITY_ORDER = ["critical", "warning", "info", "none"];
   const SEVERITY_FILTERS = ["all", "critical", "warning", "info"];
-  const MONITOR_COLUMNS = 9;
+  const MONITOR_COLUMNS = 10;
+  // TLS certificate thresholds, as the worker applies them (ARCHITECTURE §7.3).
+  const DAY_MS = 86400000;
+  const TLS_WARNING_DAYS = 14;
+  const TLS_CRITICAL_DAYS = 7;
   const TOAST_MS = { ok: 4500, info: 5000, warn: 7000, error: 9000 };
   const MAX_TOASTS = 4;
   const SVG_NS = "http://www.w3.org/2000/svg";
@@ -835,6 +853,13 @@ form.upload .form-error { grid-column: 1 / -1; }
     if (!iso) return "–";
     const date = new Date(iso);
     return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
+  }
+
+  // An exact UTC timestamp, e.g. "2027-02-22 23:53:08 UTC" (no locale, no rounding to days).
+  function formatUtc(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return String(iso);
+    return `${date.toISOString().slice(0, 19).replace("T", " ")} UTC`;
   }
 
   function formatClock(iso) {
@@ -1342,6 +1367,61 @@ form.upload .form-error { grid-column: 1 / -1; }
     return uptime.uptime_pct >= 99 ? "warning" : "critical";
   }
 
+  function isHttps(monitor) {
+    try { return new URL(monitor.url).protocol === "https:"; } catch (parseError) { return false; }
+  }
+
+  // The TLS state of a monitor (§7.3): null when no certificate is known (an HTTP target, TLS
+  // verification off, or not inspected yet). Days and tone follow the worker's thresholds,
+  // counted from now, so the column stays current between probes.
+  function tlsStatus(monitor) {
+    if (!isHttps(monitor)) return null;
+    const expires = monitor.tls_expires_at ? Date.parse(monitor.tls_expires_at) : Number.NaN;
+    if (Number.isNaN(expires)) {
+      // Verification refused the certificate as expired without telling its date.
+      return monitor.tls_alert_level === "expired" ? { text: "exp", expired: true, tone: "critical", expiresAt: null } : null;
+    }
+    const remaining = expires - Date.now();
+    const days = Math.floor(remaining / DAY_MS);
+    const expired = remaining <= 0 || monitor.tls_alert_level === "expired";
+    let tone = "none";
+    if (expired || remaining <= TLS_CRITICAL_DAYS * DAY_MS) tone = "critical";
+    else if (remaining <= TLS_WARNING_DAYS * DAY_MS) tone = "warning";
+    // "64d", or "exp" once expired: the column stays narrow; the tooltip and drawer say it in full.
+    return { text: expired ? "exp" : `${days}d`, expired, tone, days, expiresAt: monitor.tls_expires_at };
+  }
+
+  function tlsCell(monitor) {
+    const tls = tlsStatus(monitor);
+    if (!tls) {
+      return el("td", { class: "num tls", title: "No TLS certificate known: HTTP target, TLS verification off, or not inspected yet", text: "—" });
+    }
+    let title = "TLS certificate rejected as expired";
+    if (tls.expiresAt) title = `TLS certificate ${tls.expired ? "expired" : "expires"} ${formatUtc(tls.expiresAt)}`;
+    return el("td", { class: "num tls", title }, el("span", { class: "tls-days", "data-tone": tls.tone, text: tls.text }));
+  }
+
+  // The Checks drawer's header line: the exact expiry date of the TLS certificate.
+  function tlsHeader(monitor) {
+    const tls = tlsStatus(monitor);
+    const items = [el("span", { class: "dh-item dh-label", text: "TLS certificate" })];
+    if (tls && tls.expiresAt) {
+      items.push(el("span", { class: "dh-item" },
+        el("span", { class: "tls-days", "data-tone": tls.tone, text: `${tls.expired ? "Expired" : "Expires"} ${formatUtc(tls.expiresAt)}` })));
+      if (!tls.expired) items.push(el("span", { class: "dh-item", text: tls.days === 1 ? "1 day left" : `${tls.days} days left` }));
+    } else if (tls) {
+      items.push(el("span", { class: "dh-item" }, el("span", { class: "tls-days", "data-tone": "critical", text: "Expired" })),
+        el("span", { class: "dh-item", text: "rejected by verification" }));
+    } else if (!isHttps(monitor)) {
+      items.push(el("span", { class: "dh-item", text: "Not applicable · HTTP target" }));
+    } else if (!monitor.verify_tls) {
+      items.push(el("span", { class: "dh-item", text: "Not inspected · TLS verification off" }));
+    } else {
+      items.push(el("span", { class: "dh-item", text: "Expiry not known yet · read on the next scheduled check" }));
+    }
+    return el("div", { class: "drawer-head", "data-tls": tls ? tls.tone : "unknown" }, ...items);
+  }
+
   function renderMonitors(monitors, uptimes) {
     hideTip();
     const counts = { up: 0, down: 0, paused: 0 };
@@ -1372,6 +1452,7 @@ form.upload .form-error { grid-column: 1 / -1; }
         el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p50) }),
         el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p95) }),
         el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p99) }),
+        tlsCell(monitor),
         timeCell(monitor.last_probe_at, true),
         el("td", { class: "actions" },
           actionButton("Check now", () => checkNow(monitor)),
@@ -1411,6 +1492,7 @@ form.upload .form-error { grid-column: 1 / -1; }
     const drawer = el("div", { class: "drawer", "data-enter": state.entering.has(monitor.id) });
     state.entering.delete(monitor.id);
     cell.append(drawer);
+    drawer.append(tlsHeader(monitor));
     if (!data) {
       drawer.append(el("span", { class: "skeleton", "aria-hidden": "true" }), el("div", { class: "drawer-note", text: "Loading recent checks…" }));
     } else if (data.error) {
