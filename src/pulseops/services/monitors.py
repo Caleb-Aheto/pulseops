@@ -1,8 +1,8 @@
 """Monitor configuration management: CRUD, pause and resume (ARCHITECTURE §10, §11).
 
 ``MonitorService`` writes **configuration columns only**. The runtime-state columns (``status``,
-the streak counters, ``last_probe_at``, ``last_status_change_at``) belong to the probe pipeline
-(invariant I7, §6.4).
+the streak counters, ``last_probe_at``, ``last_status_change_at``, ``tls_expires_at``,
+``tls_alert_level``) belong to the probe pipeline (invariant I7, §6.4).
 """
 
 import logging

@@ -5,8 +5,10 @@ Database fixtures use a new SQLite file under ``tmp_path`` per test. When
 instead and wipe its schema at the start of every test.
 """
 
+import asyncio
 import logging
 import os
+import ssl
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,6 +22,7 @@ from pulseops.core.config import Settings, get_settings
 from pulseops.db import models  # noqa: F401 - registers every table on Base.metadata
 from pulseops.db.base import Base
 from pulseops.db.engine import create_engine, create_session_factory
+from pulseops.probes import tls
 
 FROZEN_START = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
@@ -63,6 +66,25 @@ def _isolate_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+async def refuse_tls_connection(
+    host: str, port: int, *, ssl: ssl.SSLContext, server_hostname: str
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Stands in for the TLS inspector's connector: tests never touch the network (§16)."""
+    msg = f"no real network in tests: refused TLS connection to {host}:{port}"
+    raise ConnectionRefusedError(msg)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_tls_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every ``TlsInspector`` without an injected connector fail to connect.
+
+    Scheduled probes of ``https`` monitors inspect the certificate (§7.3); respx mocks only
+    httpx, so the inspector's own connector is refused here. A test that needs a certificate
+    patches ``pulseops.probes.tls.open_tls_connection`` or injects ``open_connection``.
+    """
+    monkeypatch.setattr(tls, "open_tls_connection", refuse_tls_connection)
 
 
 @pytest.fixture(autouse=True)

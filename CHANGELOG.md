@@ -7,6 +7,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **TLS certificate expiry tracking** (#48): every scheduled probe of an `https` monitor (with
+  TLS verification on) also reads the leaf certificate's expiry over a verified, SNI-enabled
+  handshake under the monitor's timeout, using only the standard library and the HTTP prober's
+  CA bundle. New `monitors.tls_expires_at` and `monitors.tls_alert_level` columns (`none`,
+  `warning` ≤ 14 days, `critical` ≤ 7 days, `expired`) appear in the API's monitor responses,
+  `pulseops monitor show` and `--json`. A `tls.expiry` webhook alert (with a `tls` payload
+  block: level, expiry, days left) fires once each time the level gets worse; a renewed
+  certificate resets it to `none` silently. `http://` monitors are skipped. A failed check logs
+  `tls.inspection_failed` and never changes the probe result, incidents or the stored expiry.
+  The dashboard gets a compact **TLS** column (`64d`, amber from 14 days, crimson from 7 days,
+  `exp`, `—`) and the exact UTC expiry at the top of the **Checks** drawer. No new dependency.
+  **Migration:** run `pulseops db upgrade` (revision `ec4f3bb1b9e7`); existing monitors start at
+  `none` with no known expiry.
+
 ### Changed
 
 - **Dashboard precision telemetry look** (#46): `GET /dashboard` drops pill shapes, glows and

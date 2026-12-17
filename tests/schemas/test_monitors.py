@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from pulseops.domain.enums import HttpMethod, MonitorStatus
+from pulseops.domain.enums import HttpMethod, MonitorStatus, TlsAlertLevel
 from pulseops.schemas.monitors import (
     MAX_URL_LENGTH,
     MonitorCreate,
@@ -361,9 +361,14 @@ def test_read_serialises_timestamps_as_utc_z():
             "consecutive_successes": 0,
             "last_probe_at": None,
             "last_status_change_at": None,
+            "tls_expires_at": moment,
+            "tls_alert_level": TlsAlertLevel.WARNING,
             "created_at": moment,
             "updated_at": moment,
         }
     )
 
     assert '"created_at":"2026-01-01T12:00:00Z"' in read.model_dump_json()
+    # #48: the certificate expiry uses the same UTC `Z` form, and the level its enum value.
+    assert '"tls_expires_at":"2026-01-01T12:00:00Z"' in read.model_dump_json()
+    assert '"tls_alert_level":"warning"' in read.model_dump_json()

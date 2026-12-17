@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -16,12 +16,13 @@ from pulseops.cli.main import app
 from pulseops.core.clock import utcnow
 from pulseops.core.config import get_settings
 from pulseops.db.engine import create_engine, create_session_factory
-from pulseops.db.models import Incident, ProbeRun
+from pulseops.db.models import Incident, Monitor, ProbeRun
 from pulseops.domain.enums import (
     HttpMethod,
     MonitorStatus,
     ProbeOutcome,
     ProbeTrigger,
+    TlsAlertLevel,
     UptimeWindow,
 )
 from pulseops.schemas.common import Page
@@ -662,3 +663,62 @@ def test_show_fits_the_longest_probe_result_in_80_columns(runner: CliRunner):
     assert re.search(r"[|│] connect_error\s", output)
     assert max(len(line) for line in output.splitlines()) <= 80
     assert "\u2026" not in output  # nothing truncated
+
+
+# --- show: TLS certificate (#48) ----------------------------------------------------------------
+
+
+def _set_tls(monitor: MonitorRead, expires_in: timedelta, level: TlsAlertLevel) -> datetime:
+    """Write the TLS state the probe pipeline would (§7.3) and return the expiry."""
+    expires_at = utcnow().replace(microsecond=0) + expires_in
+
+    async def _update() -> None:
+        engine = create_engine(get_settings())
+        try:
+            async with create_session_factory(engine)() as session, session.begin():
+                row = await session.get(Monitor, monitor.id)
+                assert row is not None
+                row.tls_expires_at = expires_at
+                row.tls_alert_level = level
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_update())
+    return expires_at
+
+
+def test_show_prints_the_tls_expiry_and_alert_level(runner: CliRunner):
+    monitor = _add(runner, "payments-api")
+    expires_at = _set_tls(monitor, timedelta(days=5), TlsAlertLevel.CRITICAL)
+
+    result = _invoke(runner, "show", "payments-api")
+
+    assert result.exit_code == 0, result.output
+    output = _plain(result.stdout)
+    stamp = expires_at.isoformat().replace("+00:00", "Z")
+    assert re.search(rf"TLS expires\s+[|\u2502]\s+{re.escape(stamp)}", output)
+    assert re.search(r"TLS alert level\s+[|\u2502]\s+critical", output)
+
+
+def test_show_without_a_known_certificate_prints_dashes(runner: CliRunner):
+    _add(runner, "payments-api")
+
+    output = _plain(_invoke(runner, "show", "payments-api").stdout)
+
+    assert re.search(r"TLS expires\s+[|\u2502]\s+-\s", output)
+    assert re.search(r"TLS alert level\s+[|\u2502]\s+none", output)
+
+
+def test_show_json_includes_the_tls_fields(runner: CliRunner):
+    monitor = _add(runner, "payments-api")
+    expires_at = _set_tls(monitor, timedelta(days=10), TlsAlertLevel.WARNING)
+
+    result = _invoke(runner, "show", "payments-api", "--json")
+
+    assert result.exit_code == 0, result.output
+    raw = json.loads(result.stdout)
+    assert raw["tls_expires_at"] == expires_at.isoformat().replace("+00:00", "Z")
+    assert raw["tls_alert_level"] == "warning"
+    detail = MonitorDetail.model_validate_json(result.stdout)
+    assert detail.tls_expires_at == expires_at
+    assert detail.tls_alert_level is TlsAlertLevel.WARNING

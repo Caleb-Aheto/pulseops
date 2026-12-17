@@ -49,7 +49,8 @@ PulseOps is a single self-hosted process group that probes endpoints, stores eve
 | **Log audit** | nginx `combined` or JSON Lines uploads → status/latency aggregates + rule findings (5xx rate, error bursts, slow p95, sensitive-path scans, noisy clients, auth failures). Streaming, memory-bounded, and raw lines are never stored. |
 | **Live log watcher** | `pulseops audit watch` or `PULSEOPS_WATCH_PATHS` in the worker tails log files by polling (no extra dependency; works on Linux, Windows and Docker bind mounts), survives rotation and truncation, never splits a line, and audits each batch of new lines into a normal report. |
 | **Web dashboard** | `GET /dashboard`: a self-contained status page (no extra dependency, no build step) with monitor, incident and audit panels, one-click probe, pause/resume, delete, each monitor's recent checks, acknowledge and log upload, and a 10 s auto-refresh. The page is open, but it reads and acts only through `/api/v1` with your bearer token, which it can remember on your device if you ask it to. |
-| **Webhook alerts** | Set `PULSEOPS_ALERT_WEBHOOK_URL` and the worker POSTs a JSON alert when an incident opens, reopens or resolves, and when a live-watched log batch has warning or critical findings. The payload renders as-is in Discord and Slack. Delivery runs in the background: a slow or failing webhook never delays or rolls back a probe. |
+| **TLS certificate expiry** | Every scheduled probe of an `https` monitor also reads the server certificate's expiry over a verified, SNI-enabled handshake (standard library only). The API, `monitor show` and the dashboard show the date; the webhook hears about it at 14 days, 7 days and expiry, once per step. A failed check is logged and never affects the probe. |
+| **Webhook alerts** | Set `PULSEOPS_ALERT_WEBHOOK_URL` and the worker POSTs a JSON alert when an incident opens, reopens or resolves, when a monitor's TLS certificate nears or passes expiry, and when a live-watched log batch has warning or critical findings. The payload renders as-is in Discord and Slack. Delivery runs in the background: a slow or failing webhook never delays or rolls back a probe. |
 | **Three entry points** | Typer CLI, FastAPI REST API (bearer auth, RFC 9457 `problem+json` errors), singleton APScheduler worker. All three call the same service layer in-process. |
 | **Portable persistence** | SQLAlchemy 2.x async over `aiosqlite` or `asyncpg`. Alembic migrations ship inside the package. |
 
@@ -188,7 +189,7 @@ curl -s -H "$AUTH" "$API/audit-reports?min_severity=warning"
 - **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**; the bar then collapses to a **Connected** status tag. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. Tick **Remember token on this device** to keep it in `localStorage` instead, so reloads, new tabs and browser restarts stay connected (leave it unticked on shared machines). **Disconnect** forgets it everywhere and clears the panels. Without a configured token the API is open and the page loads straight away.
 - **Time window.** `1h`, `24h` (default), `7d` or `30d`: the uptime and latency columns follow it. **Refresh** reloads now (its icon spins while loading).
 - **Summary cards.** Readiness (`/readyz`), monitors, up, down, paused, open incidents and the latest audit severity, in one flat strip.
-- **Monitors.** Status, URL, a 30-check heartbeat bar (hover a tick for its time, HTTP status and latency), uptime %, p50/p95/p99 latency over the chosen window and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (a response-time chart of the last 30 checks with p50/p95/p99, then the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **Add monitor** (a modal with Healthz, Web Page and REST API presets).
+- **Monitors.** Status, URL, a 30-check heartbeat bar (hover a tick for its time, HTTP status and latency), uptime %, p50/p95/p99 latency over the chosen window, **TLS** days left (`64d`; amber from 14 days, crimson from 7 days and `exp` once expired; `—` for HTTP or not yet known) and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (headed by the exact TLS certificate expiry in UTC, then a response-time chart of the last 30 checks with p50/p95/p99, then the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **Add monitor** (a modal with Healthz, Web Page and REST API presets).
 - **Incidents.** Open first, then the most recent, with status badges, a derived severity (critical while open and unacknowledged) and **Acknowledge**.
 - **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, severity filter pills, findings AUD001–AUD007 with colour-coded rule badges grouped by severity on demand, and a drag-and-drop upload zone for a one-off log check.
 - **Auto-refresh** every 10 s (**Auto 10s**), toggled per tab. Notices appear as toasts in the bottom-right corner.
@@ -212,8 +213,20 @@ uv run pulseops worker
 | `incident.reopened` | `critical` | it fails again within its reopen cooldown |
 | `incident.resolved` | `info` | it passes its recovery threshold |
 | `audit.findings` | `warning` / `critical` | a live-watched log batch (`PULSEOPS_WATCH_PATHS` or `pulseops audit watch`) has findings that severe |
+| `tls.expiry` | `warning` / `critical` | an `https` monitor's certificate gets worse: 14 days or less (`warning`), 7 days or less (`critical`), expired (`critical`). Once per step; a renewal resets it silently |
 
-Each alert carries `event`, `title`, `severity`, `summary`, `timestamp`, the `monitor` (id, name, URL) and the `incident` or `audit_report` it concerns, plus `content` and `text` fields that Discord and Slack display directly. Delivery is best effort: a 5 s deadline, no redirects followed and no retries. A failure is logged as `alert.failed` and never affects probes, incidents or audits. The URL is treated as a secret and never logged. Full contract: [ARCHITECTURE §8.6](ARCHITECTURE.md#86-outbound-alerts-servicesalertspy-v02).
+Each alert carries `event`, `title`, `severity`, `summary`, `timestamp`, the `monitor` (id, name, URL) and the `incident`, `audit_report` or `tls` state (`alert_level`, `expires_at`, `days_left`) it concerns, plus `content` and `text` fields that Discord and Slack display directly. Delivery is best effort: a 5 s deadline, no redirects followed and no retries. A failure is logged as `alert.failed` and never affects probes, incidents or audits. The URL is treated as a secret and never logged. Full contract: [ARCHITECTURE §8.6](ARCHITECTURE.md#86-outbound-alerts-servicesalertspy-v02).
+
+### TLS certificate expiry
+
+No setting needed: after `pulseops db upgrade` (#48 adds two columns to `monitors`), the worker checks the certificate of every `https` monitor with TLS verification on, on each scheduled probe, and keeps its expiry and an alert level (`none`, `warning` ≤ 14 days, `critical` ≤ 7 days, `expired`):
+
+```bash
+uv run pulseops monitor show payments-api            # TLS expires / TLS alert level rows  [#48]
+uv run pulseops monitor show payments-api --json | jq '{tls_expires_at, tls_alert_level}'
+```
+
+`http://` monitors and monitors with `--no-verify-tls` are not checked. A failed check (DNS, timeout, handshake) logs `tls.inspection_failed` and leaves both the probe result and the last known expiry untouched. Details: [ARCHITECTURE §7.3](ARCHITECTURE.md#73-tls-certificate-expiry-probestlspy-domaintls_policypy-v03).
 
 ## Docker Compose
 
@@ -295,12 +308,12 @@ pulseops/
 ├── .github/               CI (ruff, pytest on SQLite + PostgreSQL, Docker smoke test), image release, Dependabot, CODEOWNERS, issue forms
 ├── src/pulseops/          ← lands with #2–#13
 │   ├── core/              settings, error hierarchy, clock, logging
-│   ├── domain/            pure: enums, incident_policy state machine, stats
+│   ├── domain/            pure: enums, incident_policy state machine, tls_policy, stats
 │   ├── db/                models, async engine, SQLite pragmas, Alembic migrations
 │   ├── repositories/      monitors, probe_runs, incidents, audit_reports
 │   ├── schemas/           Pydantic v2 I/O models shared by API and CLI --json
 │   ├── services/          monitors, probing, incidents, uptime, audits, log_watch, retention
-│   ├── probes/            HttpProber, ProbeSpec / ProbeResult
+│   ├── probes/            HttpProber, TlsInspector, ProbeSpec / ProbeResult
 │   ├── audit/             parsers (jsonl, nginx) → aggregator → rules AUD001–AUD007
 │   ├── worker/            scheduler, reconciler, runner (SIGINT/SIGTERM shutdown)
 │   ├── api/               app factory, deps, problem+json handlers, routers
@@ -309,7 +322,7 @@ pulseops/
 ├── Dockerfile             multi-stage uv builder → slim non-root runtime
 ├── compose.yaml           postgres + api + worker
 ├── ARCHITECTURE.md        design, data model, API contract, decision log
-├── BACKLOG.md             sequenced issues #2–#14 (v0.1.0) and #36–#40 (v0.2.0)
+├── BACKLOG.md             sequenced issues #2–#14 (v0.1.0), #36–#46 (v0.2.x) and #48 (v0.3.0)
 ├── CLAUDE.md              workflow and coding rules (agents and humans)
 ├── CONTRIBUTING.md · SECURITY.md · LICENSE
 ├── pyproject.toml         deps, scripts, ruff, pytest, coverage, alembic
@@ -348,9 +361,12 @@ pulseops/
 - [x] #38: Built-in visual web dashboard for monitors, incidents and live log audits
 - [x] #40: Outbound webhook alerts and dashboard monitor actions → **v0.2.0**
 
+**v0.3.0**
+- [x] #48: TLS certificate expiry tracking and warning alerts
+
 **Post-0.1 (icebox)**
 - [ ] Email notifications, multiple alert targets, per-monitor routing and alert cooldowns
-- [ ] TCP / DNS / TLS-expiry probes, custom headers and bodies
+- [ ] TCP / DNS probes, custom headers and bodies
 - [ ] Prometheus `/metrics` endpoint
 - [ ] Charts and long-range probe history in the web dashboard
 

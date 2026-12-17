@@ -757,12 +757,59 @@ email, signed payloads, alerts for uploaded audits, monitor editing from the das
 
 ---
 
+## v0.3.0
+
+### #48: TLS certificate expiry tracking and warning alerts
+
+**Labels:** `enhancement` `area:probes` `area:incidents` `area:db` `area:api`
+**Depends on:** #40, #46
+**Branch:** `feat/48-tls-expiry`
+**Refs:** ARCHITECTURE §1, §2, §3, §5, §6.3, §6.4, §7.3, §8.6, §9.3, §10.1, §10.2, §11, §14, §15,
+§16, ADR-12.
+
+**Scope**
+- No new dependency: stdlib `ssl`, `socket` and `asyncio` for the handshake (the CA bundle is
+  httpx's, as for the HTTP prober), so the image stays well under 300 MB.
+- `probes/tls.py`: `TlsInspector` reads the leaf certificate's `notAfter` over an SNI handshake
+  with `CERT_REQUIRED` and hostname checking under the monitor's timeout, concurrently with each
+  **scheduled** probe of an `https` monitor with `verify_tls=true`. `http` targets are skipped
+  and cleared. Failures are non-fatal (`tls.inspection_failed`, state unchanged).
+- `domain/tls_policy.py`: `> 14 d` → `none`, `≤ 14 d` → `warning`, `≤ 7 d` → `critical`,
+  `≤ 0` → `expired`; alert only on a move to a worse level; a renewal resets silently.
+- Alembic revision `ec4f3bb1b9e7`: nullable `monitors.tls_expires_at`, `monitors.tls_alert_level`
+  (`none | warning | critical | expired`, default `none`, CHECK `ck_monitors_tls_alert_level`).
+- `MonitorRead` (API) and `pulseops monitor show` (table and `--json`) expose both fields; a
+  `tls.expiry` webhook alert with a `tls` payload block, sent after the commit.
+- Dashboard: a compact `TLS` column (`64d`, amber ≤ 14 d, crimson ≤ 7 d / `exp`, `—` for HTTP or
+  unknown) and the exact UTC expiry in the **Checks** drawer header.
+
+**Out of scope:** `verify_tls=false` monitors, intermediate certificates, OCSP/CRL, configurable
+thresholds, inspecting less often than every scheduled probe.
+
+**Acceptance criteria**
+- [ ] No new runtime or dev dependency.
+- [ ] `notAfter` parsed to aware UTC; SNI, `CERT_REQUIRED` and hostname checking; bounded deadline.
+- [ ] `http://` targets never inspected and cleared.
+- [ ] Inspection errors log a warning and leave the probe run, status, streaks, incidents and
+      stored TLS state unchanged.
+- [ ] Migration with a working downgrade; round trip and `alembic check` pass.
+- [ ] API and `monitor show` (table and `--json`) include `tls_expires_at` and `tls_alert_level`.
+- [ ] Thresholds as above; alerts only on escalation, after the commit; no repeat at the same
+      level; renewal resets to `none` without an alert; manual probes never touch TLS state.
+- [ ] Dashboard TLS column and drawer expiry; the table fits at 1366 and 1440 px; CSP/XSS rules
+      unchanged.
+- [ ] ARCHITECTURE, README, BACKLOG and CHANGELOG updated.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
 - Notifications beyond the #40 webhook: email, several targets, per-monitor routing and alert
   cooldowns, retries with a delivery log, signed (HMAC) payloads.
 - Prometheus `/metrics` (probe latency histogram, incident gauges) and OpenTelemetry traces.
-- Custom request headers and bodies (with secret masking), TCP/DNS/TLS-certificate-expiry probes.
+- Custom request headers and bodies (with secret masking), TCP/DNS probes.
+- TLS follow-ups to #48: expiry for `verify_tls=false` monitors, intermediate-certificate expiry,
+  configurable thresholds, and inspecting less often than every scheduled probe.
 - A Postgres advisory-lock leader election so several worker replicas can run safely.
 - A `pulseops status` live dashboard (`rich.live`) and `DELETE /api/v1/audit-reports/{id}`.
 - Configurable audit rule thresholds per monitor, and additional formats (Apache, Caddy JSON).

@@ -82,6 +82,8 @@ def print_monitor(monitor: MonitorRead) -> None:
         ("Consecutive successes", str(monitor.consecutive_successes)),
         ("Last probe", _timestamp(monitor.last_probe_at)),
         ("Last status change", _timestamp(monitor.last_status_change_at)),
+        ("TLS expires", _timestamp(monitor.tls_expires_at)),
+        ("TLS alert level", monitor.tls_alert_level.value),
         ("Created", _timestamp(monitor.created_at)),
         ("Updated", _timestamp(monitor.updated_at)),
     ]

@@ -9,6 +9,8 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
+from typing import Self
 
 import httpx
 import pytest
@@ -27,9 +29,15 @@ from pulseops.domain.enums import (
     ProbeOutcome,
     ProbeTrigger,
     Severity,
+    TlsAlertLevel,
 )
+from pulseops.domain.tls_policy import NOT_APPLICABLE, TlsObservation
+from pulseops.probes import tls
 from pulseops.probes.http import HttpProber, ProbeHttpClients
-from pulseops.schemas.monitors import MonitorCreate, MonitorRead
+from pulseops.probes.result import ProbeSpec
+from pulseops.probes.tls import TlsInspector
+from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
+from pulseops.schemas.probes import ProbeRunRead
 from pulseops.services.alerts import Alert, WebhookNotifier
 from pulseops.services.incidents import IncidentService
 from pulseops.services.monitors import MonitorService
@@ -744,3 +752,356 @@ async def test_hanging_webhook_does_not_delay_the_scheduled_probe(
         await notifier.aclose(grace_seconds=0)
 
     assert notifier.pending == 0
+
+
+# --- TLS certificate expiry (#48, §7.3) ----------------------------------------------------
+
+
+class ScriptedInspector:
+    """A ``CertificateInspector`` that answers each inspection from a script, in order."""
+
+    def __init__(self, *observations: TlsObservation | None) -> None:
+        self.observations = list(observations)
+        self.specs: list[ProbeSpec] = []
+
+    async def inspect(self, spec: ProbeSpec) -> TlsObservation | None:
+        self.specs.append(spec)
+        return self.observations.pop(0)
+
+
+def expiring_in(clock: FrozenClock, delta: timedelta) -> TlsObservation:
+    """An inspection that read a certificate expiring ``delta`` after the probe time."""
+    # Each scheduled probe below advances the clock by one interval first.
+    return TlsObservation(
+        applicable=True, expires_at=clock.now() + timedelta(seconds=INTERVAL) + delta
+    )
+
+
+def tls_service(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    clock: FrozenClock,
+    settings: Settings,
+    inspector: ScriptedInspector | TlsInspector,
+    notifier: RecordingNotifier | ExplodingNotifier | None = None,
+) -> ProbeService:
+    return ProbeService(
+        session_factory, prober, clock, settings, notifier=notifier, tls_inspector=inspector
+    )
+
+
+def _tls_alerts(notifier: RecordingNotifier) -> list[Alert]:
+    return [alert for alert in notifier.alerts if alert.event is AlertEvent.TLS_EXPIRY]
+
+
+async def test_a_scheduled_probe_stores_the_certificate_expiry(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    monitor: MonitorRead,
+    notifier: RecordingNotifier,
+):
+    observation = expiring_in(frozen_clock, timedelta(days=64))
+    inspector = ScriptedInspector(observation)
+    service = tls_service(session_factory, prober, frozen_clock, settings, inspector, notifier)
+
+    await _scheduled(service, route, frozen_clock, monitor.id, 200)
+
+    stored = (await _snapshot(session_factory, monitor.id)).monitor
+    assert stored.tls_expires_at == observation.expires_at
+    assert stored.tls_alert_level is TlsAlertLevel.NONE
+    assert notifier.alerts == []
+    # The inspector sees the same spec as the HTTP prober.
+    [inspected] = inspector.specs
+    assert inspected.url == URL
+    assert inspected.timeout_seconds == monitor.timeout_seconds
+
+
+async def test_tls_alerts_fire_once_per_worse_level_and_renewal_resets_silently(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    monitor: MonitorRead,
+    notifier: RecordingNotifier,
+):
+    days = timedelta(days=1)
+    script = [
+        (64 * days, TlsAlertLevel.NONE, False),
+        (12 * days, TlsAlertLevel.WARNING, True),
+        (11 * days, TlsAlertLevel.WARNING, False),  # same level: deduplicated
+        (5 * days, TlsAlertLevel.CRITICAL, True),
+        (4 * days, TlsAlertLevel.CRITICAL, False),
+        (90 * days, TlsAlertLevel.NONE, False),  # renewed: reset without an alert
+        (13 * days, TlsAlertLevel.WARNING, True),  # the next approach alerts again
+        (-days, TlsAlertLevel.EXPIRED, True),
+        (-2 * days, TlsAlertLevel.EXPIRED, False),
+    ]
+    inspector = ScriptedInspector()
+    service = tls_service(session_factory, prober, frozen_clock, settings, inspector, notifier)
+
+    for delta, level, alerts in script:
+        inspector.observations.append(expiring_in(frozen_clock, delta))
+        before = len(_tls_alerts(notifier))
+        await _scheduled(service, route, frozen_clock, monitor.id, 200)
+
+        stored = (await _snapshot(session_factory, monitor.id)).monitor
+        assert stored.tls_alert_level is level, delta
+        assert len(_tls_alerts(notifier)) - before == (1 if alerts else 0), delta
+
+    sent = _tls_alerts(notifier)
+    assert [alert.tls.alert_level for alert in sent if alert.tls] == [
+        TlsAlertLevel.WARNING,
+        TlsAlertLevel.CRITICAL,
+        TlsAlertLevel.WARNING,
+        TlsAlertLevel.EXPIRED,
+    ]
+    assert [alert.severity for alert in sent] == [
+        Severity.WARNING,
+        Severity.CRITICAL,
+        Severity.WARNING,
+        Severity.CRITICAL,
+    ]
+    assert all(alert.monitor is not None and alert.monitor.id == monitor.id for alert in sent)
+
+
+async def test_a_tls_level_change_is_logged_after_the_probe(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    monitor: MonitorRead,
+    caplog: pytest.LogCaptureFixture,
+):
+    observation = expiring_in(frozen_clock, timedelta(days=6))
+    service = tls_service(
+        session_factory, prober, frozen_clock, settings, ScriptedInspector(observation)
+    )
+
+    with caplog.at_level(logging.INFO, logger="pulseops.services"):
+        await _scheduled(service, route, frozen_clock, monitor.id, 200)
+
+    assert _events(caplog) == ["probe.completed", "tls.level_changed"]
+    assert caplog.records[-1].pulseops_fields == {
+        "monitor_id": str(monitor.id),
+        "previous_level": "none",
+        "alert_level": "critical",
+        "expires_at": observation.expires_at.isoformat() if observation.expires_at else None,
+    }
+
+
+async def test_a_failed_inspection_changes_neither_the_probe_nor_the_tls_state(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    notifier: RecordingNotifier,
+):
+    monitor = await _create_monitor(session_factory, frozen_clock, failure_threshold=1)
+    warning = expiring_in(frozen_clock, timedelta(days=10))
+    inspector = ScriptedInspector(warning, None, None)
+    service = tls_service(session_factory, prober, frozen_clock, settings, inspector, notifier)
+    await _scheduled(service, route, frozen_clock, monitor.id, 200)
+    assert len(_tls_alerts(notifier)) == 1
+
+    # A healthy probe, then a failing one, both while the inspection fails.
+    await _scheduled(service, route, frozen_clock, monitor.id, 200)
+    after_success = await _snapshot(session_factory, monitor.id)
+    await _scheduled(service, route, frozen_clock, monitor.id, 503)
+    after_failure = await _snapshot(session_factory, monitor.id)
+
+    for snapshot in (after_success, after_failure):
+        assert snapshot.monitor.tls_expires_at == warning.expires_at
+        assert snapshot.monitor.tls_alert_level is TlsAlertLevel.WARNING
+        _assert_invariants(snapshot)
+    assert after_success.monitor.status is MonitorStatus.UP
+    assert [run.outcome for run in after_failure.runs] == [
+        ProbeOutcome.SUCCESS,
+        ProbeOutcome.SUCCESS,
+        ProbeOutcome.FAILURE,
+    ]
+    # The HTTP failure still opens its incident and alerts as usual.
+    assert after_failure.monitor.status is MonitorStatus.DOWN
+    assert [alert.event for alert in notifier.alerts] == [
+        AlertEvent.TLS_EXPIRY,
+        AlertEvent.INCIDENT_OPENED,
+    ]
+
+
+async def test_an_http_monitor_is_never_inspected_and_its_tls_state_is_cleared(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    router: respx.MockRouter,
+    monitor: MonitorRead,
+    notifier: RecordingNotifier,
+):
+    calls: list[str] = []
+
+    async def connect(
+        host: str, port: int, *, ssl: object, server_hostname: str
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        calls.append(host)
+        msg = "an http target must never be inspected"
+        raise AssertionError(msg)
+
+    http_url = "http://payments.example.test/health"
+    router.get(URL).mock(return_value=httpx.Response(200))
+    router.get(http_url).mock(return_value=httpx.Response(200))
+    scripted = ScriptedInspector(expiring_in(frozen_clock, timedelta(days=3)))
+    first = tls_service(session_factory, prober, frozen_clock, settings, scripted, notifier)
+    frozen_clock.advance(INTERVAL)
+    await first.run_scheduled(monitor.id)
+    assert (await _snapshot(session_factory, monitor.id)).monitor.tls_alert_level is (
+        TlsAlertLevel.CRITICAL
+    )
+    await MonitorService(session_factory, frozen_clock).update(
+        monitor.id, MonitorUpdate(url=http_url)
+    )
+    inspector = TlsInspector(max_concurrent=1, open_connection=connect)
+    service = tls_service(session_factory, prober, frozen_clock, settings, inspector, notifier)
+
+    frozen_clock.advance(INTERVAL)
+    await service.run_scheduled(monitor.id)
+
+    stored = (await _snapshot(session_factory, monitor.id)).monitor
+    assert calls == []
+    assert stored.tls_expires_at is None
+    assert stored.tls_alert_level is TlsAlertLevel.NONE
+    assert stored.status is MonitorStatus.UP
+    assert len(_tls_alerts(notifier)) == 1  # only the earlier critical one
+
+
+async def test_a_monitor_without_tls_verification_is_cleared(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    monitor: MonitorRead,
+):
+    inspector = ScriptedInspector(expiring_in(frozen_clock, timedelta(days=30)), NOT_APPLICABLE)
+    service = tls_service(session_factory, prober, frozen_clock, settings, inspector)
+    await _scheduled(service, route, frozen_clock, monitor.id, 200)
+
+    await _scheduled(service, route, frozen_clock, monitor.id, 200)
+
+    stored = (await _snapshot(session_factory, monitor.id)).monitor
+    assert (stored.tls_expires_at, stored.tls_alert_level) == (None, TlsAlertLevel.NONE)
+
+
+async def test_manual_probes_never_inspect_or_touch_the_tls_state(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    monitor: MonitorRead,
+    notifier: RecordingNotifier,
+):
+    inspector = ScriptedInspector(expiring_in(frozen_clock, timedelta(days=2)))
+    service = tls_service(session_factory, prober, frozen_clock, settings, inspector, notifier)
+
+    await service.run_manual(monitor.id)
+
+    stored = (await _snapshot(session_factory, monitor.id)).monitor
+    assert inspector.specs == []
+    assert (stored.tls_expires_at, stored.tls_alert_level) == (None, TlsAlertLevel.NONE)
+    assert notifier.alerts == []
+
+
+async def test_the_tls_alert_is_handed_over_only_after_the_commit(
+    session_factory: SessionFactory,
+    prober: HttpProber,
+    frozen_clock: FrozenClock,
+    settings: Settings,
+    route: respx.Route,
+    monitor: MonitorRead,
+):
+    inspector = ScriptedInspector(expiring_in(frozen_clock, timedelta(days=1)))
+    service = tls_service(
+        session_factory, prober, frozen_clock, settings, inspector, ExplodingNotifier()
+    )
+
+    with pytest.raises(RuntimeError, match="notifier failure"):
+        await _scheduled(service, route, frozen_clock, monitor.id, 200)
+
+    # The notifier ran after the commit: the run and the new level are kept.
+    snapshot = await _snapshot(session_factory, monitor.id)
+    assert len(snapshot.runs) == 1
+    assert snapshot.monitor.tls_alert_level is TlsAlertLevel.CRITICAL
+
+
+async def test_open_probe_service_inspects_https_targets_of_scheduled_probes(
+    session_factory: SessionFactory,
+    settings: Settings,
+    frozen_clock: FrozenClock,
+    route: respx.Route,
+    monitor: MonitorRead,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    hosts: list[str] = []
+
+    class Writer:
+        def get_extra_info(self, name: str) -> Self:
+            return self
+
+        def getpeercert(self) -> dict[str, object]:
+            return {"notAfter": "Feb 19 12:00:00 2026 GMT"}
+
+        def close(self) -> None:
+            hosts.append("closed")
+
+    async def connect(
+        host: str, port: int, *, ssl: object, server_hostname: str
+    ) -> tuple[None, Writer]:
+        hosts.append(server_hostname)
+        return None, Writer()
+
+    monkeypatch.setattr(tls, "open_tls_connection", connect)
+
+    async with open_probe_service(session_factory, settings, frozen_clock) as service:
+        await _scheduled(service, route, frozen_clock, monitor.id, 200)
+
+    stored = (await _snapshot(session_factory, monitor.id)).monitor
+    assert hosts == ["payments.example.test", "closed"]
+    assert stored.tls_expires_at is not None
+    assert stored.tls_expires_at.isoformat() == "2026-02-19T12:00:00+00:00"
+    assert stored.tls_alert_level is TlsAlertLevel.NONE  # 49 days after FROZEN_START
+
+
+async def test_open_probe_service_survives_an_unreachable_tls_endpoint(
+    session_factory: SessionFactory,
+    settings: Settings,
+    frozen_clock: FrozenClock,
+    route: respx.Route,
+    monitor: MonitorRead,
+    caplog: pytest.LogCaptureFixture,
+):
+    # The autouse `_no_real_tls_connections` fixture refuses the inspector's connection.
+    with caplog.at_level(logging.WARNING, logger="pulseops.probes.tls"):
+        async with open_probe_service(session_factory, settings, frozen_clock) as service:
+            run = await _scheduled_run(service, route, frozen_clock, monitor.id)
+
+    snapshot = await _snapshot(session_factory, monitor.id)
+    assert run.outcome is ProbeOutcome.SUCCESS
+    assert snapshot.monitor.status is MonitorStatus.UP
+    assert (snapshot.monitor.tls_expires_at, snapshot.monitor.tls_alert_level) == (
+        None,
+        TlsAlertLevel.NONE,
+    )
+    assert _events(caplog) == ["tls.inspection_failed"]
+
+
+async def _scheduled_run(
+    service: ProbeService, route: respx.Route, clock: FrozenClock, monitor_id: uuid.UUID
+) -> ProbeRunRead:
+    route.mock(return_value=httpx.Response(200))
+    clock.advance(INTERVAL)
+    return await service.run_scheduled(monitor_id)

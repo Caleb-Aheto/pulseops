@@ -13,8 +13,14 @@ move streaks, status or incidents. They are rate limited per monitor (§8.4).
 When a scheduled probe opens, reopens or resolves an incident, the alert is built inside the
 transaction but handed to the ``AlertNotifier`` only after the commit (§8.6): a webhook can
 neither see uncommitted state nor delay or roll back the transaction.
+
+A scheduled probe of an ``https`` monitor also inspects its TLS certificate, concurrently with
+the HTTP request (§7.3). The new expiry and alert level are written in the same transaction;
+a ``tls.expiry`` alert follows the commit only when the level got worse. A failed inspection
+changes nothing, and manual probes never inspect (ADR-5).
 """
 
+import asyncio
 import logging
 import math
 import uuid
@@ -29,10 +35,13 @@ from pulseops.core.config import Settings
 from pulseops.core.errors import NotFoundError, RateLimitedError
 from pulseops.core.logging import log_event
 from pulseops.db.models import Monitor, ProbeRun
-from pulseops.domain.enums import MonitorStatus, ProbeTrigger
+from pulseops.domain import tls_policy
+from pulseops.domain.enums import MonitorStatus, ProbeTrigger, TlsAlertLevel
 from pulseops.domain.incident_policy import Decision, evaluate
+from pulseops.domain.tls_policy import TlsDecision, TlsObservation
 from pulseops.probes.http import HttpProber, ProbeHttpClients
 from pulseops.probes.result import ProbeResult, ProbeSpec
+from pulseops.probes.tls import CertificateInspector, TlsInspector
 from pulseops.repositories.incidents import IncidentRepository
 from pulseops.repositories.monitors import MonitorRepository
 from pulseops.repositories.probe_runs import ProbeRunRepository
@@ -46,6 +55,7 @@ from pulseops.services.alerts import (
     AlertNotifier,
     NullNotifier,
     incident_alert,
+    tls_alert,
 )
 from pulseops.services.incidents import AppliedDecision, IncidentService, log_applied
 from pulseops.services.unit_of_work import unit_of_work
@@ -120,6 +130,35 @@ async def _incident_alert(
     )
 
 
+def _write_tls_state(
+    monitor: Monitor, observation: TlsObservation | None, now: datetime
+) -> TlsDecision | None:
+    """Apply one TLS inspection to the monitor (§7.3); ``None`` leaves the state unchanged."""
+    if observation is None:
+        return None
+    decision = tls_policy.evaluate(
+        monitor.tls_alert_level, monitor.tls_expires_at, observation, now
+    )
+    monitor.tls_expires_at = decision.expires_at
+    monitor.tls_alert_level = decision.level
+    return decision
+
+
+def _log_tls_change(
+    monitor_id: uuid.UUID, previous: TlsAlertLevel, decision: TlsDecision | None
+) -> None:
+    if decision is None or decision.level is previous:
+        return
+    log_event(
+        logger,
+        "tls.level_changed",
+        monitor_id=str(monitor_id),
+        previous_level=previous.value,
+        alert_level=decision.level.value,
+        expires_at=decision.expires_at.isoformat() if decision.expires_at else None,
+    )
+
+
 def _log_completed(run: ProbeRunRead) -> None:
     log_event(
         logger,
@@ -144,6 +183,7 @@ class ProbeService:
         settings: Settings,
         *,
         notifier: AlertNotifier | None = None,
+        tls_inspector: CertificateInspector | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._prober = prober
@@ -151,14 +191,19 @@ class ProbeService:
         self._settings = settings
         self._incidents = IncidentService(session_factory, clock)
         self._notifier: AlertNotifier = notifier if notifier is not None else NullNotifier()
+        # None: no TLS inspection at all, and the stored TLS state is never touched.
+        self._tls_inspector = tls_inspector
 
     async def run_scheduled(self, monitor_id: uuid.UUID) -> ProbeRunRead:
-        """Probe the monitor and apply the outcome to its streaks, status and incidents (§8)."""
+        """Probe the monitor and apply the outcome to its streaks, status and incidents (§8).
+
+        An ``https`` monitor's TLS certificate is inspected at the same time (§7.3).
+        """
         async with unit_of_work(self._session_factory) as session:
             spec = probe_spec(
                 _require(await MonitorRepository(session).get(monitor_id), monitor_id)
             )
-        result = await self._prober.probe(spec)
+        result, observation = await self._probe_and_inspect(spec)
 
         async with unit_of_work(self._session_factory) as session:
             monitor = _require(
@@ -178,14 +223,41 @@ class ProbeService:
                 now=now,
             )
             _write_runtime_state(monitor, applied.decision, now)
+            previous_tls_level = monitor.tls_alert_level
+            tls_decision = _write_tls_state(monitor, observation, now)
             read = ProbeRunRead.model_validate(run)
-            alert = await _incident_alert(session, monitor, applied, now)
+            alerts = [await _incident_alert(session, monitor, applied, now)]
+            if tls_decision is not None and tls_decision.alert:
+                alerts.append(
+                    tls_alert(
+                        AlertMonitor(monitor.id, monitor.name, monitor.url),
+                        tls_decision.level,
+                        tls_decision.expires_at,
+                        now,
+                    )
+                )
         # Committed: only now may the outside world hear about it (§8.6).
         _log_completed(read)
         log_applied(applied, monitor_id)
-        if alert is not None:
-            self._notifier.notify(alert)
+        _log_tls_change(monitor_id, previous_tls_level, tls_decision)
+        for alert in alerts:
+            if alert is not None:
+                self._notifier.notify(alert)
         return read
+
+    async def _probe_and_inspect(
+        self, spec: ProbeSpec
+    ) -> tuple[ProbeResult, TlsObservation | None]:
+        """Run the HTTP probe and, when configured, the TLS inspection concurrently.
+
+        Neither raises (except ``CancelledError``), so one can never cost the other its result.
+        """
+        if self._tls_inspector is None:
+            return await self._prober.probe(spec), None
+        result, observation = await asyncio.gather(
+            self._prober.probe(spec), self._tls_inspector.inspect(spec)
+        )
+        return result, observation
 
     async def run_manual(self, monitor_id: uuid.UUID, *, force: bool = False) -> ProbeRunRead:
         """Probe the monitor and persist the run with ``trigger=manual``; no state effects.
@@ -257,7 +329,8 @@ async def open_probe_service(
     """Yield a ``ProbeService`` backed by the shared probe HTTP clients; close them afterwards.
 
     The CLI and the worker build the service here because they may not import ``probes``
-    (§4). ``notifier`` receives the incident alerts of scheduled probes (§8.6).
+    (§4). ``notifier`` receives the incident and TLS expiry alerts of scheduled probes (§8.6),
+    whose ``https`` targets get a TLS certificate inspection (§7.3).
     """
     async with ProbeHttpClients(settings) as clients:
         prober = HttpProber(
@@ -266,4 +339,7 @@ async def open_probe_service(
             settings=settings,
             clock=clock,
         )
-        yield ProbeService(session_factory, prober, clock, settings, notifier=notifier)
+        inspector = TlsInspector(max_concurrent=settings.max_concurrent_probes)
+        yield ProbeService(
+            session_factory, prober, clock, settings, notifier=notifier, tls_inspector=inspector
+        )

@@ -1,4 +1,4 @@
-"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, #38, #40, #44, #46).
+"""Tests for the web dashboard shell, ``GET /dashboard`` (ARCHITECTURE §10 row 19, §15, #38-#48).
 
 The page is static HTML with an inline script; these tests check what the server controls:
 the route, its auth stance, its security headers and nonce, and the safety and API contract
@@ -23,7 +23,8 @@ from pulseops.api.routers import dashboard
 from pulseops.audit import rules
 from pulseops.core.config import Settings
 from pulseops.domain.enums import Severity, UptimeWindow
-from pulseops.schemas.monitors import MonitorCreate
+from pulseops.domain.tls_policy import CRITICAL_WITHIN, WARNING_WITHIN
+from pulseops.schemas.monitors import MonitorCreate, MonitorRead
 
 HTTP_METHODS: Final = frozenset({"get", "put", "post", "patch", "delete", "head", "options"})
 # One `api("METHOD", "path/template", ...)` call site in the dashboard script.
@@ -65,6 +66,8 @@ REQUIRED_IDS: Final = (
     "tooltip",
     # #46: header theme switch.
     "theme-toggle",
+    # #48: TLS certificate expiry column.
+    "tls-heading",
 )
 
 
@@ -481,7 +484,8 @@ def test_the_monitors_table_shows_p50_p95_and_p99(page: PageInspector):
     assert {"p50-heading", "p95-heading", "p99-heading"} <= headings
     for percentile in ("p50", "p95", "p99"):
         assert f"millis(latency && latency.{percentile})" in page.script
-    assert "const MONITOR_COLUMNS = 9;" in page.script
+    # Ten columns since #48 added TLS between p99 and Last check.
+    assert "const MONITOR_COLUMNS = 10;" in page.script
 
 
 def test_the_token_bar_collapses_to_a_connected_pill_once_a_token_is_saved(page: PageInspector):
@@ -766,3 +770,98 @@ def test_empty_tables_show_one_full_width_line_without_a_placeholder_box(page: P
     for table in ("monitors", "incidents", "audits"):
         rendered = dashboard.render_dashboard("n")
         assert rendered.index(f'id="{table}-table"') < rendered.index(f'id="{table}-empty"')
+
+
+# --- #48: TLS certificate expiry --------------------------------------------------------------
+
+
+def test_the_tls_column_sits_between_p99_and_last_check():
+    rendered = dashboard.render_dashboard("n")
+    head = rendered.split('<table id="monitors-table">', 1)[1].split("</thead>", 1)[0]
+    headings = re.findall(r"<th[^>]*>([^<]+)</th>", head)
+
+    assert headings == [
+        "Status",
+        "Monitor",
+        "Last 30 checks",
+        "Uptime 24h",
+        "p50",
+        "p95",
+        "p99",
+        "TLS",
+        "Last check",
+        "Actions",
+    ]
+    assert len(headings) == 10  # MONITOR_COLUMNS
+    assert '<th class="num" id="tls-heading"' in head
+
+
+def test_the_tls_cell_reads_only_monitor_read_fields(page: PageInspector):
+    script = page.script
+    fields = set(re.findall(r"monitor\.(tls_\w+)", script))
+
+    assert fields == {"tls_expires_at", "tls_alert_level"}
+    assert fields <= set(MonitorRead.model_fields)
+    # One cell per row, right after p99.
+    row = script.split("function renderMonitors(monitors, uptimes) {", 1)[1]
+    assert (
+        row.index("latency.p99")
+        < row.index("tlsCell(monitor),")
+        < row.index("timeCell(monitor.last_probe_at, true)")
+    )
+
+
+def test_the_tls_cell_uses_the_worker_thresholds_and_compact_labels(page: PageInspector):
+    script = page.script
+    status = script.split("function tlsStatus(monitor) {", 1)[1].split("\n  }\n", 1)[0]
+
+    # The same thresholds as the worker's policy (§7.3).
+    assert f"const TLS_WARNING_DAYS = {WARNING_WITHIN.days};" in script
+    assert f"const TLS_CRITICAL_DAYS = {CRITICAL_WITHIN.days};" in script
+    assert "const DAY_MS = 86400000;" in script
+    # Whole days, rounded down: "64d"; "exp" once expired; amber from 14 days, crimson from 7.
+    assert "const days = Math.floor(remaining / DAY_MS);" in status
+    assert 'const expired = remaining <= 0 || monitor.tls_alert_level === "expired";' in status
+    assert 'if (expired || remaining <= TLS_CRITICAL_DAYS * DAY_MS) tone = "critical";' in status
+    assert 'else if (remaining <= TLS_WARNING_DAYS * DAY_MS) tone = "warning";' in status
+    assert 'text: expired ? "exp" : `${days}d`' in status
+    # HTTP targets and unknown certificates show an em dash.
+    assert "if (!isHttps(monitor)) return null;" in status
+    cell = script.split("function tlsCell(monitor) {", 1)[1].split("\n  }\n", 1)[0]
+    assert 'text: "—"' in cell
+    assert 'el("span", { class: "tls-days", "data-tone": tls.tone, text: tls.text })' in cell
+
+
+def test_the_tls_marker_is_a_static_six_pixel_square_in_telemetry_colours():
+    css = stylesheet()
+    marker = css.split(".tls-days::before {", 1)[1].split("}", 1)[0]
+
+    assert "width: 6px; height: 6px;" in marker
+    assert "border-radius" not in marker
+    assert '.tls-days[data-tone="warning"]::before { background: var(--warning-solid); }' in css
+    assert '.tls-days[data-tone="critical"]::before { background: var(--critical-solid); }' in css
+    assert '.tls-days[data-tone="warning"] { color: var(--warning); }' in css
+    assert '.tls-days[data-tone="critical"] { color: var(--critical); }' in css
+    # Narrow: the column shrinks to its content so the table fits at 1366 px.
+    assert "td.tls { width: 1%;" in css
+
+
+def test_the_checks_drawer_header_shows_the_exact_tls_expiry(page: PageInspector):
+    script = page.script
+    drawer = script.split("function checksRow(monitor) {", 1)[1].split("\n  }\n", 1)[0]
+    header = script.split("function tlsHeader(monitor) {", 1)[1].split("\n  }\n", 1)[0]
+    exact = script.split("function formatUtc(iso) {", 1)[1].split("\n  }\n", 1)[0]
+
+    # The header comes first, before the loading, error, empty and chart branches.
+    assert drawer.index("drawer.append(tlsHeader(monitor));") < drawer.index("if (!data) {")
+    assert 'el("div", { class: "drawer-head"' in header
+    assert "formatUtc(tls.expiresAt)" in header
+    assert "Not applicable · HTTP target" in header
+    assert "Not inspected · TLS verification off" in header
+    # Exact to the second, in UTC, independent of the browser locale.
+    assert "date.toISOString().slice(0, 19)" in exact
+    assert "UTC`" in exact
+    css = stylesheet()
+    head = css.split(".drawer-head {", 1)[1].split("}", 1)[0]
+    assert "border-bottom: 1px solid var(--line);" in head
+    assert "text-transform: uppercase" in head

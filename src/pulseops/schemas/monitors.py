@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-from pulseops.domain.enums import HttpMethod, MonitorStatus
+from pulseops.domain.enums import HttpMethod, MonitorStatus, TlsAlertLevel
 from pulseops.schemas.probes import ProbeRunRead, UptimeRead
 
 NAME_PATTERN = r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
@@ -166,6 +166,9 @@ class MonitorRead(BaseModel):
     consecutive_successes: int
     last_probe_at: datetime | None
     last_status_change_at: datetime | None
+    # The leaf TLS certificate of an https target, from the latest scheduled probe (§7.3).
+    tls_expires_at: datetime | None
+    tls_alert_level: TlsAlertLevel
     created_at: datetime
     updated_at: datetime
 
