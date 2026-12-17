@@ -15,8 +15,16 @@ from tests.api.conftest import assert_problem
 from tests.conftest import FROZEN_START, FrozenClock
 
 from pulseops.core.config import Settings
-from pulseops.db.models import Incident, Monitor, ProbeRun
-from pulseops.domain.enums import IncidentStatus, ProbeOutcome, ProbeTrigger, TlsAlertLevel
+from pulseops.db.models import AlertDelivery, Incident, Monitor, ProbeRun
+from pulseops.domain.enums import (
+    AlertDeliveryStatus,
+    AlertEvent,
+    IncidentStatus,
+    ProbeOutcome,
+    ProbeTrigger,
+    Severity,
+    TlsAlertLevel,
+)
 
 type SessionFactory = async_sessionmaker[AsyncSession]
 
@@ -280,6 +288,63 @@ async def test_patch_with_an_invalid_body_returns_422(
 
     body = assert_problem(response, 422, "validation_error")
     assert body["errors"]
+
+
+async def test_patch_from_the_dashboard_edit_modal_keeps_history_incidents_and_deliveries(
+    client: httpx.AsyncClient, session_factory: SessionFactory
+):
+    # #54: the dashboard's Edit sends only the changed fields through this unchanged route.
+    created = await create(client, "editable", keyword="ok", expected_status_codes=[200])
+    monitor_id = uuid.UUID(str(created["id"]))
+    incident = Incident(
+        monitor_id=monitor_id,
+        status=IncidentStatus.RESOLVED,
+        title="editable is down: status_mismatch",
+        opened_at=FROZEN_START - timedelta(hours=1),
+        resolved_at=FROZEN_START - timedelta(minutes=30),
+    )
+    await seed(session_factory, run_at(monitor_id, FROZEN_START), incident)
+    async with session_factory() as session, session.begin():
+        session.add(
+            AlertDelivery(
+                event_type=AlertEvent.INCIDENT_RESOLVED,
+                severity=Severity.INFO,
+                title="editable recovered",
+                monitor_id=monitor_id,
+                monitor_name="editable",
+                status=AlertDeliveryStatus.DELIVERED,
+                attempts=1,
+                created_at=FROZEN_START,
+                completed_at=FROZEN_START,
+            )
+        )
+
+    response = await client.patch(
+        f"{MONITORS}/{monitor_id}",
+        json={
+            "url": "https://editable.example.test/v2/health",
+            "interval_seconds": 30,
+            "expected_status_codes": [200, 204],
+            "keyword": None,
+            "verify_tls": False,
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["id"], body["name"]) == (str(monitor_id), "editable")
+    assert (body["url"], body["interval_seconds"], body["expected_status_codes"]) == (
+        "https://editable.example.test/v2/health",
+        30,
+        [200, 204],
+    )
+    assert (body["keyword"], body["verify_tls"]) == (None, False)
+    runs = await client.get(f"{MONITORS}/{monitor_id}/probe-runs")
+    incidents = await client.get("/api/v1/incidents", params={"monitor_id": str(monitor_id)})
+    deliveries = await client.get("/api/v1/alerts/deliveries")
+    assert runs.json()["total"] == 1
+    assert [item["id"] for item in incidents.json()["items"]] == [str(incident.id)]
+    assert [item["monitor_id"] for item in deliveries.json()["items"]] == [str(monitor_id)]
 
 
 # --- row 7: DELETE /monitors/{id} ----------------------------------------------------------

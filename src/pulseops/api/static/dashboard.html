@@ -687,11 +687,11 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     <div class="modal-head">
       <div>
         <h2 id="monitor-dialog-title">Add monitor</h2>
-        <p class="muted">An HTTP check the worker probes on its interval.</p>
+        <p class="muted" id="monitor-dialog-note">An HTTP check the worker probes on its interval.</p>
       </div>
       <button type="button" class="ghost icon-button" id="close-monitor-button" aria-label="Close">✕</button>
     </div>
-    <div class="presets" role="group" aria-label="Quick fill">
+    <div class="presets" id="monitor-presets" role="group" aria-label="Quick fill">
       <span class="presets-label">Quick fill</span>
       <button type="button" data-preset="healthz" aria-pressed="false">Healthz</button>
       <button type="button" data-preset="web" aria-pressed="false">Web Page</button>
@@ -705,11 +705,12 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       <label class="field">Timeout (s)<input type="number" name="timeout_seconds" min="0.1" max="60" step="0.1" value="10" required></label>
       <label class="field">Expected status codes<input type="text" name="expected_status_codes" value="200" placeholder="200, 204"></label>
       <label class="field">Keyword (optional)<input type="text" name="keyword" maxlength="256"></label>
+      <label class="switch span-2" title="Off accepts self-signed or expired certificates; TLS expiry is then not tracked."><input type="checkbox" name="verify_tls" checked> Verify TLS certificate</label>
       <div class="form-error span-2" data-field="error" role="alert"></div>
     </div>
     <div class="modal-foot">
       <button type="button" id="cancel-monitor-button">Cancel</button>
-      <button type="submit" class="primary">Create monitor</button>
+      <button type="submit" class="primary" id="monitor-submit-button">Create monitor</button>
     </div>
   </form>
 </dialog>
@@ -773,6 +774,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     timer: null,
     inflight: null,
     again: false,
+    // The monitor the modal is editing (a MonitorRead snapshot), or null while adding.
+    editing: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1547,6 +1550,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         el("td", { class: "actions" },
           actionButton("Check now", () => checkNow(monitor)),
           actionButton(monitor.enabled ? "Pause" : "Resume", () => togglePause(monitor)),
+          editButton(monitor),
           checksToggle,
           actionButton("Delete", () => deleteMonitor(monitor), "danger")),
       ));
@@ -1847,6 +1851,13 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     return button;
   }
 
+  function editButton(monitor) {
+    const button = actionButton("Edit", () => openEditDialog(monitor));
+    button.dataset.action = "edit";
+    button.title = "Change this monitor's settings; its checks, incidents and alerts are kept";
+    return button;
+  }
+
   async function runAction(action, success) {
     try {
       const result = await action();
@@ -1940,20 +1951,37 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     return form.querySelector(`[name="${name}"]`);
   }
 
-  function monitorPayload(form) {
+  // The form as MonitorCreate / MonitorUpdate values: codes as numbers, "" keyword as null.
+  function monitorValues(form) {
     const data = new FormData(form);
-    const payload = {
+    return {
       name: String(data.get("name")).trim(),
       url: String(data.get("url")).trim(),
       method: String(data.get("method")),
       interval_seconds: Number(data.get("interval_seconds")),
       timeout_seconds: Number(data.get("timeout_seconds")),
+      expected_status_codes: String(data.get("expected_status_codes") || "").split(/[\s,]+/).filter(Boolean).map(Number),
+      keyword: String(data.get("keyword") || "").trim() || null,
+      verify_tls: data.get("verify_tls") !== null,
     };
-    const codes = String(data.get("expected_status_codes") || "").split(/[\s,]+/).filter(Boolean);
-    if (codes.length) payload.expected_status_codes = codes.map(Number);
-    const keyword = String(data.get("keyword") || "").trim();
-    if (keyword) payload.keyword = keyword;
+  }
+
+  function monitorPayload(form) {
+    const payload = monitorValues(form);
+    if (!payload.expected_status_codes.length) delete payload.expected_status_codes;
+    if (payload.keyword === null) delete payload.keyword;
     return payload;
+  }
+
+  // Only the fields the operator changed, for PATCH (§10 row 6): fields edited elsewhere in
+  // the meantime are left alone. A cleared keyword is sent as null, which removes it.
+  function monitorChanges(form, monitor) {
+    const changes = {};
+    for (const [name, value] of Object.entries(monitorValues(form))) {
+      const current = monitor[name] === undefined ? null : monitor[name];
+      if (JSON.stringify(value) !== JSON.stringify(current)) changes[name] = value;
+    }
+    return changes;
   }
 
   // --- Add-monitor modal ----------------------------------------------------------------
@@ -1996,24 +2024,70 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     for (const button of form.querySelectorAll("button[data-preset]")) button.setAttribute("aria-pressed", "false");
   }
 
-  function openMonitorDialog() {
+  // One modal, two modes: adding (presets shown) and editing one monitor (presets hidden).
+  function setDialogMode(monitor) {
+    state.editing = monitor;
+    const editing = monitor !== null;
+    $("monitor-dialog-title").textContent = editing ? "Edit monitor" : "Add monitor";
+    $("monitor-dialog-note").textContent = editing
+      ? "Changes apply from its next check. Its checks, incidents and alert deliveries are kept."
+      : "An HTTP check the worker probes on its interval.";
+    $("monitor-presets").hidden = editing;
+    $("monitor-submit-button").textContent = editing ? "Save changes" : "Create monitor";
+    $("monitor-dialog").dataset.mode = editing ? "edit" : "add";
+  }
+
+  function fillMonitorForm(monitor) {
+    const form = $("monitor-form");
+    for (const name of ["name", "url", "method", "interval_seconds", "timeout_seconds"]) {
+      field(form, name).value = String(monitor[name]);
+    }
+    field(form, "expected_status_codes").value = monitor.expected_status_codes.join(", ");
+    field(form, "keyword").value = monitor.keyword || "";
+    field(form, "verify_tls").checked = monitor.verify_tls;
+  }
+
+  function showMonitorDialog() {
     const dialog = $("monitor-dialog");
-    if (dialog.open) return;
     delete dialog.dataset.closing;
     formError($("monitor-form"), "");
     dialog.showModal();
     field($("monitor-form"), "name").focus();
   }
 
+  function openMonitorDialog() {
+    if ($("monitor-dialog").open) return;
+    setDialogMode(null);
+    showMonitorDialog();
+  }
+
+  function openEditDialog(monitor) {
+    if ($("monitor-dialog").open) return;
+    resetMonitorForm();
+    setDialogMode(monitor);
+    fillMonitorForm(monitor);
+    showMonitorDialog();
+  }
+
+  // The row's Edit button, found again after a refresh may have rebuilt the table.
+  function editButtonOf(monitorId) {
+    const row = Array.from($("monitors-body").rows).find((candidate) => candidate.dataset.monitorId === monitorId);
+    return row ? row.querySelector('button[data-action="edit"]') : null;
+  }
+
   function closeMonitorDialog(reset) {
     const dialog = $("monitor-dialog");
     if (!dialog.open || "closing" in dialog.dataset) return;
     dialog.dataset.closing = "";
+    const edited = state.editing;
     setTimeout(() => {
       dialog.close();
       delete dialog.dataset.closing;
-      if (reset) resetMonitorForm();
-      $("add-monitor-button").focus();
+      // An edit never leaves its values behind for the next Add monitor.
+      if (reset || edited) resetMonitorForm();
+      if (edited) setDialogMode(null);
+      const opener = edited ? editButtonOf(edited.id) : null;
+      (opener || $("add-monitor-button")).focus();
     }, reducedMotion.matches ? 0 : 180);
   }
 
@@ -2024,15 +2098,36 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     try {
-      const created = await api("POST", "api/v1/monitors", { json: monitorPayload(form) });
-      closeMonitorDialog(true);
-      notify(`Monitor ${created.name} created; the worker schedules it within one reconcile cycle.`, "ok");
-      await refresh();
+      if (state.editing) await saveMonitorChanges(form, state.editing);
+      else await createMonitor(form);
     } catch (error) {
-      formError(form, error.message);
+      formError(form, error.status === 401 ? "Unauthorized: connect with a valid API token." : error.message);
     } finally {
       button.disabled = false;
     }
+  }
+
+  async function createMonitor(form) {
+    const created = await api("POST", "api/v1/monitors", { json: monitorPayload(form) });
+    closeMonitorDialog(true);
+    notify(`Monitor ${created.name} created; the worker schedules it within one reconcile cycle.`, "ok");
+    await refresh();
+  }
+
+  async function saveMonitorChanges(form, monitor) {
+    const changes = monitorChanges(form, monitor);
+    if (!Object.keys(changes).length) {
+      closeMonitorDialog(true);
+      notify(`No changes to ${monitor.name}.`, "info");
+      return;
+    }
+    const updated = await api("PATCH", "api/v1/monitors/{monitor_id}", {
+      params: { monitor_id: monitor.id },
+      json: changes,
+    });
+    closeMonitorDialog(true);
+    notify(`Monitor ${updated.name} updated; changes apply from its next check.`, "ok");
+    await refresh();
   }
 
   // --- Audit upload ---------------------------------------------------------------------
