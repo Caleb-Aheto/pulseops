@@ -74,6 +74,15 @@ class Severity(enum.StrEnum):
     CRITICAL = "critical"
 
 
+class TlsAlertLevel(enum.StrEnum):
+    """How close a monitor's TLS certificate is to expiry, least to most severe (§7.3)."""
+
+    NONE = "none"  # more than 14 days left, or no certificate known
+    WARNING = "warning"  # 14 days or less
+    CRITICAL = "critical"  # 7 days or less
+    EXPIRED = "expired"  # expired
+
+
 class AlertEvent(enum.StrEnum):
     """What an outbound webhook alert reports (ARCHITECTURE §8.6). Not persisted."""
 
@@ -81,3 +90,4 @@ class AlertEvent(enum.StrEnum):
     INCIDENT_REOPENED = "incident.reopened"
     INCIDENT_RESOLVED = "incident.resolved"
     AUDIT_FINDINGS = "audit.findings"
+    TLS_EXPIRY = "tls.expiry"
