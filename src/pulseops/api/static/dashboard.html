@@ -807,8 +807,9 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       <h2 id="alerts-heading">Alerts</h2>
       <span class="meta" id="alerts-count"></span>
       <span class="hint">webhook deliveries, newest first</span>
-      <div class="actions"><button type="button" class="primary" id="test-alert-button" aria-busy="false" title="Send a harmless alert.test payload to PULSEOPS_ALERT_WEBHOOK_URL"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 2 7.5 8.5"/><path d="M14 2 9.75 14 7.5 8.5 2 6.25z"/></svg><span id="test-alert-label">Test alert</span></button></div>
+      <div class="actions"><button type="button" class="primary" id="test-alert-button" aria-busy="false" title="Send a harmless alert.test payload from the API to its PULSEOPS_ALERT_WEBHOOK_URL"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 2 7.5 8.5"/><path d="M14 2 9.75 14 7.5 8.5 2 6.25z"/></svg><span id="test-alert-label">Test alert</span></button></div>
     </header>
+    <div class="coverage" id="alerts-status" hidden></div>
     <div class="scroll-cue">Scroll sideways for more columns →</div>
     <div class="table-wrap stack">
       <table id="alerts-table">
@@ -1567,12 +1568,13 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   async function loadData() {
     const session = state.session;
     const loadedWindow = state.window;
-    const [overview, incidents, openIncidents, reports, deliveries] = await Promise.all([
+    const [overview, incidents, openIncidents, reports, deliveries, alerting] = await Promise.all([
       fetchOverview(loadedWindow),
       api("GET", "api/v1/incidents", { query: { limit: INCIDENT_LIMIT } }),
       api("GET", "api/v1/incidents", { query: { status: "open", limit: 1 } }),
       api("GET", "api/v1/audit-reports", { query: { limit: AUDIT_LIMIT } }),
       api("GET", "api/v1/alerts/deliveries", { query: { limit: ALERT_LIMIT } }),
+      api("GET", "api/v1/alerts/status"),
     ]);
     if (session !== state.session) return;
     const monitors = overview.map((item) => item.monitor);
@@ -1602,7 +1604,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     renderMonitors(monitors, uptimes);
     renderMonitorOptions(monitors);
     renderIncidents(incidents, openIncidents.total);
-    renderAlerts(deliveries);
+    renderAlerts(deliveries, alerting);
     await renderReports(reports);
     if (!state.loaded) setTimeout(() => { for (const body of bodies) body.dataset.reveal = "false"; }, 900);
   }
@@ -1650,6 +1652,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     state.auditTotals = null;
     $("audits-coverage").hidden = true;
     $("incidents-coverage").hidden = true;
+    $("alerts-status").hidden = true;
     $("audits-coverage").textContent = "";
     state.monitors = [];
     state.monitorNames.clear();
@@ -2405,7 +2408,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   }
 
   // The webhook delivery log (#50): ALERTS · <N> RECENT, one row per finished delivery.
-  function renderAlerts(page) {
+  function renderAlerts(page, alerting) {
     const rows = page.items.map((delivery) => {
       const detail = el("td", { class: "detail" }, el("div", { class: "d-title", text: delivery.title }));
       if (delivery.error_summary) detail.append(el("div", { class: "d-error", text: delivery.error_summary }));
@@ -2423,10 +2426,50 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     $("alerts-body").replaceChildren(...rows);
     labelCells($("alerts-table"));
     $("alerts-empty").hidden = rows.length > 0;
-    $("alerts-empty").textContent = "No alert deliveries recorded";
+    const status = alertingLine(alerting);
+    $("alerts-status").hidden = !status;
+    $("alerts-status").textContent = status ? status.text : "";
+    $("alerts-status").dataset.tone = status ? status.tone : "";
+    // Not "none ever": old deliveries are pruned.
+    $("alerts-empty").textContent = status ? "No recent deliveries" : "Webhook configured · no recent deliveries";
     $("alerts-count").textContent = `${page.items.length} recent`;
+    // An old success is no good news while alerts cannot go out now.
     const latest = page.items[0];
-    $("alerts-panel").dataset.health = latest ? (latest.status === "failed" ? "critical" : "good") : "";
+    const ready = alerting.worker === "ok" && alerting.worker_webhook_configured === true;
+    let health = latest && ready ? "good" : "";
+    if (status && status.tone === "warning") health = "warning";
+    if (latest && latest.status === "failed") health = "critical";
+    $("alerts-panel").dataset.health = health;
+  }
+
+  // What stands between an alert and the webhook (ARCHITECTURE §8.6), or null when nothing does.
+  // The worker sends real alerts, so its own report decides; the API's setting is only about
+  // the test alert.
+  function alertingLine(alerting) {
+    const waiting = alerting.pending ? `${plural(alerting.pending, "alert")} waiting · oldest ${ago(alerting.oldest_pending_at)}` : "";
+    const more = waiting ? ` · ${waiting}` : "";
+    if (alerting.worker !== "ok") {
+      const why = alerting.worker === "never" ? "no worker has reported yet" : "worker not running";
+      return { tone: "warning", text: `Alerts are not being sent · ${why}${more}` };
+    }
+    if (alerting.worker_webhook_configured === null) {
+      return { tone: "warning", text: `Webhook state unknown · update and restart the worker${more}` };
+    }
+    if (!alerting.worker_webhook_configured) {
+      const split = alerting.api_webhook_configured ? " · only the API has one: Test alert works, but real alerts are not sent" : "";
+      return {
+        tone: split || waiting ? "warning" : "",
+        text: `No webhook configured on the worker${split || " · set PULSEOPS_ALERT_WEBHOOK_URL and restart it to get alerts"}${more}`,
+      };
+    }
+    if (waiting) {
+      const error = alerting.last_error ? ` · ${alerting.last_error}` : "";
+      return { tone: error ? "warning" : "", text: `${waiting}${error}` };
+    }
+    if (!alerting.api_webhook_configured) {
+      return { tone: "", text: "Webhook configured on the worker only · real alerts are sent, but Test alert needs it on the API too" };
+    }
+    return null;
   }
 
   function setTestAlertBusy(busy) {
@@ -2436,7 +2479,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     $("test-alert-label").textContent = busy ? "Sending…" : "Test alert";
   }
 
-  // Sends alert.test through the worker's delivery pipeline (retries included), so the
+  // Sends alert.test from the API itself (quick retries included, never queued), so the
   // button stays busy until the last attempt ends.
   async function sendTestAlert() {
     if ($("test-alert-button").getAttribute("aria-busy") === "true") return;
@@ -2452,7 +2495,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       }
     } catch (error) {
       if (error.code === "webhook_not_configured") {
-        notify("No alert webhook configured: set PULSEOPS_ALERT_WEBHOOK_URL and restart PulseOps to enable alerts.", "warn", { key: "test-alert" });
+        notify("The API has no alert webhook: set PULSEOPS_ALERT_WEBHOOK_URL and restart PulseOps to send test alerts.", "warn", { key: "test-alert" });
       } else if (error.status === 401) {
         notify("Unauthorized: connect with a valid API token.", "warn", { key: "test-alert" });
       } else {

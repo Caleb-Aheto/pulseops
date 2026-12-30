@@ -1,4 +1,4 @@
-"""Alert routes: the webhook delivery history and the test alert (ARCHITECTURE §10 rows 20-21).
+"""Alert routes: delivery history, test alert, alerting status (ARCHITECTURE §10 rows 20, 21, 25).
 
 Routes only translate HTTP to ``AlertDeliveryService`` calls: no ``try/except`` (§9.3).
 """
@@ -9,7 +9,7 @@ from fastapi import APIRouter, Query
 
 from pulseops.api.deps import AlertDeliveryServiceDep
 from pulseops.domain.enums import AlertDeliveryStatus
-from pulseops.schemas.alerts import AlertDeliveryRead
+from pulseops.schemas.alerts import AlertDeliveryRead, AlertingStatusRead
 from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
@@ -26,9 +26,15 @@ async def list_alert_deliveries(
     return await service.list(status=status, limit=limit, offset=offset)
 
 
+@router.get("/status")
+async def get_alerting_status(service: AlertDeliveryServiceDep) -> AlertingStatusRead:
+    """Whether the worker can send alerts now, and how many are waiting (row 25)."""
+    return await service.status()
+
+
 @router.post("/test", status_code=201)
 async def send_test_alert(service: AlertDeliveryServiceDep) -> AlertDeliveryRead:
-    """Send a harmless ``alert.test`` through the delivery and retry pipeline (row 21).
+    """Send a harmless ``alert.test`` from this API process, with up to three attempts (row 21).
 
     Returns the recorded delivery, ``delivered`` or ``failed``. ``409 webhook_not_configured``
     when ``PULSEOPS_ALERT_WEBHOOK_URL`` is empty.

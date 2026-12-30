@@ -18,10 +18,10 @@ async def test_the_first_heartbeat_inserts_the_row_and_later_ones_update_it(
     repository = WorkerHeartbeatRepository(session)
     assert await repository.last_seen_at() is None
 
-    await repository.record(FROZEN_START)
+    await repository.record(FROZEN_START, alert_webhook_configured=None)
     assert await repository.last_seen_at() == FROZEN_START
 
-    await repository.record(FROZEN_START + timedelta(seconds=15))
+    await repository.record(FROZEN_START + timedelta(seconds=15), alert_webhook_configured=True)
     assert await repository.last_seen_at() == FROZEN_START + timedelta(seconds=15)
     assert await session.scalar(select(func.count()).select_from(WorkerHeartbeat)) == 1
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, BinaryIO, Final
 
@@ -23,8 +24,7 @@ from pulseops.domain.enums import LogFormat, Severity
 from pulseops.schemas.audits import AuditReportRead, AuditReportSummary
 from pulseops.schemas.common import Page
 from pulseops.schemas.monitors import MonitorRead
-from pulseops.services.alert_deliveries import AlertDeliveryService
-from pulseops.services.alerts import open_alert_notifier
+from pulseops.services.alert_outbox import open_alert_outbox
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import (
     DEFAULT_INTERVAL_SECONDS,
@@ -126,7 +126,8 @@ async def _watch(
 ) -> None:
     """Tail ``path`` and audit each batch of new lines until SIGINT or SIGTERM (§12.5).
 
-    With ``PULSEOPS_ALERT_WEBHOOK_URL`` set, warning and critical batches are also alerted (§8.6).
+    With ``PULSEOPS_ALERT_WEBHOOK_URL`` set, warning and critical batches are also alerted (§8.6),
+    from this process: the outbox is shared with the worker, but no worker need be running.
     """
     settings = get_settings()
     clock = SystemClock()
@@ -134,11 +135,7 @@ async def _watch(
     with stop_on_signals(stop):
         async with (
             session_factory_scope() as session_factory,
-            open_alert_notifier(
-                settings,
-                recorder=AlertDeliveryService(session_factory, clock, settings),
-                clock=clock,
-            ) as notifier,
+            open_alert_outbox(settings, session_factory, clock) as outbox,
         ):
             found = await _monitor(session_factory, clock, monitor)
             target = (
@@ -151,7 +148,7 @@ async def _watch(
                 target,
                 max_bytes=settings.audit_max_upload_bytes,
                 sleep=watch_sleep,
-                notifier=notifier,
+                alerts=outbox,
             )
             await watcher.start(from_beginning=from_beginning)
             start = "the beginning" if from_beginning else "the end"
@@ -162,7 +159,8 @@ async def _watch(
                 ),
                 soft_wrap=True,
             )
-            await watcher.run(stop, interval=interval, on_report=on_report)
+            async with outbox.dispatching() if outbox is not None else nullcontext():
+                await watcher.run(stop, interval=interval, on_report=on_report)
 
 
 @app.command("watch")

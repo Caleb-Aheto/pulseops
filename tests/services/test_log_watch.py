@@ -747,20 +747,23 @@ async def test_run_without_a_callback_still_audits(
 # --- alerts (§8.6) ---------------------------------------------------------------------------
 
 
-class RecordingNotifier:
-    """An ``AlertNotifier`` that keeps every alert it is handed."""
+class RecordingQueue:
+    """An ``AlertQueue`` that keeps every alert it is handed, or fails with ``error``."""
 
-    def __init__(self) -> None:
+    def __init__(self, error: Exception | None = None) -> None:
         self.alerts: list[Alert] = []
+        self._error = error
 
-    def notify(self, alert: Alert) -> None:
+    async def enqueue(self, session: AsyncSession, alert: Alert) -> None:
+        if self._error is not None:
+            raise self._error
         self.alerts.append(alert)
 
 
 def _alerting_watcher(
-    audits: AuditService, target: WatchTarget, notifier: RecordingNotifier
+    audits: AuditService, target: WatchTarget, queue: RecordingQueue
 ) -> LogWatcher:
-    return LogWatcher(audits, target, max_bytes=MAX_BYTES, notifier=notifier)
+    return LogWatcher(audits, target, max_bytes=MAX_BYTES, alerts=queue)
 
 
 def _sensitive_paths(count: int) -> bytes:
@@ -773,8 +776,8 @@ def _sensitive_paths(count: int) -> bytes:
 
 
 async def test_warning_batch_alerts_with_the_report(audits: AuditService, log_file: Path):
-    notifier = RecordingNotifier()
-    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), notifier)
+    queue = RecordingQueue()
+    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), queue)
     await watcher.start()
     _append(log_file, _sensitive_paths(3))
 
@@ -782,7 +785,7 @@ async def test_warning_batch_alerts_with_the_report(audits: AuditService, log_fi
 
     assert report is not None
     assert report.max_severity is Severity.WARNING
-    [alert] = notifier.alerts
+    [alert] = queue.alerts
     assert alert.event is AlertEvent.AUDIT_FINDINGS
     assert alert.severity is Severity.WARNING
     assert alert.audit_report == report
@@ -796,9 +799,9 @@ async def test_critical_batch_alerts_with_the_watched_monitor(
     monitor = await MonitorService(session_factory, frozen_clock).create(
         MonitorCreate(name="edge", url="https://edge.example.test/health")
     )
-    notifier = RecordingNotifier()
+    queue = RecordingQueue()
     target = WatchTarget(log_file, LogFormat.JSONL, monitor.id, monitor.name, monitor.url)
-    watcher = _alerting_watcher(audits, target, notifier)
+    watcher = _alerting_watcher(audits, target, queue)
     await watcher.start()
     _append(log_file, _jsonl(*[500] * 20))  # AUD002 error burst: critical
 
@@ -806,7 +809,7 @@ async def test_critical_batch_alerts_with_the_watched_monitor(
 
     assert report is not None
     assert report.max_severity is Severity.CRITICAL
-    [alert] = notifier.alerts
+    [alert] = queue.alerts
     assert alert.severity is Severity.CRITICAL
     assert alert.monitor == AlertMonitor(monitor.id, "edge", "https://edge.example.test/health")
 
@@ -822,8 +825,8 @@ async def test_critical_batch_alerts_with_the_watched_monitor(
 async def test_clean_and_info_batches_do_not_alert(
     audits: AuditService, log_file: Path, lines: bytes, severity: Severity
 ):
-    notifier = RecordingNotifier()
-    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), notifier)
+    queue = RecordingQueue()
+    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), queue)
     await watcher.start()
     _append(log_file, lines)
 
@@ -831,19 +834,35 @@ async def test_clean_and_info_batches_do_not_alert(
 
     assert report is not None
     assert report.max_severity is severity
-    assert notifier.alerts == []
+    assert queue.alerts == []
 
 
 async def test_rejected_and_empty_batches_do_not_alert(audits: AuditService, log_file: Path):
-    notifier = RecordingNotifier()
-    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), notifier)
+    queue = RecordingQueue()
+    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), queue)
     await watcher.start()
 
     assert await watcher.poll_once() is None
     _append(log_file, b"garbage\n" * 5)
     assert await watcher.poll_once() is None
 
-    assert notifier.alerts == []
+    assert queue.alerts == []
+
+
+async def test_a_report_that_cannot_queue_its_alert_is_not_completed(
+    audits: AuditService, log_file: Path, session_factory: SessionFactory
+):
+    queue = RecordingQueue(DatabaseUnavailableError("Database unavailable: locked"))
+    watcher = _alerting_watcher(audits, WatchTarget(log_file, LogFormat.JSONL), queue)
+    await watcher.start()
+    _append(log_file, _sensitive_paths(3))
+
+    assert await watcher.poll_once() is None
+
+    # No completed report without its alert: the recovery job ends this one as failed (§12.1).
+    async with session_factory() as session:
+        [report] = (await session.execute(select(AuditReport))).scalars()
+    assert report.status is AuditStatus.RUNNING
 
 
 def test_alert_monitor_needs_the_resolved_name_and_url(tmp_path: Path):

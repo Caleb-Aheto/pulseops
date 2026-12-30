@@ -25,11 +25,16 @@ class WorkerHeartbeatRepository:
         )
         return result.scalar_one_or_none()
 
-    async def record(self, seen_at: datetime) -> None:
+    async def get(self) -> WorkerHeartbeat | None:
+        """Return the row, or ``None`` if no worker ever reported."""
+        return await self._session.get(WorkerHeartbeat, HEARTBEAT_ID)
+
+    async def record(self, seen_at: datetime, *, alert_webhook_configured: bool | None) -> None:
         """Insert the row on the first heartbeat, update it on every later one."""
-        row = await self._session.get(WorkerHeartbeat, HEARTBEAT_ID)
+        row = await self.get()
         if row is None:
-            self._session.add(WorkerHeartbeat(id=HEARTBEAT_ID, last_seen_at=seen_at))
-        else:
-            row.last_seen_at = seen_at
+            row = WorkerHeartbeat(id=HEARTBEAT_ID)
+            self._session.add(row)
+        row.last_seen_at = seen_at
+        row.alert_webhook_configured = alert_webhook_configured
         await self._session.flush()

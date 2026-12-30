@@ -10,7 +10,7 @@ import asyncio
 import logging
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import timedelta
 from typing import BinaryIO, Final
 
@@ -38,6 +38,8 @@ from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 from pulseops.services.unit_of_work import unit_of_work
 
 logger = logging.getLogger(__name__)
+
+type CompletionHook = Callable[[AsyncSession, AuditReportRead], Awaitable[None]]
 
 # The engine reads the source in chunks of this size (§12.1).
 CHUNK_BYTES: Final = 64 * 1024
@@ -121,8 +123,12 @@ class AuditService:
         *,
         monitor_id: uuid.UUID | None = None,
         max_bytes: int,
+        on_completed: CompletionHook | None = None,
     ) -> AuditReportRead:
         """Audit ``source`` and persist the report; return it when ``completed`` (§12.1).
+
+        ``on_completed`` runs in the transaction that completes the report, so what it writes (the
+        live watcher's alert, §8.6) is saved with the report or not at all.
 
         Raises ``NotFoundError`` for an unknown ``monitor_id``, ``PayloadTooLargeError`` past
         ``max_bytes``, ``DomainValidationError`` for a log spanning over 7 days, and
@@ -181,7 +187,7 @@ class AuditService:
             )
             raise AuditRejectedError(report_id, detail)
 
-        result = await self._record_completion(report_id, outcome)
+        result = await self._record_completion(report_id, outcome, on_completed)
         log_event(
             logger,
             "audit.completed",
@@ -195,7 +201,7 @@ class AuditService:
         return result
 
     async def _record_completion(
-        self, report_id: uuid.UUID, outcome: AuditOutcome
+        self, report_id: uuid.UUID, outcome: AuditOutcome, on_completed: CompletionHook | None
     ) -> AuditReportRead:
         """Store the engine's result and mark the report ``completed``."""
         async with unit_of_work(self._session_factory) as session:
@@ -212,7 +218,10 @@ class AuditService:
             # read and the write: flagged, so the UPDATE clears the message it did not see.
             report.error_message = None
             flag_modified(report, "error_message")
-            return AuditReportRead.model_validate(report)
+            read = AuditReportRead.model_validate(report)
+            if on_completed is not None:
+                await on_completed(session, read)
+            return read
 
     async def fail_interrupted(self) -> int:
         """Mark reports still ``running`` after ``INTERRUPTED_AFTER`` ``failed``; return how many.

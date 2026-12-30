@@ -31,6 +31,7 @@ API_ROUTES = [
     ("GET", "/api/v1/audit-reports"),
     ("GET", f"/api/v1/audit-reports/{SOME_ID}"),
     ("GET", "/api/v1/alerts/deliveries"),
+    ("GET", "/api/v1/alerts/status"),
     ("POST", "/api/v1/alerts/test"),
 ]
 

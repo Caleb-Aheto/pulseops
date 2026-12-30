@@ -233,6 +233,37 @@ class AlertDelivery(Base):
     completed_at: Mapped[datetime]
 
 
+class AlertOutbox(Base):
+    """One webhook alert not delivered yet (ARCHITECTURE §8.6, ADR-18).
+
+    Written in the transaction of the incident, TLS change or audit report it announces, and
+    deleted in the one that writes its ``alert_deliveries`` row. ``next_attempt_at`` is when it is
+    due, and while an attempt runs, when that attempt's claim expires. No foreign key: the payload
+    is a snapshot, so deleting the monitor does not stop its alert. Never holds the webhook URL.
+    """
+
+    __tablename__ = "alert_outbox"
+    __table_args__ = (
+        # Finds a monitor's older alerts, which go first.
+        Index(None, "monitor_id", "created_at"),
+        CheckConstraint("attempts >= 0", name="attempts_nonneg"),
+    )
+
+    # Becomes the id of the `alert_deliveries` row; receivers get it as the payload's `id`.
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    event_type: Mapped[AlertEvent] = mapped_column(str_enum(AlertEvent, "alert_event"))
+    severity: Mapped[Severity] = mapped_column(str_enum(Severity, "severity"))
+    title: Mapped[str] = mapped_column(String(256))
+    monitor_id: Mapped[uuid.UUID | None]
+    monitor_name: Mapped[str | None] = mapped_column(String(64))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    attempts: Mapped[int] = mapped_column(default=0)
+    next_attempt_at: Mapped[datetime]
+    last_http_status: Mapped[int | None]
+    last_error: Mapped[str | None] = mapped_column(String(512))
+    created_at: Mapped[datetime]
+
+
 class LogWatchOffset(Base):
     """The persisted read position of one watched log file (ARCHITECTURE §12.5, ADR-15).
 
@@ -273,3 +304,5 @@ class WorkerHeartbeat(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     last_seen_at: Mapped[datetime]
+    # Whether that worker has PULSEOPS_ALERT_WEBHOOK_URL set; NULL: it did not say (older version).
+    alert_webhook_configured: Mapped[bool | None]

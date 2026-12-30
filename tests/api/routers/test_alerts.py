@@ -1,7 +1,7 @@
-"""Tests for the alert routes, ARCHITECTURE §10 rows 20-21 (issue #50).
+"""Tests for the alert routes, ARCHITECTURE §10 rows 20, 21 and 25.
 
-The 401 column of both rows is covered in ``tests/api/test_deps.py``. Outbound webhook calls go
-to respx routes. The app's notifier only waits before a retry (429, 5xx, network errors), so
+The 401 column of the rows is covered in ``tests/api/test_deps.py``. Outbound webhook calls go
+to respx routes. The test alert only waits before a retry (429, 5xx, network errors), so
 these tests answer 2xx or 4xx, which are never retried, and never wait in real time. Retries
 and their backoff are covered with a fake sleep in ``tests/services``.
 """
@@ -21,13 +21,14 @@ from tests.conftest import FROZEN_START, FrozenClock
 
 from pulseops.api.app import create_app
 from pulseops.core.config import Settings
-from pulseops.db.models import AlertDelivery
+from pulseops.db.models import AlertDelivery, AlertOutbox, WorkerHeartbeat
 from pulseops.domain.enums import AlertDeliveryStatus, AlertEvent, Severity
 
 type SessionFactory = async_sessionmaker[AsyncSession]
 
 DELIVERIES = "/api/v1/alerts/deliveries"
 TEST_ALERT = "/api/v1/alerts/test"
+STATUS = "/api/v1/alerts/status"
 WEBHOOK_URL = "https://hooks.example.test/api/webhooks/123/secret-path-token"
 
 
@@ -182,3 +183,97 @@ async def test_a_rejected_test_alert_is_recorded_as_failed_without_the_url(
     assert body["error_summary"] == "HTTP 404 Not Found"
     assert "secret-path-token" not in response.text
     assert "hooks.example.test" not in response.text
+
+
+# --- row 25: whether alerts can go out ----------------------------------------------------------
+
+
+async def _heartbeat(
+    session_factory: SessionFactory, *, seconds_ago: int, webhook: bool | None
+) -> None:
+    async with session_factory() as session, session.begin():
+        session.add(
+            WorkerHeartbeat(
+                id=1,
+                last_seen_at=FROZEN_START - timedelta(seconds=seconds_ago),
+                alert_webhook_configured=webhook,
+            )
+        )
+
+
+def _waiting(minutes_ago: int, error: str | None = None) -> AlertOutbox:
+    created_at = FROZEN_START - timedelta(minutes=minutes_ago)
+    return AlertOutbox(
+        event_type=AlertEvent.INCIDENT_OPENED,
+        severity=Severity.CRITICAL,
+        title="payments-api is down: timeout",
+        payload={},
+        attempts=1 if error else 0,
+        last_error=error,
+        next_attempt_at=FROZEN_START,
+        created_at=created_at,
+    )
+
+
+async def test_status_before_any_worker_reported(client: httpx.AsyncClient):
+    response = await client.get(STATUS)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "worker": "never",
+        "worker_webhook_configured": None,
+        "api_webhook_configured": False,
+        "pending": 0,
+        "oldest_pending_at": None,
+        "last_error": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("seconds_ago", "webhook", "worker"),
+    [(10, True, "ok"), (10, False, "ok"), (10, None, "ok"), (120, True, "stale")],
+)
+async def test_status_repeats_what_the_worker_reported(
+    client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    seconds_ago: int,
+    webhook: bool | None,
+    worker: str,
+):
+    await _heartbeat(session_factory, seconds_ago=seconds_ago, webhook=webhook)
+
+    body = (await client.get(STATUS)).json()
+
+    assert (body["worker"], body["worker_webhook_configured"]) == (worker, webhook)
+    assert body["api_webhook_configured"] is False
+
+
+async def test_status_tells_the_apis_webhook_from_the_workers(
+    configured_client: httpx.AsyncClient, session_factory: SessionFactory
+):
+    await _heartbeat(session_factory, seconds_ago=10, webhook=False)
+
+    response = await configured_client.get(STATUS)
+
+    body = response.json()
+    assert (body["worker_webhook_configured"], body["api_webhook_configured"]) == (False, True)
+    assert "secret-path-token" not in response.text
+
+
+async def test_status_counts_the_waiting_alerts_with_the_oldest_and_its_error(
+    client: httpx.AsyncClient, session_factory: SessionFactory
+):
+    async with session_factory() as session, session.begin():
+        session.add_all(
+            [
+                _waiting(4),
+                _waiting(3, "HTTP 503 Service Unavailable"),
+                _waiting(1, "ReadTimeout: no answer in time"),
+            ]
+        )
+
+    body = (await client.get(STATUS)).json()
+
+    assert body["pending"] == 3
+    assert body["oldest_pending_at"] == "2026-01-01T11:56:00Z"
+    assert body["last_error"] == "HTTP 503 Service Unavailable"

@@ -10,13 +10,13 @@ new status and streaks, so I3 holds at every commit (§6.4).
 Manual probes are observational (ADR-5): they are persisted with ``trigger=manual`` and never
 move streaks, status or incidents. They are rate limited per monitor (§8.4).
 
-When a scheduled probe opens, reopens or resolves an incident, the alert is built inside the
-transaction but handed to the ``AlertNotifier`` only after the commit (§8.6): a webhook can
-neither see uncommitted state nor delay or roll back the transaction.
+When a scheduled probe opens, reopens or resolves an incident, its alert goes to the alert outbox in
+the same transaction (§8.6, ADR-18): both are saved or neither is, and it is sent after the commit,
+so a webhook can neither see uncommitted state nor delay or roll back the transaction.
 
 A scheduled probe of an ``https`` monitor also inspects its TLS certificate, concurrently with
 the HTTP request (§7.3). The new expiry and alert level are written in the same transaction;
-a ``tls.expiry`` alert follows the commit only when the level got worse. A failed inspection
+a ``tls.expiry`` alert joins it only when the level got worse. A failed inspection
 changes nothing, and manual probes never inspect (ADR-5).
 """
 
@@ -52,8 +52,7 @@ from pulseops.services.alerts import (
     ALERTING_ACTIONS,
     Alert,
     AlertMonitor,
-    AlertNotifier,
-    NullNotifier,
+    AlertQueue,
     incident_alert,
     tls_alert,
 )
@@ -186,7 +185,7 @@ class ProbeService:
         clock: Clock,
         settings: Settings,
         *,
-        notifier: AlertNotifier | None = None,
+        alerts: AlertQueue | None = None,
         tls_inspector: CertificateInspector | None = None,
     ) -> None:
         self._session_factory = session_factory
@@ -194,7 +193,7 @@ class ProbeService:
         self._clock = clock
         self._settings = settings
         self._incidents = IncidentService(session_factory, clock)
-        self._notifier: AlertNotifier = notifier if notifier is not None else NullNotifier()
+        self._alerts = alerts  # None: no webhook, so no alerts
         # None: no TLS inspection at all, and the stored TLS state is never touched.
         self._tls_inspector = tls_inspector
 
@@ -240,13 +239,13 @@ class ProbeService:
                         now,
                     )
                 )
+            for alert in alerts:
+                if alert is not None and self._alerts is not None:
+                    await self._alerts.enqueue(session, alert)
         # Committed: only now may the outside world hear about it (§8.6).
         _log_completed(read)
         log_applied(applied, monitor_id)
         _log_tls_change(monitor_id, previous_tls_level, tls_decision)
-        for alert in alerts:
-            if alert is not None:
-                self._notifier.notify(alert)
         return read
 
     async def _probe_and_inspect(
@@ -331,12 +330,12 @@ async def open_probe_service(
     settings: Settings,
     clock: Clock,
     *,
-    notifier: AlertNotifier | None = None,
+    alerts: AlertQueue | None = None,
 ) -> AsyncIterator[ProbeService]:
     """Yield a ``ProbeService`` backed by the shared probe HTTP clients; close them afterwards.
 
     The CLI and the worker build the service here because they may not import ``probes``
-    (§4). ``notifier`` receives the incident and TLS expiry alerts of scheduled probes (§8.6),
+    (§4). ``alerts`` queues the incident and TLS expiry alerts of scheduled probes (§8.6),
     whose ``https`` targets get a TLS certificate inspection (§7.3).
     """
     async with ProbeHttpClients(settings) as clients:
@@ -348,5 +347,5 @@ async def open_probe_service(
         )
         inspector = TlsInspector(max_concurrent=settings.max_concurrent_probes)
         yield ProbeService(
-            session_factory, prober, clock, settings, notifier=notifier, tls_inspector=inspector
+            session_factory, prober, clock, settings, alerts=alerts, tls_inspector=inspector
         )

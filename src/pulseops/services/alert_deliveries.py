@@ -1,9 +1,8 @@
-"""Alert delivery history and the on-demand test alert (ARCHITECTURE §8.6, ADR-13).
+"""Alert delivery history, the alerting status and the on-demand test alert (ARCHITECTURE §8.6).
 
-:class:`AlertDeliveryService` is the webhook notifier's recorder: each finished delivery is one
-``alert_deliveries`` row, written in its own unit of work after the delivery, never inside a
-probe, incident, TLS or audit transaction. It also lists the history and sends ``alert.test``
-through the same delivery and retry pipeline as every other alert.
+Each finished delivery is one ``alert_deliveries`` row, written after the HTTP exchange: by the
+outbox (``services.alert_outbox``, ADR-18) for real alerts, and by :class:`AlertDeliveryService` for
+``alert.test``, which is sent at once instead of queued because someone waits for the answer.
 """
 
 import asyncio
@@ -17,13 +16,16 @@ from pulseops.core.errors import ConflictError, DomainValidationError
 from pulseops.core.logging import log_event
 from pulseops.db.models import AlertDelivery
 from pulseops.domain.enums import AlertDeliveryStatus
+from pulseops.domain.freshness import worker_state
 from pulseops.repositories.alert_deliveries import AlertDeliveryRepository
-from pulseops.schemas.alerts import AlertDeliveryRead
+from pulseops.repositories.alert_outbox import AlertOutboxRepository
+from pulseops.repositories.worker_heartbeats import WorkerHeartbeatRepository
+from pulseops.schemas.alerts import AlertDeliveryRead, AlertingStatusRead
 from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 from pulseops.services.alerts import (
     DeliveryOutcome,
     Sleep,
-    open_webhook_notifier,
+    open_webhook_sender,
     webhook_test_alert,
 )
 from pulseops.services.unit_of_work import unit_of_work
@@ -36,8 +38,32 @@ WEBHOOK_NOT_CONFIGURED_DETAIL = (
 )
 
 
+async def add_delivery(session: AsyncSession, outcome: DeliveryOutcome) -> None:
+    """Insert ``outcome`` in the caller's transaction; a deleted monitor is stored as ``NULL``."""
+    repository = AlertDeliveryRepository(session)
+    monitor_id = outcome.monitor_id
+    if monitor_id is not None and not await repository.monitor_exists(monitor_id):
+        monitor_id = None
+    await repository.add(
+        AlertDelivery(
+            id=outcome.id,
+            event_type=outcome.event_type,
+            severity=outcome.severity,
+            title=outcome.title,
+            monitor_id=monitor_id,
+            monitor_name=outcome.monitor_name,
+            status=outcome.status,
+            attempts=outcome.attempts,
+            http_status=outcome.http_status,
+            error_summary=outcome.error_summary,
+            created_at=outcome.created_at,
+            completed_at=outcome.completed_at,
+        )
+    )
+
+
 class AlertDeliveryService:
-    """Record, list and test webhook deliveries. One unit of work per call."""
+    """Record, list and test webhook deliveries, and report on alerting. One unit of work each."""
 
     def __init__(
         self,
@@ -53,28 +79,30 @@ class AlertDeliveryService:
         self._sleep = sleep
 
     async def record(self, outcome: DeliveryOutcome) -> None:
-        """Store ``outcome`` as one row; a monitor deleted meanwhile is stored as ``NULL``."""
+        """Store ``outcome`` as one row."""
         async with unit_of_work(self._session_factory) as session:
-            repository = AlertDeliveryRepository(session)
-            monitor_id = outcome.monitor_id
-            if monitor_id is not None and not await repository.monitor_exists(monitor_id):
-                monitor_id = None
-            await repository.add(
-                AlertDelivery(
-                    id=outcome.id,
-                    event_type=outcome.event_type,
-                    severity=outcome.severity,
-                    title=outcome.title,
-                    monitor_id=monitor_id,
-                    monitor_name=outcome.monitor_name,
-                    status=outcome.status,
-                    attempts=outcome.attempts,
-                    http_status=outcome.http_status,
-                    error_summary=outcome.error_summary,
-                    created_at=outcome.created_at,
-                    completed_at=outcome.completed_at,
-                )
-            )
+            await add_delivery(session, outcome)
+
+    async def status(self) -> AlertingStatusRead:
+        """Whether real alerts can go out now, and which are waiting.
+
+        The worker sends them, so its own report of its webhook counts, not this process's setting,
+        which only decides whether a test alert can be sent.
+        """
+        async with unit_of_work(self._session_factory) as session:
+            heartbeat = await WorkerHeartbeatRepository(session).get()
+            waiting = await AlertOutboxRepository(session).summary()
+        last_seen_at = heartbeat.last_seen_at if heartbeat is not None else None
+        return AlertingStatusRead(
+            worker=worker_state(last_seen_at, self._clock.now()),
+            worker_webhook_configured=(
+                heartbeat.alert_webhook_configured if heartbeat is not None else None
+            ),
+            api_webhook_configured=bool(self._settings.alert_webhook_url.get_secret_value()),
+            pending=waiting.pending,
+            oldest_pending_at=waiting.oldest_created_at,
+            last_error=waiting.last_error,
+        )
 
     async def list(
         self,
@@ -104,9 +132,8 @@ class AlertDeliveryService:
         url = self._settings.alert_webhook_url.get_secret_value()
         if not url:
             raise ConflictError("webhook_not_configured", WEBHOOK_NOT_CONFIGURED_DETAIL)
-        async with open_webhook_notifier(url, clock=self._clock, sleep=self._sleep) as notifier:
-            outcome = await notifier.deliver(webhook_test_alert(self._clock.now()))
-        # Recorded here rather than by the notifier, so a database failure reaches the caller.
+        async with open_webhook_sender(url, clock=self._clock, sleep=self._sleep) as sender:
+            outcome = await sender.deliver(webhook_test_alert(self._clock.now()))
         await self.record(outcome)
         log_event(
             logger,
