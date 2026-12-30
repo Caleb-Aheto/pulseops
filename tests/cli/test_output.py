@@ -1,13 +1,18 @@
 """CLI rendering details that the command tests cannot see: severity colours (ARCHITECTURE §11)."""
 
 import io
+import re
+import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from rich.console import Console
 
 from pulseops.cli import output
-from pulseops.domain.enums import Severity
+from pulseops.domain.enums import Severity, UptimeWindow
+from pulseops.domain.stats import uptime_pct
 from pulseops.schemas.audits import FindingRead
+from pulseops.schemas.probes import UptimeRead
 
 
 def _finding(rule_id: str, severity: Severity) -> FindingRead:
@@ -55,3 +60,26 @@ def test_findings_title_and_detail_are_not_parsed_as_markup(recorded: Console):
     text = recorded.export_text()
     assert "[bold]Title[/bold]" in text
     assert "Path [red]/x[/red]" in text
+
+
+@pytest.mark.parametrize(("successful", "shown"), [(259_199, "99.999 %"), (259_200, "100.000 %")])
+def test_uptime_reads_100_only_when_every_probe_succeeded(
+    recorded: Console, successful: int, shown: str
+):
+    end = datetime(2026, 1, 31, tzinfo=UTC)
+    uptime = UptimeRead(
+        monitor_id=uuid.uuid4(),
+        window=UptimeWindow.THIRTY_DAYS,
+        start=end - timedelta(days=30),
+        end=end,
+        total_probes=259_200,
+        successful_probes=successful,
+        uptime_pct=uptime_pct(successful, 259_200),
+        latency_ms=None,
+        incident_count=0,
+        downtime_seconds=0,
+    )
+
+    output.print_uptime(uptime, title="uptime")
+
+    assert re.search(rf"Uptime\s+[|│]\s+{re.escape(shown)}", recorded.export_text())

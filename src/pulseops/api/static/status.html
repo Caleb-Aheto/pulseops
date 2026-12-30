@@ -231,7 +231,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
 
   <section class="cards" aria-label="Summary">
     <div class="card" id="card-services"><div class="label">Services</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">monitored</div></div>
-    <div class="card" id="card-up"><div class="label">Operational</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">last check ok</div></div>
+    <div class="card" id="card-up"><div class="label">Operational</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-down"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">failing checks</div></div>
     <div class="card" id="card-incidents"><div class="label">Incidents</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">open now</div></div>
   </section>
@@ -378,8 +378,11 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
   }
 
+  // "100.00 %" means every check succeeded: anything less stops at 99.99, because two decimals
+  // would turn the API's 99.999 back into 100.
   function percent(value) {
-    return value === null || value === undefined ? "–" : `${Number(value).toFixed(2)} %`;
+    if (value === null || value === undefined) return "–";
+    return `${(value < 100 ? Math.min(value, 99.99) : 100).toFixed(2)} %`;
   }
 
   // A duration from the server's own clock (generated_at), so a skewed visitor clock is harmless.
@@ -411,10 +414,19 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     unknown: ["NO DATA", "neutral"],
   };
 
-  function setCard(id, value, tone) {
+  function setCard(id, value, tone, sub) {
     const card = $(id);
     card.dataset.tone = tone || "neutral";
     card.querySelector('[data-field="value"]').replaceChildren(String(value));
+    if (sub !== undefined) card.querySelector('[data-field="sub"]').textContent = sub;
+  }
+
+  // The Operational card's caption: a service stays up until its failures reach the threshold,
+  // so "last check ok" needs every up service's latest check to have succeeded.
+  function upCaption(up, failed) {
+    if (!up.length) return "none up";
+    if (failed) return `${failed} check${failed === 1 ? "" : "s"} failed`;
+    return up.some((monitor) => !monitor.checks.length) ? "last check n/a" : "last check ok";
   }
 
   function heartbeat(monitor) {
@@ -444,9 +456,12 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     let detail = total ? `${counts.up} of ${total} service${total === 1 ? "" : "s"} up` : "No services are monitored yet";
     if (counts.down) detail += ` · ${counts.down} down`;
     if (counts.unknown) detail += ` · ${counts.unknown} awaiting a first check`;
+    const up = data.monitors.filter((monitor) => monitor.status === "up");
+    const failed = up.filter((monitor) => monitor.checks.length && monitor.checks[monitor.checks.length - 1].status !== "up").length;
+    if (failed) detail += ` · ${failed} up with a failed latest check`;
     $("overall-detail").textContent = detail;
     setCard("card-services", total, total ? "ink" : "neutral");
-    setCard("card-up", counts.up, counts.up ? "good" : "neutral");
+    setCard("card-up", counts.up, counts.up ? "good" : "neutral", upCaption(up, failed));
     setCard("card-down", counts.down, counts.down ? "critical" : "neutral");
     setCard("card-incidents", data.incidents.length, data.incidents.length ? "critical" : "good");
   }
@@ -465,6 +480,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     $("services-body").replaceChildren(...rows);
     labelCells($("services-table"));
     $("services-empty").hidden = rows.length > 0;
+    $("services-empty").textContent = "No services listed";
     $("services-count").textContent = `${rows.length} listed`;
     const down = data.monitors.some((monitor) => monitor.status === "down");
     $("services-panel").dataset.health = down ? "critical" : rows.length ? "good" : "";
@@ -481,6 +497,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     $("incidents-body").replaceChildren(...rows);
     labelCells($("incidents-table"));
     $("incidents-empty").hidden = rows.length > 0;
+    $("incidents-empty").textContent = "No open incidents";
     $("incidents-count").textContent = `${rows.length} open`;
     $("incidents-panel").dataset.health = rows.length ? "critical" : "good";
   }
@@ -515,8 +532,11 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     for (const id of ["card-services", "card-up", "card-down", "card-incidents"]) setCard(id, "–", "neutral");
     $("services-body").replaceChildren();
     $("incidents-body").replaceChildren();
-    $("services-empty").hidden = false;
-    $("incidents-empty").hidden = false;
+    // Nothing is known yet: an empty table must not read as "no incidents".
+    for (const id of ["services-empty", "incidents-empty"]) {
+      $(id).hidden = false;
+      $(id).textContent = "Unknown · the status could not be loaded";
+    }
   }
 
   // --- Loading --------------------------------------------------------------------------

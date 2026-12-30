@@ -130,6 +130,21 @@ def test_uptime_pct_rounds_to_3_decimal_places(success: int, total: int, expecte
     assert uptime_pct(success, total) == expected
 
 
+@pytest.mark.parametrize(
+    ("success", "total", "expected"),
+    [
+        (259_199, 259_200, 99.999),  # one failure in 30 days of 10 s probes: 99.9996...
+        (999_999_999, 1_000_000_000, 99.999),
+        (259_200, 259_200, 100.0),  # only a perfect window is 100
+        (259_190, 259_200, 99.996),  # below the cap, plain rounding still applies
+    ],
+)
+def test_uptime_pct_is_100_only_when_every_probe_succeeded(
+    success: int, total: int, expected: float
+):
+    assert uptime_pct(success, total) == expected
+
+
 @pytest.mark.parametrize(("success", "total"), [(-1, 3), (4, 3), (1, 0)])
 def test_uptime_pct_rejects_impossible_counts(success: int, total: int):
     with pytest.raises(ValueError, match="success <= total"):

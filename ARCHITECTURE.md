@@ -91,8 +91,9 @@ against a set of deterministic rules.
   only, never raw log lines. The live watcher (§12.5) only polls files and feeds each batch of
   new lines to that same engine.
 - A web UI beyond the built-in dashboard (§10.2) and status page (§10.3): no user accounts,
-  server-side sessions, charts or long-range history views (the dashboard shows each monitor's
-  latest 10 checks only), and no status-page branding, incident updates or maintenance windows. Also multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
+  server-side sessions or long-range history views (the dashboard charts each monitor's latest
+  30 checks and lists the latest 10), and no status-page branding, incident updates or
+  maintenance windows. Also multi-tenancy, RBAC and a Prometheus `/metrics` endpoint.
 
 ---
 
@@ -1096,7 +1097,11 @@ Applying a decision (`IncidentService.apply`, same transaction as the `ProbeRun`
 - Windows (`UptimeWindow`): `1h`, `24h`, `7d`, `30d`, ending at `clock.now()`. The window is
   half-open, `(start, end]`: a run counts when `start < started_at ≤ end`. Only
   `trigger=scheduled` runs count.
-- `uptime_pct = 100 × success / total`, rounded to 3 dp. `null` when `total = 0`.
+- `uptime_pct = 100 × success / total`, rounded to 3 dp. `null` when `total = 0`. `100` means that
+  every probe succeeded: when at least one did not, the value is capped at `99.999`, so 259,199 of
+  259,200 (30 days of 10 s probes with one failure) is `99.999`, not `100`. The same rule gives
+  `uptime_24h` and `uptime_7d` (§10.3). A display with fewer decimals must not round it back up:
+  the CLI prints 3 dp, and the dashboard and the status page show at most `99.99 %`.
 - `latency_ms.{p50,p95,p99}` are nearest-rank percentiles (rank `⌈p/100 × n⌉`, `p = 0` → the
   minimum) over the `duration_ms` of **successful** runs, computed in Python for portability.
   `null` when there are none.
@@ -1192,7 +1197,7 @@ POST /alerts/test · alert test ─► AlertDeliveryService.send_test() ─► w
   ```json
   {
     "source": "pulseops",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "event": "incident.opened",
     "title": "payments-api is down: status_mismatch",
     "severity": "critical",
@@ -1328,7 +1333,7 @@ later than `until`, is a 422 `validation_error`.
 | 14 | GET | `/api/v1/incidents/{incident_id}` | Get one | n/a | `200 IncidentRead` | 401, 404 |
 | 15 | POST | `/api/v1/incidents/{incident_id}/acknowledge` | Set `acknowledged_at` (idempotent while open) | n/a | `200 IncidentRead` | 401, 404, 409 `incident_resolved` |
 | 16 | POST | `/api/v1/audit-reports` | Upload a log file and run the audit synchronously | multipart: `file`, `log_format`, `monitor_id?` | `201 AuditReportRead` + `Location` | 401, 404 (monitor), 413, 422 (`audit_rejected` or validation) |
-| 17 | GET | `/api/v1/audit-reports` | List reports, without `findings`/`summary` (by `created_at` desc) | `monitor_id?`, `min_severity?`, `limit`, `offset` | `200 Page[AuditReportSummary]` | 401, 422 |
+| 17 | GET | `/api/v1/audit-reports` | List reports, without `findings`/`summary` (by `created_at` desc) | `monitor_id?`, `min_severity?`, `status?` (`running` \| `completed` \| `failed`), `limit`, `offset`; filters combine with AND | `200 Page[AuditReportSummary]` | 401, 422 |
 | 18 | GET | `/api/v1/audit-reports/{report_id}` | Full report | n/a | `200 AuditReportRead` | 401, 404 |
 | 19 | GET | `/dashboard` | Web dashboard page (static HTML, no data; §10.2) | n/a | `200 text/html` | n/a |
 | 20 | GET | `/api/v1/alerts/deliveries` | Webhook delivery history (by `created_at` desc; §8.6) | `status?=delivered\|failed`, `limit`, `offset` | `200 Page[AlertDeliveryRead]` | 401, 422 |
@@ -1385,7 +1390,10 @@ dependency. The template is read once at import and shipped in the wheel.
   two stores at once. Apart from that opt-in token, `localStorage` holds only the display
   theme (`pulseops.theme`: `dark` or `light`), written when the operator presses the header
   theme toggle (#46). **Disconnect** removes the token from both stores, clears the box and
-  clears the panels.
+  resets every panel: rows, KPI values and captions, panel tones, counts and monitor names (the
+  upload form's monitor list included). **Connect** and **Disconnect** each end the running
+  session: its reads are aborted, any answer that still arrives is dropped, and a change already
+  sent finishes without refreshing the panels.
   A `401` asks for the token. `/api/v1/*` auth is unchanged: the dashboard can do exactly what
   its token can do through the API.
 - **Response headers.** `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`,
@@ -1453,20 +1461,20 @@ dependency. The template is read once at import and shipped in the wheel.
   next reconcile (§8.4). Renaming a monitor named in `PULSEOPS_WATCH_PATHS` makes the next
   worker start fail with `monitor_not_found` until the setting is updated, as with
   `monitor update --rename`. The desktop table still fits without sideways scrolling from
-  1366 px up.
+  1280 px up.
 - **Contract.** Every call site passes its method and path template as literals
   (`api("POST", "api/v1/monitors/{monitor_id}/probe", ...)`), and a test checks each pair against
   the generated OpenAPI.
 
 | Panel | Data (rows of §10) | Actions |
 |---|---|---|
-| Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a **Connected** status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
+| Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. The tag reads **Connected** only after a load succeeded (`Token saved · checking…` before that), `API error · HTTP <status>` when the API answered with an error, `Unexpected response` when the answer was not the API's, and `Unreachable` only when there was no HTTP answer. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
-| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `open incident`, `not scheduled`; **Last audit** shows the report's age, `5 min ago`); the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
+| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `open incident`, `not scheduled`; **Last audit** shows the report's age, `5 min ago`), and are empty until data loads; the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
 | Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Edit** (6, #54: the monitor modal pre-filled, only changed fields sent; errors shown in the modal), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
 | Alerts (#50) | the 25 newest webhook deliveries (20) as `TIME`, `EVENT`, `MONITOR`, `STATUS`, `ATTEMPTS`, `HTTP`, `DETAIL` (title, plus the error summary when it failed), headed `ALERTS · <N> RECENT`; `No alert deliveries recorded` when empty | **Test alert** (21): disabled with a `Sending…` label until the delivery, retries included, ends; the outcome is a toast (delivered with its HTTP status and attempts, failed with its summary, or how to configure `PULSEOPS_ALERT_WEBHOOK_URL` on `webhook_not_configured`), then the panels refresh |
-| Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike; findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
+| Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike, headed `LIVE AUDIT REPORTS · <N> TOTAL`, or `· 20 NEWEST OF <N>` with a coverage line when there are more (below); findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
 
 Derived values, computed in the browser only:
 
@@ -1474,9 +1482,26 @@ Derived values, computed in the browser only:
   `enabled=false` monitors whatever their last status.
 - Incidents have no stored severity. The badge is **critical** for an open, unacknowledged
   incident, **warning** for an open, acknowledged one and **ok** once resolved.
-- **Latest audit severity** is the `max_severity` of the newest report.
-- The **severity filter** keeps the loaded reports whose `max_severity` equals the pill (no extra
-  request); an expanded report then shows only that severity's findings.
+- The **Up** caption reads `last check ok` only when the latest check of every up monitor
+  succeeded. A monitor stays `up` while its failures are below the threshold (§8.3), so the caption
+  is `<n> check(s) failed` when an up monitor has a failing streak or its newest run (any trigger)
+  failed, `last check n/a` when a latest check is not known, and `none up` when no monitor is up.
+  The **UP** badge of a monitor in a failing streak says in its tooltip how far it is from an
+  incident.
+- **Uptime** shows two decimals and reads `100.00 %` only when every probe in the window
+  succeeded, by the probe counts of row 12; anything less shows at most `99.99 %`.
+- **Latest audit severity** is the `max_severity` of the newest report when it has a result. A
+  `failed` report shows `FAILED` (crimson), an unfinished one `RUNNING`, and a completed one without
+  a single parsed line and without findings `NO DATA`. Those three show `UNKNOWN` in the severity
+  column and never claim that the rules passed; a completed report with rejected lines says how
+  many lines could not be checked.
+- The **severity filter** keeps the listed reports whose `max_severity` equals the pill (no extra
+  request); an expanded report then shows only that severity's findings. It covers only the 20
+  listed reports. When more are stored, a coverage line above the table says so and gives the
+  number of older critical, warning and failed reports, from the `total` of three row 17 requests
+  (`min_severity=critical`, `min_severity=warning` and `status=failed`, each `limit=1`). Row 17
+  counts in SQL and never reads the `summary` and `findings` payloads. With a pill other than
+  **All** the line also counts the listed reports that have no result and so match no severity.
 - The **TLS** cell shows whole days left, rounded down (`64d`), counted from the browser's
   clock with the §7.3 thresholds: a 6 px amber square from 14 days down, crimson from 7 days
   down, and `exp` (crimson) once expired or when the level is `expired`. `—` for an `http`
@@ -1487,10 +1512,27 @@ Derived values, computed in the browser only:
 
 **Auto-refresh** reloads every panel every 10 s. It is on by default, the choice is kept per tab,
 and a hidden tab skips its ticks. A refresh requested while one is running is queued, never
-dropped, so an action's result always shows. One refresh costs five list requests, one request
-per 200 monitors, one uptime request per monitor (each at most three SQL statements, §8.5) and
-one probe-runs request (`limit=30`) per monitor, which feeds both its heartbeat bar and its
+dropped, so an action's result always shows. One refresh costs five list requests (eight when more
+than 20 audit reports are stored), one request per 200 monitors, one uptime request per monitor
+(each at most three SQL statements, §8.5) and one probe-runs request (`limit=30`) per monitor,
+which feeds both its heartbeat bar and its
 drawer. Changing the time window triggers an immediate refresh.
+
+A refresh patches the Monitors, Incidents and Live audit reports rows in place, matched by
+`data-key` (`patchRows`), so keyboard focus, an open **Evidence** block and a busy row action
+survive it; a busy action ignores further presses until its request ends. When the focused control
+is gone (monitor deleted, incident acknowledged) focus moves to that panel's heading. The
+response-time chart is a `role="slider"` over its checks, whose `aria-valuetext` gives each check's
+time, outcome, HTTP status and latency. Its points are spaced in proportion to `started_at`, so a
+pause shows as a gap; the pointer inspects the nearest check, and the two axis labels include the
+date when the checks span more than one local day.
+
+A failed refresh keeps the last good data and never looks current: the update line turns crimson
+and reads `Update failed · data from <time>`, its square is green only beside loaded, current data
+with **Auto 10s** on (grey beside `Not loaded yet`), and a time window that could not be loaded falls
+back to the one on screen. Before a first successful load the tables read `Could not load data ·
+press Refresh`; only a `401` or **Disconnect** asks for a token there. **System readiness** reads
+`Not ready` only when `/readyz` answered so, and `Unknown · API unreachable` without an answer.
 
 ### 10.3 Public status page (`GET /status`, `GET /api/v1/public/status`, v0.3)
 
@@ -1507,7 +1549,7 @@ third-party asset, read once at import.
   |---|---|
   | `status` | `operational` \| `degraded` \| `major_outage` (`SystemStatus`): `major_outage` when at least one listed monitor is `down` and none is `up`; `degraded` when some are `down` and at least one is `up`; `operational` otherwise, including no monitor at all (`domain/public_status.py`). `unknown` monitors count neither way. |
   | `generated_at` | the server's `clock.now()` |
-  | `monitors[]` | every **enabled** monitor, by `name`: `name`, `status` (`up` \| `down` \| `unknown`), `uptime_24h` and `uptime_7d` (§8.5 rules: scheduled runs only, half-open windows ending now, 3 dp, `null` without runs) and `checks`: the latest 30 **scheduled** runs, **oldest first**, each `{status: up \| down, checked_at}` (`up` only for `success`) |
+  | `monitors[]` | every **enabled** monitor, by `name`: `name`, `status` (`up` \| `down` \| `unknown`), `uptime_24h` and `uptime_7d` (§8.5 rules: scheduled runs only, half-open windows ending now, 3 dp, at most `99.999` after a failure, `null` without runs) and `checks`: the latest 30 **scheduled** runs, **oldest first**, each `{status: up \| down, checked_at}` (`up` only for `success`) |
   | `incidents[]` | the open incidents of enabled monitors, newest first: `monitor_name`, `status` (`open`), `opened_at`, and `title` built as `"<monitor name> is down"` (the stored title names the error, §8.3) |
 
   Never included: monitor ids, URLs, methods, keywords, expected codes or any other
@@ -1530,9 +1572,11 @@ third-party asset, read once at import.
 - **Page.** Title `PulseOps · Status`, the favicon, the dashboard's header mark and bold wordmark
   with a `STATUS` tag, the **Dark / Light** toggle (`pulseops.theme`, shared with the
   dashboard), an overall banner (`All systems operational`, `Degraded service`, `Major outage`,
-  or `Status unavailable` before a first successful load), four KPI cells (services,
-  operational, down, open incidents), a **Services** table (status, name, 30-tick heartbeat,
-  uptime 24 h and 7 d) and an **Incidents** table (status, service, title, opened, duration
+  or `Status unavailable` before a first successful load, when both tables read `Unknown · the
+  status could not be loaded`), four KPI cells (services,
+  operational, down, open incidents; the **Operational** caption follows the §10.2 **Up** rule over
+  the listed scheduled checks, and the banner line counts up services whose latest check failed), a **Services** table (status, name, 30-tick heartbeat,
+  uptime 24 h and 7 d, `100.00 %` only for exactly 100) and an **Incidents** table (status, service, title, opened, duration
   counted from `generated_at`, so a skewed visitor clock is harmless). Same design system as
   §10.2 and the same `≤ 1100 px` / `≤ 768 px` / `≤ 560 px` responsive rules (2-column KPI and
   stacked tables on phones).
