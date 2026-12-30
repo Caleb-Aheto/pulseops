@@ -20,6 +20,7 @@ from tests.conftest import FrozenClock
 from pulseops import __version__
 from pulseops.api.app import create_app
 from pulseops.api.routers import dashboard
+from pulseops.api.routers.health import ReadinessRead
 from pulseops.audit import rules
 from pulseops.core.config import Settings
 from pulseops.domain.enums import AuditStatus, Severity, UptimeWindow
@@ -840,7 +841,7 @@ def test_the_tls_cell_reads_only_monitor_read_fields(page: PageInspector):
     assert (
         row.index("latency.p99")
         < row.index("tlsCell(monitor),")
-        < row.index("timeCell(monitor.last_probe_at, true)")
+        < row.index("lastCheckCell(monitor),")
     )
 
 
@@ -1527,3 +1528,90 @@ def test_chart_points_follow_time_and_the_axis_names_the_day(page: PageInspector
     assert "* (count - 1)" not in chart
     assert "dates[0].toDateString() !== dates[1].toDateString()" in axis
     assert 'month: "short", day: "numeric"' in axis
+
+
+# --- Freshness: a dead worker or a late check never looks healthy (§8.7) -----------------------
+
+
+def test_worker_and_overdue_states_come_from_the_server_not_the_browser_clock(
+    page: PageInspector,
+):
+    script = page.script
+    current = function_body(script, "function isCurrent(monitor) {")
+    ago = function_body(script, "function ago(iso) {")
+    readiness = function_body(script, "async function loadReadiness() {")
+
+    assert "return workerRunning() && !monitor.overdue;" in current
+    assert "overdue" in MonitorRead.model_fields
+    assert {"worker", "worker_last_seen_at", "generated_at"} <= set(ReadinessRead.model_fields)
+    # Ages use the server's time; nothing in the script compares an age with a threshold.
+    assert "Date.now() + state.clockOffset" in ago
+    assert "state.clockOffset = Date.parse(ready.generated_at) - Date.now();" in readiness
+    # Without an answer the worker is not assumed to be alive.
+    assert "state.readiness = null;" in readiness
+    assert "return state.readiness !== null && state.readiness.worker ===" in script
+
+
+def test_the_rows_wait_for_the_worker_state(page: PageInspector):
+    load = function_body(page.script, "async function loadData() {")
+
+    assert load.index("state.readinessLoad,") < load.index("renderMonitors(")
+
+
+def test_the_readiness_card_is_green_only_with_a_live_worker(page: PageInspector):
+    readiness = function_body(page.script, "async function loadReadiness() {")
+
+    assert 'if (workerRunning()) setCard("card-readiness", "Ready", revision, "good");' in readiness
+    assert 'setCard("card-readiness", "No worker", "never seen", "warning")' in readiness
+    assert 'setCard("card-readiness", "Worker stale", ' in readiness
+    assert readiness.count('"good"') == 1
+
+
+def test_stale_monitors_leave_the_up_count_and_both_captions_account_for_them(
+    page: PageInspector,
+):
+    render = function_body(page.script, "function renderMonitors(monitors, uptimes) {")
+
+    assert 'counts[isCurrent(monitor) ? "up" : "stale"] += 1;' in render
+    assert "total - counts.up - counts.stale - counts.down - counts.paused" in render
+    assert '`${counts.stale} ${counts.up ? "more " : ""}stale` : upCaption(up)' in render
+    assert (
+        "`${enabled}: ${counts.up} up, ${counts.stale} stale, ${counts.down} down, "
+        "${unknown} unknown`"
+    ) in render
+    assert len("99 more stale") <= KPI_CAPTION_MAX
+    # The panel is never green around rows that are not current.
+    assert 'counts.down ? "critical" : late ? "warning" : counts.up ? "good" : ""' in render
+
+
+def test_a_stale_up_row_says_so_and_a_down_row_stays_down(page: PageInspector):
+    badge = function_body(page.script, "function statusBadge(monitor) {")
+    cell = function_body(page.script, "function lastCheckCell(monitor) {")
+
+    assert 'monitor.enabled && monitor.status === "up" && !isCurrent(monitor)' in badge
+    assert 'badge("STALE", "warning",' in badge
+    assert "if (!monitor.overdue) return cell;" in cell
+    assert 'cell.dataset.tone = "warning";' in cell
+    assert 'text: "overdue"' in cell
+
+
+def test_the_update_line_never_looks_fresh_without_a_live_worker(page: PageInspector):
+    show = function_body(page.script, "function showUpdated(failed) {")
+
+    assert "const stale = Boolean(at) && !workerRunning();" in show
+    assert "Checks not running · no worker seen" in show
+    assert "Checks stopped · worker last seen" in show
+    assert '.updated[data-state="stale"] { color: var(--warning); }' in stylesheet()
+
+
+def test_every_failed_check_is_red_timeouts_included(page: PageInspector):
+    css = stylesheet()
+
+    for part in ("tick", "focus-dot"):
+        [rule] = re.findall(rf'[^\n]*\.{part}\[data-outcome="timeout"\][^\n]*', css)
+        assert "var(--critical-solid)" in rule, part
+    # Chart markers are drawn only for failed checks: one red rule, with no exception by outcome.
+    [marker] = re.findall(r"\n\.marker \{([^}]*)\}", css)
+    assert "background: var(--critical-solid);" in marker
+    assert ".marker[data-outcome" not in css
+    assert 'timeout: "critical", error: "critical"' in page.script

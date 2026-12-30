@@ -171,6 +171,8 @@ class MonitorRead(BaseModel):
     tls_alert_level: TlsAlertLevel
     created_at: datetime
     updated_at: datetime
+    # Computed, not stored: the scheduled check is late (§8.7). ``MonitorService`` sets it.
+    overdue: bool = False
 
 
 class MonitorDetail(MonitorRead):

@@ -67,6 +67,8 @@ header.top {
 .updated { display: inline-flex; align-items: center; gap: 7px; font: 11px/1 var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .updated::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--neutral-solid); }
 .updated[data-state="live"]::before { background: var(--good-solid); }
+.updated[data-state="stale"] { color: var(--warning); }
+.updated[data-state="stale"]::before { background: var(--warning-solid); }
 .updated[data-state="error"] { color: var(--critical); }
 .updated[data-state="error"]::before { background: var(--critical-solid); }
 .header-rule { flex: none; width: 1px; height: 20px; background: var(--line-strong); }
@@ -81,7 +83,8 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px 24px 40px; display: grid
 .overall { display: grid; gap: 6px; padding: 18px 20px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel);
   --ind: var(--neutral-solid); --title-ink: var(--ink); transition: border-color 0.3s var(--ease); }
 .overall[data-state="operational"] { --ind: var(--good-solid); }
-.overall[data-state="degraded"] { --ind: var(--warning-solid); --title-ink: var(--warning); border-color: color-mix(in srgb, var(--warning-solid) 40%, var(--line)); }
+.overall[data-state="unknown"] { --ind: var(--neutral-solid); }
+.overall[data-state="degraded"], .overall[data-state="stale"] { --ind: var(--warning-solid); --title-ink: var(--warning); border-color: color-mix(in srgb, var(--warning-solid) 40%, var(--line)); }
 .overall[data-state="major_outage"], .overall[data-state="unavailable"] { --ind: var(--critical-solid); --title-ink: var(--critical);
   border-color: color-mix(in srgb, var(--critical-solid) 40%, var(--line)); }
 .overall h2 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 18px; font-weight: 700; line-height: 1.25; letter-spacing: -0.015em;
@@ -125,6 +128,7 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px 24px 40px; display: grid
 section.panel { overflow: hidden; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); --health: var(--neutral-solid); }
 section.panel[data-health="good"] { --health: var(--good-solid); }
 section.panel[data-health="critical"] { --health: var(--critical-solid); }
+section.panel[data-health="warning"] { --health: var(--warning-solid); }
 section.panel > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 0; min-height: 46px; padding: 8px 16px;
   border-bottom: 1px solid var(--line); background: var(--panel-head); }
 section.panel h2 { display: inline-flex; align-items: center; gap: 9px; margin: 0; font: 700 12px/1 var(--mono); letter-spacing: 0.09em;
@@ -159,6 +163,7 @@ td[data-tone="critical"] { color: var(--critical); }
 
 /* --- Heartbeat bar: the latest 30 scheduled checks, oldest left ------------------------ */
 .heartbeat { display: flex; align-items: center; gap: 2px; height: 22px; width: max-content; max-width: 100%; }
+.heartbeat[data-stale] { opacity: 0.45; }
 .tick { flex: none; width: 4px; height: 16px; border-radius: 1px; background: var(--track); }
 .tick[data-status="up"] { background: var(--good-solid); }
 .tick[data-status="down"] { background: var(--critical-solid); }
@@ -277,6 +282,8 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   // setAttribute: this script never builds HTML from strings (ARCHITECTURE §10.3, §15). It
   // sends no token, and localStorage holds nothing but the display theme.
   const REFRESH_MS = 30000;
+  // Without an answer for this long, the last good view is dropped.
+  const EXPIRE_MS = 90000;
   const CHECKS = 30;
   const THEME_KEY = "pulseops.theme";
   const THEMES = ["dark", "light"];
@@ -286,7 +293,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   const pinnedTheme = storedTheme();
   if (pinnedTheme) document.documentElement.dataset.theme = pinnedTheme;
 
-  const state = { loaded: false, inflight: null, lastLoad: 0 };
+  const state = { loaded: false, inflight: null, lastLoad: 0, generatedAt: null, expiry: null };
 
   const $ = (id) => document.getElementById(id);
 
@@ -414,6 +421,30 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     unknown: ["NO DATA", "neutral"],
   };
 
+  // --- Freshness (ARCHITECTURE §8.7): the server decides; the page only reads its answers ----
+
+  // Up when last checked, but checks have stopped or this one is late: not known to be up now.
+  function isOutdated(monitor, data) {
+    return monitor.status === "up" && (data.stale || monitor.overdue);
+  }
+
+  function latestCheckAt(data) {
+    const times = data.monitors.filter((monitor) => monitor.checks.length)
+      .map((monitor) => monitor.checks[monitor.checks.length - 1].checked_at);
+    return times.sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  }
+
+  // The banner's look and title. Amber: something should be checking and is not. Neutral:
+  // there is nothing to report yet.
+  function overallView(data) {
+    if (data.status in OVERALL) return [data.status, OVERALL[data.status]];
+    if (!data.monitors.length) return ["unknown", "No services monitored"];
+    const checked = Boolean(latestCheckAt(data));
+    if (data.stale && checked) return ["stale", "Status unknown: checks have stopped"];
+    if (!data.stale && data.monitors.some((monitor) => monitor.overdue)) return ["stale", "Some checks are delayed"];
+    return ["unknown", checked ? "Waiting for new checks" : "Waiting for the first checks"];
+  }
+
   function setCard(id, value, tone, sub) {
     const card = $(id);
     card.dataset.tone = tone || "neutral";
@@ -429,9 +460,9 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     return up.some((monitor) => !monitor.checks.length) ? "last check n/a" : "last check ok";
   }
 
-  function heartbeat(monitor) {
+  function heartbeat(monitor, outdated) {
     const checks = monitor.checks.slice(-CHECKS);
-    const strip = el("div", { class: "heartbeat", role: "img" });
+    const strip = el("div", { class: "heartbeat", role: "img", "data-stale": outdated });
     for (let index = checks.length; index < CHECKS; index += 1) strip.append(el("span", { class: "tick" }));
     checks.forEach((check, index) => {
       strip.append(el("span", {
@@ -447,32 +478,43 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   }
 
   function renderOverall(data) {
-    const counts = { up: 0, down: 0, unknown: 0 };
-    for (const monitor of data.monitors) counts[monitor.status in counts ? monitor.status : "unknown"] += 1;
+    // Every service lands in exactly one of these, so the cards and the banner line add up.
+    const counts = { up: 0, outdated: 0, down: 0, unknown: 0 };
+    for (const monitor of data.monitors) {
+      if (isOutdated(monitor, data)) counts.outdated += 1;
+      else counts[["up", "down"].includes(monitor.status) ? monitor.status : "unknown"] += 1;
+    }
     const total = data.monitors.length;
     const overall = $("overall");
-    overall.dataset.state = data.status in OVERALL ? data.status : "unavailable";
-    $("overall-title").textContent = OVERALL[data.status] || "Status unknown";
-    let detail = total ? `${counts.up} of ${total} service${total === 1 ? "" : "s"} up` : "No services are monitored yet";
+    const [look, title] = overallView(data);
+    overall.dataset.state = look;
+    $("overall-title").textContent = title;
+    let detail = total ? `${counts.up} of ${total} service${total === 1 ? "" : "s"} up` : "Services appear here once they are being checked";
     if (counts.down) detail += ` · ${counts.down} down`;
-    if (counts.unknown) detail += ` · ${counts.unknown} awaiting a first check`;
-    const up = data.monitors.filter((monitor) => monitor.status === "up");
+    if (counts.outdated) detail += ` · ${counts.outdated} up when last checked`;
+    if (counts.unknown) detail += ` · ${counts.unknown} awaiting a check`;
+    // A known outage keeps its title, so the line below it says that checks have stopped.
+    if (data.stale && counts.down) detail += " · checks have stopped";
+    const up = data.monitors.filter((monitor) => monitor.status === "up" && !isOutdated(monitor, data));
     const failed = up.filter((monitor) => monitor.checks.length && monitor.checks[monitor.checks.length - 1].status !== "up").length;
     if (failed) detail += ` · ${failed} up with a failed latest check`;
     $("overall-detail").textContent = detail;
-    setCard("card-services", total, total ? "ink" : "neutral");
-    setCard("card-up", counts.up, counts.up ? "good" : "neutral", upCaption(up, failed));
+    const watched = data.stale ? "not being checked" : "monitored";
+    setCard("card-services", total, total ? "ink" : "neutral", counts.unknown ? `${counts.unknown} awaiting a check` : watched);
+    setCard("card-up", counts.up, counts.up ? "good" : "neutral",
+      counts.outdated ? `${counts.outdated}${counts.up ? " more:" : ""} no recent data` : upCaption(up, failed));
     setCard("card-down", counts.down, counts.down ? "critical" : "neutral");
-    setCard("card-incidents", data.incidents.length, data.incidents.length ? "critical" : "good");
+    setCard("card-incidents", data.incidents.length, data.incidents.length ? "critical" : data.stale ? "neutral" : "good");
   }
 
   function renderServices(data) {
     const rows = data.monitors.map((monitor) => {
-      const [label, tone] = MONITOR_STATES[monitor.status] || MONITOR_STATES.unknown;
+      const outdated = isOutdated(monitor, data);
+      const [label, tone] = outdated ? ["NO RECENT DATA", "neutral"] : MONITOR_STATES[monitor.status] || MONITOR_STATES.unknown;
       return el("tr", {},
         el("td", { class: "status" }, badge(label, tone)),
         el("td", { class: "monitor" }, el("div", { class: "m-name", text: monitor.name })),
-        el("td", {}, heartbeat(monitor)),
+        el("td", {}, heartbeat(monitor, outdated || data.stale || monitor.overdue)),
         el("td", { class: "num", "data-tone": uptimeTone(monitor.uptime_24h), text: percent(monitor.uptime_24h) }),
         el("td", { class: "num", "data-tone": uptimeTone(monitor.uptime_7d), text: percent(monitor.uptime_7d) }),
       );
@@ -483,7 +525,9 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     $("services-empty").textContent = "No services listed";
     $("services-count").textContent = `${rows.length} listed`;
     const down = data.monitors.some((monitor) => monitor.status === "down");
-    $("services-panel").dataset.health = down ? "critical" : rows.length ? "good" : "";
+    const late = data.monitors.some((monitor) => data.stale || monitor.overdue);
+    const up = data.monitors.some((monitor) => monitor.status === "up");
+    $("services-panel").dataset.health = down ? "critical" : late ? "warning" : up ? "good" : "";
   }
 
   function renderIncidents(data) {
@@ -498,8 +542,10 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     labelCells($("incidents-table"));
     $("incidents-empty").hidden = rows.length > 0;
     $("incidents-empty").textContent = "No open incidents";
+    // Nobody is looking for new ones while checks are stopped.
+    if (data.stale) $("incidents-empty").textContent = "No known open incidents · checks are not running";
     $("incidents-count").textContent = `${rows.length} open`;
-    $("incidents-panel").dataset.health = rows.length ? "critical" : "good";
+    $("incidents-panel").dataset.health = rows.length ? "critical" : data.stale ? "" : "good";
   }
 
   function render(data) {
@@ -530,8 +576,12 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     $("overall-title").textContent = "Status unavailable";
     $("overall-detail").textContent = message;
     for (const id of ["card-services", "card-up", "card-down", "card-incidents"]) setCard(id, "–", "neutral");
+    // These two captions count services; the other two are fixed labels.
+    for (const id of ["card-services", "card-up"]) setCard(id, "–", "neutral", "");
     $("services-body").replaceChildren();
     $("incidents-body").replaceChildren();
+    for (const id of ["services-panel", "incidents-panel"]) $(id).dataset.health = "";
+    for (const id of ["services-count", "incidents-count"]) $(id).textContent = "";
     // Nothing is known yet: an empty table must not read as "no incidents".
     for (const id of ["services-empty", "incidents-empty"]) {
       $(id).hidden = false;
@@ -541,21 +591,53 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
 
   // --- Loading --------------------------------------------------------------------------
 
-  async function loadOnce() {
+  // "Updated" vouches for the checks, not for the request: when they are not running, the line
+  // gives the age of the newest one, by the server's clock.
+  function showUpdated(data) {
     const updated = $("last-updated");
+    const latest = latestCheckAt(data);
+    updated.dataset.state = data.stale ? "stale" : "live";
+    if (!data.stale) updated.textContent = `Updated ${new Date(data.generated_at).toLocaleTimeString()}`;
+    else updated.textContent = latest ? `Checks stopped · last check ${duration(latest, data.generated_at)} ago` : "Checks not running yet";
+    updated.title = `Generated ${formatTime(data.generated_at)}; refreshes every ${REFRESH_MS / 1000} s`;
+  }
+
+  // A page that cannot refresh must not keep saying that all is well. The timer restarts on
+  // every answer and measures elapsed time only, so a wrong visitor clock does not matter. A
+  // hidden tab does not refresh: it goes back to "Checking status…" and loads when it returns.
+  function expire() {
+    state.loaded = false;
+    if (document.hidden) {
+      $("overall").dataset.state = "loading";
+      $("overall-title").textContent = "Checking status…";
+      $("overall-detail").textContent = "Loading the latest checks.";
+      showSkeletons();
+      return;
+    }
+    showUnavailable(`No answer for ${EXPIRE_MS / 1000} s · last status from ${formatTime(state.generatedAt)}`);
+    showFailed(`No answer for ${EXPIRE_MS / 1000} s`);
+  }
+
+  function showFailed(message) {
+    const updated = $("last-updated");
+    updated.dataset.state = "error";
+    updated.textContent = `Update failed · retrying in ${REFRESH_MS / 1000} s`;
+    updated.title = message;
+  }
+
+  async function loadOnce() {
     try {
       const data = await api("GET", "api/v1/public/status");
       render(data);
       state.loaded = true;
-      updated.dataset.state = "live";
-      updated.textContent = `Updated ${new Date(data.generated_at).toLocaleTimeString()}`;
-      updated.title = `Generated ${formatTime(data.generated_at)}; refreshes every ${REFRESH_MS / 1000} s`;
+      state.generatedAt = data.generated_at;
+      showUpdated(data);
+      clearTimeout(state.expiry);
+      state.expiry = setTimeout(expire, EXPIRE_MS);
     } catch (error) {
-      // Keep the last good view, if any, and say that it is stale.
+      // Keep the last good view for up to EXPIRE_MS, and say that it is not fresh.
       if (!state.loaded) showUnavailable(`Could not load the status: ${error.message}`);
-      updated.dataset.state = "error";
-      updated.textContent = `Update failed · retrying in ${REFRESH_MS / 1000} s`;
-      updated.title = error.message;
+      showFailed(error.message);
     }
     state.lastLoad = Date.now();
   }

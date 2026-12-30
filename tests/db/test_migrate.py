@@ -24,12 +24,14 @@ CORE_TABLES = frozenset(
         "audit_reports",
         "alert_deliveries",
         "log_watch_offsets",
+        "worker_heartbeats",
     }
 )
 BASELINE = "88c679eb5481"
 TLS_EXPIRY = "ec4f3bb1b9e7"  # #48: monitors.tls_expires_at and monitors.tls_alert_level
 ALERT_DELIVERIES = "575d9f726d17"  # #50: the alert_deliveries table
 LOG_WATCH_OFFSETS = "e53e3a965238"  # #54: the log_watch_offsets table
+WORKER_HEARTBEATS = "62d7c614ebdd"  # ADR-16: the worker_heartbeats table
 
 
 async def _table_names(engine: AsyncEngine) -> set[str]:
@@ -45,6 +47,7 @@ def test_packaged_scripts_are_one_linear_chain_from_the_core_tables_baseline():
     revisions = list(scripts.walk_revisions())
 
     assert [revision.revision for revision in revisions] == [
+        WORKER_HEARTBEATS,
         LOG_WATCH_OFFSETS,
         ALERT_DELIVERIES,
         TLS_EXPIRY,
@@ -52,13 +55,15 @@ def test_packaged_scripts_are_one_linear_chain_from_the_core_tables_baseline():
     ]
     assert revisions[-1].down_revision is None
     assert revisions[-1].doc == "create core tables"
-    assert revisions[2].down_revision == BASELINE
-    assert revisions[2].doc.startswith("add monitor tls expiry columns")
-    assert revisions[1].down_revision == TLS_EXPIRY
-    assert revisions[1].doc.startswith("create alert deliveries table")
-    assert revisions[0].down_revision == ALERT_DELIVERIES
-    assert revisions[0].doc.startswith("create log watch offsets table")
-    assert migrate.head_revision() == LOG_WATCH_OFFSETS
+    assert revisions[3].down_revision == BASELINE
+    assert revisions[3].doc.startswith("add monitor tls expiry columns")
+    assert revisions[2].down_revision == TLS_EXPIRY
+    assert revisions[2].doc.startswith("create alert deliveries table")
+    assert revisions[1].down_revision == ALERT_DELIVERIES
+    assert revisions[1].doc.startswith("create log watch offsets table")
+    assert revisions[0].down_revision == LOG_WATCH_OFFSETS
+    assert revisions[0].doc.startswith("create worker heartbeats table")
+    assert migrate.head_revision() == WORKER_HEARTBEATS
 
 
 async def _monitor_columns(engine: AsyncEngine) -> dict[str, dict[str, object]]:
@@ -123,7 +128,7 @@ async def test_tls_expiry_revision_downgrades_to_the_baseline_and_back(
     assert await migrate.current_revision(empty_engine) == BASELINE
     assert {"tls_expires_at", "tls_alert_level"}.isdisjoint(await _monitor_columns(empty_engine))
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == LOG_WATCH_OFFSETS
+    assert await migrate.current_revision(empty_engine) == WORKER_HEARTBEATS
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -221,7 +226,7 @@ async def test_alert_deliveries_revision_creates_the_table_and_downgrades_cleanl
     assert "alert_deliveries" not in await _table_names(empty_engine)
     assert await migrate.current_revision(empty_engine) == TLS_EXPIRY
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == LOG_WATCH_OFFSETS
+    assert await migrate.current_revision(empty_engine) == WORKER_HEARTBEATS
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -329,7 +334,7 @@ async def test_log_watch_offsets_revision_creates_the_table_and_downgrades_clean
     assert "log_watch_offsets" not in await _table_names(empty_engine)
     assert await migrate.current_revision(empty_engine) == ALERT_DELIVERIES
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == LOG_WATCH_OFFSETS
+    assert await migrate.current_revision(empty_engine) == WORKER_HEARTBEATS
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -400,3 +405,39 @@ async def test_log_watch_offsets_allow_one_row_per_path_key(empty_engine: AsyncE
 
     with pytest.raises(IntegrityError, match="log_watch_offsets"):
         await _insert_offset(empty_engine, row_id="cccccccccccccccccccccccccccccccc")
+
+
+async def test_worker_heartbeats_revision_starts_empty_and_downgrades_cleanly(
+    empty_engine: AsyncEngine,
+):
+    await migrate.upgrade(empty_engine, LOG_WATCH_OFFSETS)
+    assert "worker_heartbeats" not in await _table_names(empty_engine)
+    await _insert_baseline_monitor(empty_engine)
+
+    await migrate.upgrade(empty_engine, WORKER_HEARTBEATS)
+    async with empty_engine.begin() as connection:
+        # No row: "never reported" is not the same as "stale".
+        assert await connection.scalar(text("SELECT count(*) FROM worker_heartbeats")) == 0
+        await connection.execute(
+            text(
+                "INSERT INTO worker_heartbeats (id, last_seen_at) VALUES (1, '2026-01-01 12:00:00')"
+            )
+        )
+    with pytest.raises(IntegrityError):
+        async with empty_engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO worker_heartbeats (id, last_seen_at)"
+                    " VALUES (2, '2026-01-01 12:00:00')"
+                )
+            )
+
+    await migrate.run_command(
+        empty_engine, lambda config: command.downgrade(config, LOG_WATCH_OFFSETS)
+    )
+    assert "worker_heartbeats" not in await _table_names(empty_engine)
+    async with empty_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT count(*) FROM monitors")) == 1
+    await migrate.upgrade(empty_engine)
+    assert await migrate.current_revision(empty_engine) == WORKER_HEARTBEATS
+    await migrate.run_command(empty_engine, command.check)

@@ -23,6 +23,7 @@ from pulseops.services.public_status import (
     PublicStatusService,
     public_incident_title,
 )
+from pulseops.services.worker_heartbeat import WorkerHeartbeatService
 
 type SessionFactory = async_sessionmaker[AsyncSession]
 
@@ -33,6 +34,12 @@ SECRET_URL = "https://internal-billing.corp.example.test/health?token=s3cr3t-que
 @pytest.fixture
 def service(session_factory: SessionFactory, frozen_clock: FrozenClock) -> PublicStatusService:
     return PublicStatusService(session_factory, frozen_clock)
+
+
+@pytest.fixture
+async def live_worker(session_factory: SessionFactory, frozen_clock: FrozenClock) -> None:
+    """A worker that reported just now."""
+    await WorkerHeartbeatService(session_factory, frozen_clock).beat()
 
 
 @pytest.fixture
@@ -56,6 +63,7 @@ async def add_monitor(
     enabled: bool = True,
     url: str = "https://example.test/health",
     keyword: str | None = None,
+    checked_ago: timedelta = timedelta(0),
 ) -> Monitor:
     async with session_factory() as session, session.begin():
         monitor = Monitor(
@@ -65,7 +73,7 @@ async def add_monitor(
             enabled=enabled,
             status=status,
             created_at=NOW - timedelta(days=30),
-            updated_at=NOW - timedelta(days=30),
+            updated_at=NOW - checked_ago,
         )
         session.add(monitor)
     return monitor
@@ -108,17 +116,20 @@ async def seed(session_factory: SessionFactory, *rows: ProbeRun | Incident) -> N
         session.add_all(rows)
 
 
-async def test_an_empty_installation_is_operational_with_nothing_listed(
+@pytest.mark.usefixtures("live_worker")
+async def test_an_empty_installation_is_unknown_with_nothing_listed(
     service: PublicStatusService,
 ):
     snapshot = await service.snapshot()
 
-    assert snapshot.status is SystemStatus.OPERATIONAL
+    assert snapshot.status is SystemStatus.UNKNOWN
+    assert snapshot.stale is False
     assert snapshot.generated_at == NOW
     assert snapshot.monitors == []
     assert snapshot.incidents == []
 
 
+@pytest.mark.usefixtures("live_worker")
 async def test_enabled_monitors_are_listed_by_name_and_paused_ones_are_left_out(
     service: PublicStatusService, session_factory: SessionFactory
 ):
@@ -146,8 +157,10 @@ async def test_enabled_monitors_are_listed_by_name_and_paused_ones_are_left_out(
         ((MonitorStatus.UP, MonitorStatus.DOWN), SystemStatus.DEGRADED),
         ((MonitorStatus.DOWN, MonitorStatus.UNKNOWN), SystemStatus.MAJOR_OUTAGE),
         ((MonitorStatus.UP, MonitorStatus.UNKNOWN), SystemStatus.OPERATIONAL),
+        ((MonitorStatus.UNKNOWN, MonitorStatus.UNKNOWN), SystemStatus.UNKNOWN),
     ],
 )
+@pytest.mark.usefixtures("live_worker")
 async def test_the_overall_status_comes_from_the_listed_monitors(
     service: PublicStatusService,
     session_factory: SessionFactory,
@@ -158,6 +171,58 @@ async def test_the_overall_status_comes_from_the_listed_monitors(
         await add_monitor(session_factory, f"service-{index}", status=status)
 
     assert (await service.snapshot()).status is expected
+
+
+@pytest.mark.parametrize("ever_reported", [True, False])
+async def test_without_a_live_worker_up_monitors_are_stale_and_not_operational(
+    service: PublicStatusService,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    ever_reported: bool,
+):
+    if ever_reported:
+        await WorkerHeartbeatService(session_factory, frozen_clock).beat()
+        frozen_clock.advance(61)
+    await add_monitor(session_factory, "web")
+
+    snapshot = await service.snapshot()
+
+    assert snapshot.stale is True
+    assert snapshot.status is SystemStatus.UNKNOWN
+    # The last known state is still listed, and 61 s is not overdue for this monitor.
+    assert [(item.status, item.overdue) for item in snapshot.monitors] == [
+        (MonitorStatus.UP, False)
+    ]
+
+
+async def test_a_known_outage_stays_an_outage_without_a_live_worker(
+    service: PublicStatusService, session_factory: SessionFactory
+):
+    await add_monitor(session_factory, "api", status=MonitorStatus.DOWN)
+    await add_monitor(session_factory, "web")
+
+    snapshot = await service.snapshot()
+
+    assert snapshot.stale is True
+    assert snapshot.status is SystemStatus.DEGRADED
+
+
+@pytest.mark.usefixtures("live_worker")
+async def test_one_overdue_monitor_is_enough_to_not_be_operational(
+    service: PublicStatusService, session_factory: SessionFactory
+):
+    await add_monitor(session_factory, "api", checked_ago=timedelta(seconds=161))
+    await add_monitor(session_factory, "web", checked_ago=timedelta(seconds=160))
+    await add_monitor(session_factory, "paused", enabled=False, checked_ago=timedelta(days=9))
+
+    snapshot = await service.snapshot()
+
+    assert snapshot.stale is False
+    assert snapshot.status is SystemStatus.UNKNOWN
+    assert [(item.name, item.overdue) for item in snapshot.monitors] == [
+        ("api", True),
+        ("web", False),
+    ]
 
 
 async def test_uptime_counts_scheduled_runs_in_the_24h_and_7d_windows(
@@ -290,8 +355,15 @@ async def test_the_snapshot_never_carries_internal_detail(
     ):
         assert leak not in payload, leak
     body = json.loads(payload)
-    assert set(body) == {"status", "generated_at", "monitors", "incidents"}
-    assert set(body["monitors"][0]) == {"name", "status", "uptime_24h", "uptime_7d", "checks"}
+    assert set(body) == {"status", "stale", "generated_at", "monitors", "incidents"}
+    assert set(body["monitors"][0]) == {
+        "name",
+        "status",
+        "overdue",
+        "uptime_24h",
+        "uptime_7d",
+        "checks",
+    }
     assert {key for check in body["monitors"][0]["checks"] for key in check} == {
         "status",
         "checked_at",
@@ -299,7 +371,7 @@ async def test_the_snapshot_never_carries_internal_detail(
     assert set(body["incidents"][0]) == {"monitor_name", "status", "opened_at", "title"}
 
 
-async def test_a_snapshot_runs_five_statements_whatever_the_number_of_monitors(
+async def test_a_snapshot_runs_six_statements_whatever_the_number_of_monitors(
     service: PublicStatusService, session_factory: SessionFactory, statements: list[str]
 ):
     first = await add_monitor(session_factory, "service-0", status=MonitorStatus.DOWN)
@@ -318,7 +390,7 @@ async def test_a_snapshot_runs_five_statements_whatever_the_number_of_monitors(
     with_six = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     assert len(snapshot.monitors) == 6
-    assert len(with_one) == len(with_six) == 5
+    assert len(with_one) == len(with_six) == 6
     # The statements read neither the URL nor the error columns.
     for sql in with_six:
         for column in (
@@ -332,7 +404,7 @@ async def test_a_snapshot_runs_five_statements_whatever_the_number_of_monitors(
             assert f".{column}" not in sql, (column, sql)
 
 
-async def test_with_no_enabled_monitor_only_the_monitor_query_runs(
+async def test_with_no_enabled_monitor_only_the_worker_and_monitor_queries_run(
     service: PublicStatusService, session_factory: SessionFactory, statements: list[str]
 ):
     await add_monitor(session_factory, "paused", enabled=False)
@@ -340,4 +412,4 @@ async def test_with_no_enabled_monitor_only_the_monitor_query_runs(
 
     await service.snapshot()
 
-    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 1
+    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 2

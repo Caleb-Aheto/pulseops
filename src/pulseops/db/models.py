@@ -259,3 +259,13 @@ class LogWatchOffset(Base):
         ForeignKey("monitors.id", ondelete="SET NULL"), index=True
     )
     updated_at: Mapped[datetime]
+
+
+class WorkerHeartbeat(Base):
+    """When the worker last reported (ARCHITECTURE §8.7, ADR-16): at most one row, ``id = 1``."""
+
+    __tablename__ = "worker_heartbeats"
+    __table_args__ = (CheckConstraint("id = 1", name="single_row"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    last_seen_at: Mapped[datetime]

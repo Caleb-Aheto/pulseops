@@ -23,12 +23,16 @@ class PublicCheck(BaseModel):
 
 
 class PublicMonitor(BaseModel):
-    """One enabled monitor: its name, state, 24 h and 7 d uptime and its latest checks."""
+    """One enabled monitor: its name, state, 24 h and 7 d uptime and its latest checks.
+
+    ``overdue`` means that its scheduled check is late, so ``status`` is only the last known one.
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
     name: str
     status: MonitorStatus
+    overdue: bool
     uptime_24h: float | None
     uptime_7d: float | None
     checks: list[PublicCheck]
@@ -46,11 +50,15 @@ class PublicIncident(BaseModel):
 
 
 class PublicStatusRead(BaseModel):
-    """``GET /api/v1/public/status``: the overall state, the enabled monitors and open incidents."""
+    """``GET /api/v1/public/status``: the overall state, the enabled monitors and open incidents.
+
+    ``stale`` means that checks are not running, so every state below is only the last known one.
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
     status: SystemStatus
+    stale: bool
     generated_at: datetime
     monitors: list[PublicMonitor]
     incidents: list[PublicIncident]

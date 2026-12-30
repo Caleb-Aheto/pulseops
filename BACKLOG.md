@@ -943,6 +943,33 @@ thresholds, redirects or the cooldown from the dashboard, and the v0.3.0 version
 
 ---
 
+## Unreleased
+
+### Worker heartbeat and freshness (no GitHub issue)
+
+**Goal:** a dead worker, a late check or an installation with nothing checked never looks healthy on
+`/status` or `/dashboard`.
+
+**Scope** (ARCHITECTURE §8.7, §10.2, §10.3, ADR-16)
+- Alembic revision `62d7c614ebdd`: single-row table `worker_heartbeats`; a `heartbeat` worker job
+  every 15 s.
+- `/readyz` reports the worker (still 200), `MonitorRead.overdue`, `PublicStatusRead.stale`,
+  `PublicMonitor.overdue`, and the overall public status `unknown`.
+- Stale, overdue, unknown and empty states on both pages; the status page drops its last view
+  after 90 s without an answer; timeouts are red on both pages.
+
+**Out of scope:** alerting on a dead worker, detecting duplicate workers, a CLI view of the
+heartbeat, a `pulseops db downgrade` command and configurable thresholds.
+
+**Acceptance criteria**
+- [x] A stale or missing worker never reads `operational`, `Ready` or `Updated`.
+- [x] Zero monitors and all-unknown monitors read `unknown`.
+- [x] **Last check** marks a check that is late for its monitor's own interval.
+- [x] The heartbeat runs while every probe slot is busy.
+- [x] The migration downgrades cleanly; `alembic check` is clean.
+
+---
+
 ## Icebox (post-v0.1; not scheduled)
 
 - Notifications beyond the #40 webhook: email, several targets, per-monitor routing and alert

@@ -7,6 +7,42 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Upgrading from 0.3.0:** one new Alembic revision (`62d7c614ebdd`, table `worker_heartbeats`); run
+`pulseops db upgrade` before starting the new API and worker. **Rolling back:** an older image does
+not start on the newer schema and `pulseops db` has no downgrade command, so run
+`uv run alembic downgrade e53e3a965238` from a checkout of this version, with
+`PULSEOPS_DATABASE_URL` set, **before** going back to the older image. It drops only that table, whose
+one row is a timestamp.
+
+### Added
+
+- **Worker heartbeat and freshness**: the worker records a heartbeat every 15 s, and is reported
+  stale after 60 s without one. A monitor is **overdue** when its scheduled check is late by its
+  own interval and timeout. `/readyz` gains `worker` (`ok`, `stale`, `never`),
+  `worker_last_seen_at` and `generated_at`, and still answers 200 without a worker; monitor
+  responses and `--json` gain `overdue`; `GET /api/v1/public/status` gains `stale` and, per
+  monitor, `overdue`. No new setting or dependency.
+- `GET /api/v1/audit-reports` takes a `status` filter (`running`, `completed`, `failed`) (#64).
+
+### Changed
+
+- **`GET /api/v1/public/status` can answer `status: "unknown"`**: with no monitors, none checked
+  yet, a stale or missing worker, or an overdue check. These used to read `operational`.
+- The dashboard and the status page no longer look healthy when nothing is being checked: up
+  monitors become `STALE` / `NO RECENT DATA` and leave the up count, the banner and the update line
+  say that checks have stopped, and overdue checks are marked. Known outages stay visible.
+- The status page reads `Status unavailable` after 90 s without an answer.
+- After a worker restart the status page reads `Waiting for new checks`, not `All systems
+  operational`, until a first check succeeds.
+- Timeouts are red on the dashboard's heartbeat bars, charts and badges, as on the status page;
+  amber now means stale, overdue or expiring.
+
+### Fixed
+
+- Uptime is capped at `99.999` after any failed check, so it never rounds up to 100 % (#64).
+- The dashboard no longer shows a failed refresh, an unverified token or an unknown last check as
+  current, connected or ok (#64).
+
 ## [0.3.0] - 2026-12-17
 
 The third release, still beta: PulseOps now tracks TLS certificate expiry, retries webhook alerts

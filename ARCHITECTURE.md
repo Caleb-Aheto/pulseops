@@ -4,7 +4,8 @@
 > webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3), reliable
 > alerts (§8.6: retries, delivery history and a test alert), the public status page with a
 > responsive dashboard (§10.2, §10.3), editing monitors from the dashboard (§10.2) and
-> restart-safe live log watcher offsets (§12.5, ADR-15).
+> restart-safe live log watcher offsets (§12.5, ADR-15). After v0.3: the worker heartbeat and
+> freshness rules (§8.7, ADR-16).
 > This is the source of truth
 > for structure, data model, API contract and runtime rules. Code that disagrees with this
 > document is a bug **in one of them**: fix the code, or change this document in the same PR and
@@ -153,7 +154,8 @@ against a set of deterministic rules.
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
 | Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE, or a worse TLS alert level) or `LogWatcher.poll_once()` (warning or critical report) → **after the commit** `AlertNotifier.notify()` → background `POST` to `PULSEOPS_ALERT_WEBHOOK_URL`, retried on transient failures → one `alert_deliveries` row (§8.6) |
 | Test alert | API `POST /alerts/test`, CLI `alert test` or the dashboard's **Test alert** → `AlertDeliveryService.send_test()` → the same delivery and retry path, awaited → one `alert_deliveries` row, returned (§8.6) |
-| Public status | Browser `GET /status` (static page, no auth) → the page's script calls `GET /api/v1/public/status` anonymously every 30 s → `PublicStatusService.snapshot()` → five read-only statements: enabled monitors' ids, names and states; 24 h and 7 d scheduled-run counts; the latest 30 scheduled outcomes; open incidents (§10.3) |
+| Public status | Browser `GET /status` (static page, no auth) → the page's script calls `GET /api/v1/public/status` anonymously every 30 s → `PublicStatusService.snapshot()` → six read-only statements: the worker's heartbeat; enabled monitors' ids, names, states and schedules; 24 h and 7 d scheduled-run counts; the latest 30 scheduled outcomes; open incidents (§10.3) |
+| Worker heartbeat | Worker job `heartbeat` every 15 s → `WorkerHeartbeatService.beat()` → the one `worker_heartbeats` row → read by `/readyz` and `GET /api/v1/public/status`, which judge its age (§8.7) |
 | Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` (or `localStorage` when remembered) → the same routers and services as any API client (§10.2) |
 
 ---
@@ -164,7 +166,7 @@ against a set of deterministic rules.
 |---|---|---|---|
 | CLI | `pulseops <cmd>` | Admin, local checks, audits, live log watches, migrations | ad hoc |
 | API | `pulseops serve` | HTTP API, health/readiness | 1..N (stateless) |
-| Worker | `pulseops worker` | Scheduling, probing, TLS expiry inspection (§7.3), incident evaluation, retention, log watching (`PULSEOPS_WATCH_PATHS`), webhook alerts (`PULSEOPS_ALERT_WEBHOOK_URL`) | **exactly 1** |
+| Worker | `pulseops worker` | Scheduling, probing, TLS expiry inspection (§7.3), incident evaluation, retention, a 15 s heartbeat (§8.7), log watching (`PULSEOPS_WATCH_PATHS`), webhook alerts (`PULSEOPS_ALERT_WEBHOOK_URL`) | **exactly 1** |
 | Migrations | `pulseops db upgrade` | Alembic upgrade to `head` | once per deploy, before API and worker start |
 
 **Topologies**
@@ -183,10 +185,13 @@ against a set of deterministic rules.
   refuses to combine it with `--workers > 1`.
 - Running two schedulers against one database causes duplicate probes. v0.1 does not guard
   against this beyond documenting it (ADR-2). Startup logs a `worker.started` event with host
-  and PID to make duplicates visible.
+  and PID to make duplicates visible. The heartbeat (§8.7) does not detect them either: two
+  workers write the same row.
 - **Containers** (`Dockerfile`, `compose.yaml`): one image runs every role. Compose starts
   `postgres` (healthy) → `api` (runs `pulseops db upgrade` once, then `serve`; healthy when
-  `/readyz` is 200) → `worker`. The api is published on `127.0.0.1:8000` only. Containers run
+  `/readyz` is 200) → `worker`. Because the worker waits for the api, `/readyz` reports a missing
+  or stale worker in its body and still answers 200 (§8.7): a 503 would keep the worker from ever
+  starting. The api is published on `127.0.0.1:8000` only. Containers run
   as `pulseops` (uid/gid 10001) with a read-only root filesystem, `cap_drop: [ALL]` and
   `no-new-privileges`. The project is installed into the image's venv as a non-editable wheel,
   which therefore ships the Alembic `env.py`, `script.py.mako` and every revision. Before
@@ -269,11 +274,12 @@ pulseops/
 │   │   ├── incident_policy.py        # pure state machine: evaluate(...) -> Decision (§8)
 │   │   ├── tls_policy.py             # TLS expiry thresholds and alert dedup (§7.3)
 │   │   ├── public_status.py          # overall status and public check rules (§10.3)
+│   │   ├── freshness.py              # worker stale and check overdue rules (§8.7)
 │   │   └── stats.py                  # percentile(), uptime_pct(), window overlap math
 │   ├── db/
 │   │   ├── base.py                   # Base, naming convention, UTCDateTime, JSONType, str_enum
 │   │   ├── models.py                 # Monitor, ProbeRun, Incident, AuditReport, AlertDelivery,
-│   │   │                             #   LogWatchOffset
+│   │   │                             #   LogWatchOffset, WorkerHeartbeat
 │   │   ├── engine.py                 # create_engine(settings), SQLite pragmas, session factory
 │   │   ├── migrate.py                # upgrade(), current_revision(), is_at_head() (Alembic API)
 │   │   └── migrations/
@@ -282,13 +288,15 @@ pulseops/
 │   │       └── versions/             # 88c679eb5481 core tables → ec4f3bb1b9e7 TLS expiry
 │   │                                 #   → 575d9f726d17 alert_deliveries
 │   │                                 #   → e53e3a965238 log_watch_offsets
+│   │                                 #   → 62d7c614ebdd worker_heartbeats
 │   ├── repositories/
 │   │   ├── monitors.py
 │   │   ├── probe_runs.py
 │   │   ├── incidents.py
 │   │   ├── audit_reports.py
 │   │   ├── alert_deliveries.py
-│   │   └── log_watch_offsets.py
+│   │   ├── log_watch_offsets.py
+│   │   └── worker_heartbeats.py
 │   ├── schemas/                      # Pydantic v2 I/O models shared by API and CLI --json
 │   │   ├── common.py                 # Page[T], ProblemDetail
 │   │   ├── monitors.py               # MonitorCreate, MonitorUpdate, MonitorRead, MonitorDetail
@@ -307,6 +315,7 @@ pulseops/
 │   │   ├── log_watch.py              # LogTailer, LogWatcher, parse_watch_paths (§12.5)
 │   │   ├── log_watch_offsets.py      # load/save each watched file's position (§12.5, ADR-15)
 │   │   ├── health.py                 # check_readiness(): DB reachable + at head (/readyz)
+│   │   ├── worker_heartbeat.py       # beat() by the worker, liveness() for /readyz (§8.7)
 │   │   ├── retention.py              # prune probe_runs and alert_deliveries past retention
 │   │   ├── alerts.py                 # Alert builders, WebhookNotifier with retries (§8.6)
 │   │   ├── alert_deliveries.py       # record and list deliveries, send_test() (§8.6)
@@ -407,6 +416,9 @@ delivery history. It references nothing else.
 `path_key`, with the file identity (`file_device`, `file_inode`), the `byte_offset` and an
 optional `monitor_id` with `ON DELETE SET NULL`, so deleting the watch's monitor keeps the
 position. It references nothing else.
+
+`worker_heartbeats` (§8.7, ADR-16) holds at most one row, `id = 1`: when the worker last reported.
+It references nothing. No row means that no worker has ever reported to this database.
 
 ### 6.2 Portable type conventions
 
@@ -852,6 +864,14 @@ class LogWatchOffset(Base):  # v0.3, §12.5, ADR-15: one watched file's saved po
         ForeignKey("monitors.id", ondelete="SET NULL"), index=True
     )
     updated_at: Mapped[datetime]
+
+
+class WorkerHeartbeat(Base):  # §8.7, ADR-16: when the worker last reported, at most one row
+    __tablename__ = "worker_heartbeats"
+    __table_args__ = (CheckConstraint("id = 1", name="single_row"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    last_seen_at: Mapped[datetime]
 ```
 
 ### 6.4 Invariants
@@ -867,6 +887,7 @@ class LogWatchOffset(Base):  # v0.3, §12.5, ADR-15: one watched file's saved po
 | I7 | Monitor runtime-state columns (status, streaks, `last_*`, `tls_*`) are written only by `ProbeService` | Code review + `tests/test_architecture.py` grep rule |
 | I8 | `alert_deliveries.error_summary` never holds the webhook URL or any part of it | Built from status codes and error classes only, then scrubbed (§8.6); tests |
 | I9 | `log_watch_offsets.byte_offset` never passes a line that was not handed to an audit (or deliberately skipped, §12.5): it is written only after the batch is handled and stops before a buffered unfinished line | `LogWatcher` saves `LogTailer.committed_offset` after the batch; watcher and worker restart tests |
+| I10 | `worker_heartbeats` holds at most one row | CHECK `single_row` (`id = 1`) |
 
 ### 6.5 Engine and session rules
 
@@ -1089,7 +1110,7 @@ Applying a decision (`IncidentService.apply`, same transaction as the `ProbeRun`
 | Probe retry backoff | `PULSEOPS_PROBE_RETRIES` (1), `PULSEOPS_PROBE_RETRY_BACKOFF_SECONDS` (0.5) | Exponential backoff for retryable errors only, bounded by 80 % of the interval. |
 | Scheduler overlap | n/a | `max_instances=1`, `coalesce=True`, `misfire_grace_time = max(1, interval // 2)`: a slow probe never stacks. |
 | Scheduler jitter | n/a | First run at `now + uniform(0, min(interval, 30))`; `IntervalTrigger(jitter=min(5, interval // 10))`. |
-| Pause / resume | n/a | Pausing removes the job within one reconcile cycle and does **not** touch incidents. When the reconciler re-adds a job it calls `ProbeService.reset_streaks()`: streaks become 0, and status becomes `UNKNOWN` unless an incident is open (then `DOWN`). |
+| Pause / resume | n/a | Pausing removes the job within one reconcile cycle and does **not** touch incidents. When the reconciler re-adds a job it calls `ProbeService.reset_streaks()`: streaks become 0, and status becomes `UNKNOWN` unless an incident is open (then `DOWN`). Starting the worker re-adds every job, so after a restart up monitors read `UNKNOWN` until their next check. |
 | Config change | n/a | Interval changes are rescheduled on the next reconcile. Threshold changes apply from the next probe. |
 
 ### 8.5 Telemetry definitions (`UptimeService`)
@@ -1232,6 +1253,42 @@ POST /alerts/test · alert test ─► AlertDeliveryService.send_test() ─► w
     `&`, `<` and `>` as Slack requires. `allowed_mentions` stops Discord from turning any text
     into a ping. Any other receiver can ignore these three fields.
 
+### 8.7 Freshness: worker heartbeat and overdue checks (`domain/freshness.py`, `services/worker_heartbeat.py`)
+
+A stored status says what the last check found, not that anyone is still checking. Two rules, both
+decided by the server's clock, tell the difference (ADR-16):
+
+| Question | Rule | Result |
+|---|---|---|
+| Is the worker alive? | no heartbeat row | `never` |
+| | `abs(now − last_seen_at) ≤ 60 s` | `ok` |
+| | otherwise | `stale` |
+| Is a monitor's check late? | `enabled` and `now − updated_at > interval + min(interval, 4 × timeout) + 60 s` | `overdue` |
+
+- **Heartbeat.** The worker's `heartbeat` job writes `last_seen_at` at startup and then every 15 s,
+  so three beats in a row may be lost before the worker is stale. It is an ordinary guarded job
+  (§9.3) with `coalesce=True` and `max_instances=1` (§8.4): a failed beat logs
+  `worker.job_error` and stops nothing. Every job is its own asyncio task and the probe slots
+  (`PULSEOPS_MAX_CONCURRENT_PROBES`) are taken inside the prober, so slow or retrying probes never hold a
+  heartbeat back. Stopping writes nothing: the row ages the same way after a stop and a crash.
+- **Overdue allowance.** One interval, the longest a probe with retries can take (up to 4
+  attempts, never more than the interval, §7.1), and 60 s for the reconcile cycle, the first-run
+  delay, jitter and backoff. A 60 s monitor with a 10 s timeout is overdue after 160 s, an hourly
+  one after 3 700 s.
+- **Measured from `updated_at`**, which every scheduled probe moves, whatever its outcome, and
+  which also moves when a monitor is created, edited, resumed or (re)scheduled by the worker. A
+  brand-new or resumed monitor and a restarted worker therefore get a full allowance. A **manual**
+  probe does not move it. A paused monitor is never overdue.
+- **Cold start.** Before the first heartbeat the worker is `never`, which is not healthy: there is
+  no grace period for it, because a live worker beats as soon as it starts.
+- **Effect.** `/readyz` reports the worker's state but stays 200 (§3). `MonitorRead.overdue`,
+  `PublicMonitor.overdue` and `PublicStatusRead.stale` carry the results. The overall public status
+  is never `operational` with a stale or missing worker or an overdue check (§10.3), and neither
+  page shows a healthy state for one (§10.2, §10.3). Incidents, uptime and alerts are unchanged: a
+  dead worker opens no incident and sends no alert.
+- **Clocks.** The API and the worker compare each other's timestamps, so hosts must keep their
+  clocks within a minute (NTP). A heartbeat more than 60 s in the future is `stale`, not `ok`.
+
 ---
 
 ## 9. Error handling
@@ -1318,7 +1375,7 @@ later than `until`, is a 422 `validation_error`.
 | # | Method | Path | Purpose | Request | Success | Errors |
 |---|---|---|---|---|---|---|
 | 1 | GET | `/healthz` | Liveness | n/a | `200 {"status":"ok"}` | n/a |
-| 2 | GET | `/readyz` | DB reachable and migrations at head | n/a | `200 {"status":"ready","revision":"…"}` | 503 |
+| 2 | GET | `/readyz` | DB reachable and migrations at head | n/a | `200 {"status":"ready","revision":"…","worker":"ok\|stale\|never","worker_last_seen_at":"…"\|null,"generated_at":"…"}`; a stale or missing worker is still 200 (§8.7) | 503 |
 | 3 | GET | `/api/v1/monitors` | List monitors (by `name`) | `enabled?`, `status?`, `limit`, `offset` | `200 Page[MonitorRead]` | 401, 422 |
 | 4 | POST | `/api/v1/monitors` | Create a monitor | `MonitorCreate` | `201 MonitorRead` + `Location` | 401, 409 `monitor_name_taken`, 422 |
 | 5 | GET | `/api/v1/monitors/{monitor_id}` | Get one | n/a | `200 MonitorRead` | 401, 404 |
@@ -1368,7 +1425,8 @@ cross-field rules against the merged state in the service, and returns 422 when 
 `MonitorRead` adds `id`, `status`, `consecutive_failures`, `consecutive_successes`,
 `last_probe_at`, `last_status_change_at`, `tls_expires_at` (ISO-8601 `Z` or `null`),
 `tls_alert_level` (`none | warning | critical | expired`, §7.3), `created_at` and
-`updated_at`. The TLS fields are read-only: `MonitorCreate` and `MonitorUpdate` reject them (422).
+`updated_at`, and the computed `overdue` (§8.7). The TLS fields and `overdue` are read-only:
+`MonitorCreate` and `MonitorUpdate` reject them (422).
 
 `UptimeRead`: `{monitor_id, window, start, end, total_probes, successful_probes, uptime_pct,
 latency_ms: {p50, p95, p99} | null, incident_count, downtime_seconds}`.
@@ -1471,7 +1529,7 @@ dependency. The template is read once at import and shipped in the wheel.
 | Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. The tag reads **Connected** only after a load succeeded (`Token saved · checking…` before that), `API error · HTTP <status>` when the API answered with an error, `Unexpected response` when the answer was not the API's, and `Unreachable` only when there was no HTTP answer. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
 | Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `open incident`, `not scheduled`; **Last audit** shows the report's age, `5 min ago`), and are empty until data loads; the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
-| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, coloured by outcome, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Edit** (6, #54: the monitor modal pre-filled, only changed fields sent; errors shown in the modal), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
+| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, green for success and red for every failed outcome, timeouts included, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Edit** (6, #54: the monitor modal pre-filled, only changed fields sent; errors shown in the modal), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
 | Alerts (#50) | the 25 newest webhook deliveries (20) as `TIME`, `EVENT`, `MONITOR`, `STATUS`, `ATTEMPTS`, `HTTP`, `DETAIL` (title, plus the error summary when it failed), headed `ALERTS · <N> RECENT`; `No alert deliveries recorded` when empty | **Test alert** (21): disabled with a `Sending…` label until the delivery, retries included, ends; the outcome is a toast (delivered with its HTTP status and attempts, failed with its summary, or how to configure `PULSEOPS_ALERT_WEBHOOK_URL` on `webhook_not_configured`), then the panels refresh |
 | Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike, headed `LIVE AUDIT REPORTS · <N> TOTAL`, or `· 20 NEWEST OF <N>` with a coverage line when there are more (below); findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
@@ -1534,6 +1592,24 @@ back to the one on screen. Before a first successful load the tables read `Could
 press Refresh`; only a `401` or **Disconnect** asks for a token there. **System readiness** reads
 `Not ready` only when `/readyz` answered so, and `Unknown · API unreachable` without an answer.
 
+**Freshness** (§8.7). The page never decides that something is late: it reads `worker` from
+`/readyz` and `overdue` from each `MonitorRead`, and counts ages from `generated_at`, so a skewed
+browser clock is harmless. Amber means "not being checked", red means "failed":
+
+| State | Readiness card | Rows | Update line |
+|---|---|---|---|
+| Worker `ok` | `Ready`, green | as stored | `Updated <time>`, green with **Auto 10s** on |
+| Worker `stale` | `Worker stale` · `seen 4 min ago`, amber | up rows become `STALE` | `Checks stopped · worker last seen …`, amber |
+| Worker `never` | `No worker` · `never seen`, amber | up rows become `STALE` | `Checks not running · no worker seen`, amber |
+| `/readyz` failed | `Unknown` or `Not ready`, red | up rows become `STALE` | `Loaded <time> · worker state unknown`, amber |
+| Monitor `overdue` | unchanged | an up row becomes `STALE`; **Last check** turns amber and adds `overdue` | unchanged |
+
+`DOWN` and `UNKNOWN` rows keep their badge. Heartbeat bars of rows that are not current are dimmed.
+`STALE` monitors leave the **Up** count, whose caption then says where they went (`2 more stale`,
+or `3 stale` with none up); **Monitors** reads `N enabled · M unknown`, and its tooltip lists up,
+stale, down and unknown, which always add up to the enabled count. The Monitors panel is green only
+when every enabled monitor is current, at least one is up and none is down.
+
 ### 10.3 Public status page (`GET /status`, `GET /api/v1/public/status`, v0.3)
 
 A read-only page for people who must see service health but must not hold the API token
@@ -1542,14 +1618,16 @@ dashboard (§10.2): one self-contained page, inline CSS and vanilla JavaScript, 
 third-party asset, read once at import.
 
 - **Data boundary.** `GET /api/v1/public/status` returns `PublicStatusRead`, built by
-  `PublicStatusService.snapshot()`, which reads only monitor ids, names and states, scheduled
-  run times and outcomes, and open-incident times. Nothing else can reach it:
+  `PublicStatusService.snapshot()`, which reads only monitor ids, names, states and schedules,
+  scheduled run times and outcomes, open-incident times and the worker's heartbeat. The schedules
+  and the heartbeat leave it only as two booleans, `overdue` and `stale`. Nothing else can reach it:
 
   | Field | Content |
   |---|---|
-  | `status` | `operational` \| `degraded` \| `major_outage` (`SystemStatus`): `major_outage` when at least one listed monitor is `down` and none is `up`; `degraded` when some are `down` and at least one is `up`; `operational` otherwise, including no monitor at all (`domain/public_status.py`). `unknown` monitors count neither way. |
+  | `status` | `operational` \| `degraded` \| `major_outage` \| `unknown` (`SystemStatus`, `domain/public_status.py`), first match wins: `major_outage` when at least one listed monitor is `down` and none is `up`; `degraded` when some are `down` and at least one is `up`; `unknown` when `stale` is true, any listed monitor is `overdue`, or none is `up` (no monitor at all included); else `operational`. `unknown` monitors count neither way. |
+  | `stale` | `true` when the worker's state is not `ok` (§8.7): every state below is only the last known one |
   | `generated_at` | the server's `clock.now()` |
-  | `monitors[]` | every **enabled** monitor, by `name`: `name`, `status` (`up` \| `down` \| `unknown`), `uptime_24h` and `uptime_7d` (§8.5 rules: scheduled runs only, half-open windows ending now, 3 dp, at most `99.999` after a failure, `null` without runs) and `checks`: the latest 30 **scheduled** runs, **oldest first**, each `{status: up \| down, checked_at}` (`up` only for `success`) |
+  | `monitors[]` | every **enabled** monitor, by `name`: `name`, `status` (`up` \| `down` \| `unknown`), `overdue` (§8.7), `uptime_24h` and `uptime_7d` (§8.5 rules: scheduled runs only, half-open windows ending now, 3 dp, at most `99.999` after a failure, `null` without runs) and `checks`: the latest 30 **scheduled** runs, **oldest first**, each `{status: up \| down, checked_at}` (`up` only for `success`) |
   | `incidents[]` | the open incidents of enabled monitors, newest first: `monitor_name`, `status` (`open`), `opened_at`, and `title` built as `"<monitor name> is down"` (the stored title names the error, §8.3) |
 
   Never included: monitor ids, URLs, methods, keywords, expected codes or any other
@@ -1559,10 +1637,10 @@ third-party asset, read once at import.
   incidents are left out entirely**, the usual status-page behaviour for a service that is not
   being watched, so an internal monitor can be hidden by pausing it. Monitor **names are
   public** on this page.
-- **Cost.** At most five SQL statements per request, whatever the number of monitors: the
-  enabled monitors (id, name, status only), one grouped count per window, one `UNION ALL` of
+- **Cost.** At most six SQL statements per request, whatever the number of monitors: the
+  worker's heartbeat, the enabled monitors (id, name, status and schedule only), one grouped count per window, one `UNION ALL` of
   per-monitor `LIMIT 30` queries on the `(monitor_id, started_at)` index, and the open
-  incidents. With no enabled monitor only the first runs. Responses carry
+  incidents. With no enabled monitor only the first two run. Responses carry
   `Cache-Control: max-age=15` (no `public`, so a shared cache never reuses it for a request with
   credentials).
 - **Auth and switch.** Both routes are unauthenticated even with `PULSEOPS_API_TOKEN` set:
@@ -1572,18 +1650,29 @@ third-party asset, read once at import.
 - **Page.** Title `PulseOps · Status`, the favicon, the dashboard's header mark and bold wordmark
   with a `STATUS` tag, the **Dark / Light** toggle (`pulseops.theme`, shared with the
   dashboard), an overall banner (`All systems operational`, `Degraded service`, `Major outage`,
-  or `Status unavailable` before a first successful load, when both tables read `Unknown · the
-  status could not be loaded`), four KPI cells (services,
+  one of the `unknown` titles below, or `Status unavailable` without a current answer, when both
+  tables read `Unknown · the status could not be loaded`), four KPI cells (services,
   operational, down, open incidents; the **Operational** caption follows the §10.2 **Up** rule over
   the listed scheduled checks, and the banner line counts up services whose latest check failed), a **Services** table (status, name, 30-tick heartbeat,
   uptime 24 h and 7 d, `100.00 %` only for exactly 100) and an **Incidents** table (status, service, title, opened, duration
   counted from `generated_at`, so a skewed visitor clock is harmless). Same design system as
   §10.2 and the same `≤ 1100 px` / `≤ 768 px` / `≤ 560 px` responsive rules (2-column KPI and
   stacked tables on phones).
+- **Unknown status** (§8.7). The banner says why, first match wins: `No services monitored`;
+  `Status unknown: checks have stopped` (`stale`, with earlier checks; amber); `Some checks are
+  delayed` (an `overdue` monitor; amber); `Waiting for new checks` (earlier checks but no up
+  monitor, such as just after a worker restart); `Waiting for the first checks`. A known outage
+  keeps its title and its line adds `checks have stopped`. An up service that is not current reads
+  `NO RECENT DATA`, leaves the **Operational** count (`2 no recent data`, or `1 more: no recent data` beside a non-zero count) and has a dimmed
+  heartbeat; **Services** reads `N awaiting a check` when some are `unknown`,
+  else `not being checked` with `stale`. With `stale` the
+  update line is amber and gives the age of the newest check, counted from `generated_at`.
 - **Script.** It fetches `api/v1/public/status` (relative, `credentials: "omit"`, no
   `Authorization` header) every 30 s while the tab is visible, and at once when a tab comes
   back after a longer while; a failed refresh keeps the last good view and marks the update
-  line as failed. It holds no token: `localStorage` keeps only `pulseops.theme` (`dark` or
+  line as failed, but only for 90 s after the last answer: then the page reads `Status
+  unavailable` until a refresh succeeds. That timer measures elapsed time, so the visitor's clock
+  does not matter; a tab hidden that long returns to `Checking status…`. The page holds no token: `localStorage` keeps only `pulseops.theme` (`dark` or
   `light`) and `sessionStorage` is unused. Every value reaches the DOM through `textContent`,
   `createElement` or `setAttribute`, with the same banned sinks as the dashboard.
 - **Headers.** Exactly the dashboard's (§10.2): the nonce CSP with a fresh nonce per response,
@@ -1883,7 +1972,8 @@ worker start: log_watch_offsets ─► LogTailer.resume()                       
   host only, attempts, status_code or error_class; `abandoned` on a retry cut short at
   shutdown), `alert.retrying` (alert_event, host, attempt, delay_seconds, status_code or
   error_class), `alert.record_failed` (alert_event, delivery_id, error_class),
-  `alert.test_sent` (delivery_id, status, attempts), `worker.started|stopped|reconciled|job_error`,
+  `alert.test_sent` (delivery_id, status, attempts), `worker.started|stopped|reconciled|job_error`
+  (a failed heartbeat is a `job_error` with `job="heartbeat"`; a good one logs nothing),
   `retention.pruned` (deleted, alert_deliveries_deleted, cutoff, retention_days), `api.request` (method, path template, status, duration_ms, request_id),
   `api.internal_error` (error_class, method, path, request_id, with traceback; §9.2 unhandled).
 - Secrets (`api_token`, DB password, the alert webhook URL) are never logged. The DB URL is
@@ -1910,12 +2000,12 @@ worker start: log_watch_offsets ─► LogTailer.resume()                       
   `sessionStorage`, so serve nothing else from that origin.
 - **Public status** (§10.3, ADR-14): `/status` and `/api/v1/public/status` are anonymous by
   design, even with a token configured. They disclose only enabled monitors' names and up/down
-  states, 24 h and 7 d uptime, the times and up/down result of their latest 30 scheduled checks
-  and when their open incidents started: never a URL, keyword, error text, status code,
+  states, whether checks are running and on time, 24 h and 7 d uptime, the times and up/down
+  result of their latest 30 scheduled checks and when their open incidents started: never a URL, keyword, error text, status code,
   latency, TLS detail, audit, delivery or setting, enforced by reading only those columns and by
   leakage tests. Monitor names are therefore public: name monitors accordingly, pause one to
   hide it, or set `PULSEOPS_PUBLIC_STATUS_ENABLED=false`. The route has no rate limit; each
-  request costs at most five statements, and `max-age=15` lets a reverse proxy absorb bursts.
+  request costs at most six statements, and `max-age=15` lets a reverse proxy absorb bursts.
 - **Alert webhook** (§8.6): the URL is a secret (chat webhook URLs carry their token in the
   path): it is a `SecretStr`, never logged and scrubbed from log lines. Redirects are not
   followed, so a webhook cannot bounce alerts to another host. Payloads carry no finding
@@ -1958,10 +2048,11 @@ worker start: log_watch_offsets ─► LogTailer.resume()                       
 | Services | `tests/services/` | frozen `Clock`, respx | Full transaction semantics, invariants I1–I7 |
 | Alerts | `tests/services/test_alerts.py`, `tests/services/test_alert_deliveries.py`, plus the probing, log-watch, worker, API and CLI tests | respx, recording notifiers and recorders, a fake `sleep`, an `asyncio.Event` for a hanging webhook or backoff | Payload shape, triggers, hand-off after the commit, retry classification (429/5xx/network retried, other 4xx/3xx not), backoff delays, shutdown waking a backoff, history rows and their scrubbed summaries, `alert.test` configured and not, no URL in logs or rows, no real waits |
 | Log watcher | `tests/services/test_log_watch.py`, `tests/services/test_log_watch_offsets.py`, `tests/worker/test_runner.py` | real files in `tmp_path`, fake `sleep`, an in-memory offset store and the real `LogWatchOffsetService` | Rotation, truncation, partial lines, rejection resilience, clean stop; #54: every row of the resume table, the committed offset (partial and over-long lines), save only after a handled batch, a crash or cancellation mid-batch re-audited after a restart, a failed save retried, identities beyond 64 bits, worker restarts on a real database; no real waits |
+| Freshness | `tests/domain/test_freshness.py`, `tests/services/test_worker_heartbeat.py`, `tests/repositories/test_worker_heartbeats.py`, `tests/worker/test_runner.py`, plus the probing, monitors, health and page tests | frozen `Clock`; a real scheduler with every probe slot stuck | §8.7: both thresholds to the microsecond, paused, new, edited and resumed monitors, a heartbeat that runs beside stuck probes, a failed beat that stops nothing |
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
 | Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states), the Alerts panel and **Test alert** states, short KPI captions, the #52 title, favicon, wordmark, Status page link, type weights and responsive breakpoints, the #54 **Edit** action (position, prefill from `MonitorRead`, changed-fields-only `PATCH` against the OpenAPI `MonitorUpdate` body, errors in the modal, reset for the next add). The layout (no sideways scroll at 390, 768, 1366 and 1440 px in both themes) and the edit flow are checked in headless Chromium before a UI PR, outside the suite (no browser dependency, no localhost services in tests) |
-| Public status | `tests/domain/test_public_status.py`, `tests/services/test_public_status.py`, `tests/api/routers/test_public.py`, `test_status_page.py`, `test_favicon.py` | real DB, statement counter, ASGI client + `html.parser` | §10.3: overall-status table, enabled-only listing, uptime windows and triggers, the 30 checks oldest first, name-only incident titles, five statements whatever the monitor count, exact payload fields, leakage of URLs, tokens, errors, codes, latencies, audits, deliveries and paused monitors, anonymous with a token set, the off switch, the page's headers, nonce, sinks, theme-only `localStorage`, one public call site, 30 s refresh, responsive rules, the favicon's headers and inert SVG |
+| Public status | `tests/domain/test_public_status.py`, `tests/services/test_public_status.py`, `tests/api/routers/test_public.py`, `test_status_page.py`, `test_favicon.py` | real DB, statement counter, ASGI client + `html.parser` | §10.3: overall-status table, enabled-only listing, uptime windows and triggers, the 30 checks oldest first, name-only incident titles, stale worker and overdue monitors, six statements whatever the monitor count, exact payload fields, leakage of URLs, tokens, errors, codes, latencies, audits, deliveries and paused monitors, anonymous with a token set, the off switch, the page's headers, nonce, sinks, theme-only `localStorage`, one public call site, 30 s refresh, responsive rules, the favicon's headers and inert SVG |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
 
@@ -1987,5 +2078,6 @@ deprecation warning is a failing test.
 | ADR-11 | Alerts go to one generic webhook. They are built in the probe or watch path, handed over after the commit and delivered from a background task with a 5 s deadline, no retries and no delivery log. The payload adds `content`/`text` for Discord and Slack. **Amended by ADR-13** (retries and delivery history). | No dependency and no schema change, and a slow or failing webhook can never delay or roll back probes, incidents or audits. Delivery is best effort: an alert lost to a webhook outage survives only as an `alert.failed` log line. |
 | ADR-12 | TLS expiry is read by a second, verified TLS handshake from the standard library, run beside each scheduled `https` probe, and alerts only when the stored level gets worse | No dependency and no coupling to httpx internals or redirect targets; the certificate checked is the monitored host's. One extra handshake per probe. A failed inspection never changes the probe's outcome. The stored level doubles as the dedup state, so a restart never re-sends an alert. |
 | ADR-13 | Amends ADR-11 (#50). A delivery makes up to 3 attempts, 5 s each, with 1 s and 2 s of in-memory backoff, retrying only transient failures (429, 5xx, network and timeout errors). Every finished delivery writes one `alert_deliveries` row in its own unit of work after the exchange; the daily retention job prunes it. An authenticated `alert.test` sends a harmless alert through the same path on demand. | Still no dependency, and webhook trouble still never delays or rolls back probes, incidents or audits: retries and recording happen in the background task. A short webhook blip no longer loses an alert, and operators can see and test delivery without reading logs. Retries are not durable: a restart, `alert.dropped` or the 2 s shutdown grace can still lose an alert, and `Retry-After` is not honoured. The history adds one table and one write per alert, and it never stores the URL. |
-| ADR-14 | A public status page (#52): `GET /status` plus an anonymous `GET /api/v1/public/status`, the only `/api/v1` route without bearer auth, built by a service that reads only monitor names and states, scheduled-run times and outcomes, and open-incident times; paused monitors are left out; on by default with `PULSEOPS_PUBLIC_STATUS_ENABLED` to turn it off | Health can be shared without sharing the token, with no new dependency, table or second auth path. The data boundary lives in what the query reads, not in filtering afterwards, and every field is named in §10.3, so adding one is a reviewed contract change. Monitor names become public on upgrade unless the switch is off. Versioned under `/api/v1` for clients, at the price of a documented exception to "every `/api/v1` route needs the token". No rate limit; at most five statements per request. |
+| ADR-14 | A public status page (#52): `GET /status` plus an anonymous `GET /api/v1/public/status`, the only `/api/v1` route without bearer auth, built by a service that reads only monitor names and states, scheduled-run times and outcomes, and open-incident times; paused monitors are left out; on by default with `PULSEOPS_PUBLIC_STATUS_ENABLED` to turn it off | Health can be shared without sharing the token, with no new dependency, table or second auth path. The data boundary lives in what the query reads, not in filtering afterwards, and every field is named in §10.3, so adding one is a reviewed contract change. Monitor names become public on upgrade unless the switch is off. Versioned under `/api/v1` for clients, at the price of a documented exception to "every `/api/v1` route needs the token". No rate limit; at most five statements per request (six since ADR-16). |
 | ADR-15 | Amends ADR-9 (#54). The worker persists each watched file's position in a `log_watch_offsets` row (path key, `st_dev`/`st_ino` as decimal strings or `NULL`, byte offset, optional monitor) and saves it only after a batch is handled, never past a buffered unfinished line. At startup it resumes from the saved offset when the identity matches (or is unknown) and the file is not shorter, restarts at byte 0 after a rotation or truncation, and starts at the end of a file it has never watched. `audit watch` persists nothing. | Lines written while the worker was down, or lost to a crash mid-batch, are now audited instead of skipped, with no new dependency: one small table and at most one write per batch. Delivery is at least once: a crash after a batch's report is committed but before its offset is saved audits that batch again (a duplicate report). Identity is as good as the filesystem's: inode-0 filesystems get size checks only, and inode reuse while the worker is down can pass for the same file. Stale rows of paths no longer watched stay until removed by hand. |
+| ADR-16 | The worker writes a heartbeat to a single-row `worker_heartbeats` table every 15 s, and the API judges it (stale after 60 s). A monitor is overdue when its `updated_at` is older than one interval, a full probe with retries and 60 s. Both reach clients as computed fields; the public status gains `unknown`, `stale` and `overdue`. `/readyz` reports the worker but stays 200 (§8.7). | A dead worker used to leave every page healthy, because a stored `up` never expires. A row in the shared database needs no new port, dependency or setting and works for embedded and separate workers alike. **`/readyz` stays 200** because Compose starts the worker only after the API is healthy, and an API without a worker still serves history; alert on its `worker` field instead. **Measuring from `updated_at`** gives new, resumed, edited and rescheduled monitors their grace period without another column. The price: any edit, even renaming one stuck monitor, restarts its overdue window and hides the problem for one more allowance (160 s at the defaults). That is accepted because a dead worker is still caught by the heartbeat within 60 s whatever is edited. One row means no detection of duplicate workers (ADR-2), and hosts need clocks within a minute of each other. |

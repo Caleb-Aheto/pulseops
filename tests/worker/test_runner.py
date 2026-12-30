@@ -37,6 +37,7 @@ from pulseops.domain.enums import (
     LogFormat,
     ProbeOutcome,
     ProbeTrigger,
+    WorkerState,
 )
 from pulseops.probes.http import ProbeHttpClients
 from pulseops.services import probing
@@ -44,8 +45,10 @@ from pulseops.services.alert_deliveries import AlertDeliveryService
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import WatchTarget, watch_path_key
 from pulseops.services.monitors import MonitorService
+from pulseops.services.worker_heartbeat import WorkerHeartbeatService
 from pulseops.worker.runner import (
     EMBEDDED_WORKER_ATTR,
+    HEARTBEAT_JOB_ID,
     RECONCILE_JOB_ID,
     RETENTION_JOB_ID,
     STOP_SIGNALS,
@@ -133,7 +136,12 @@ async def test_start_reconciles_and_adds_the_reconcile_and_retention_jobs(
     async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
         jobs = {job.id: job for job in worker.scheduler.get_jobs()}
 
-        assert set(jobs) == {probe_job_id(monitor.id), RECONCILE_JOB_ID, RETENTION_JOB_ID}
+        assert set(jobs) == {
+            probe_job_id(monitor.id),
+            HEARTBEAT_JOB_ID,
+            RECONCILE_JOB_ID,
+            RETENTION_JOB_ID,
+        }
         reconcile, retention = jobs[RECONCILE_JOB_ID], jobs[RETENTION_JOB_ID]
         every = timedelta(seconds=settings.reconcile_interval_seconds)
         assert reconcile.trigger.interval == every
@@ -143,7 +151,7 @@ async def test_start_reconciles_and_adds_the_reconcile_and_retention_jobs(
         assert worker.scheduler.running
 
     [started] = log_records(caplog, "worker.started")
-    assert started["jobs"] == 3
+    assert started["jobs"] == 4
     assert isinstance(started["host"], str)
     assert isinstance(started["pid"], int)
     assert log_records(caplog, "worker.stopped") == [{"cancelled": 0}]
@@ -229,6 +237,7 @@ async def test_two_reconcile_cycles_and_fired_jobs_produce_probe_runs(
         assert set(first) == {
             probe_job_id(alpha.id),
             probe_job_id(bravo.id),
+            HEARTBEAT_JOB_ID,
             RECONCILE_JOB_ID,
             RETENTION_JOB_ID,
         }
@@ -240,12 +249,18 @@ async def test_two_reconcile_cycles_and_fired_jobs_produce_probe_runs(
         assert {job.id for job in worker.scheduler.get_jobs()} == {
             probe_job_id(alpha.id),
             probe_job_id(charlie.id),
+            HEARTBEAT_JOB_ID,
             RECONCILE_JOB_ID,
             RETENTION_JOB_ID,
         }
 
         second = await fire_due(worker.scheduler, frozen_clock.advance(65))
-        assert set(second) == {probe_job_id(alpha.id), probe_job_id(charlie.id), RECONCILE_JOB_ID}
+        assert set(second) == {
+            probe_job_id(alpha.id),
+            probe_job_id(charlie.id),
+            HEARTBEAT_JOB_ID,
+            RECONCILE_JOB_ID,
+        }
 
     assert await _runs_per_monitor(session_factory) == {alpha.id: 2, bravo.id: 1, charlie.id: 1}
     assert router.calls.call_count == 4
@@ -254,6 +269,101 @@ async def test_two_reconcile_cycles_and_fired_jobs_produce_probe_runs(
     assert {(run.trigger, run.outcome) for run in runs} == {
         (ProbeTrigger.SCHEDULED, ProbeOutcome.SUCCESS)
     }
+
+
+# --- heartbeat (§8.7) ------------------------------------------------------------------------
+
+
+async def test_the_heartbeat_job_beats_at_startup_then_every_15_s_and_never_piles_up(
+    settings: Settings, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    heartbeat = WorkerHeartbeatService(session_factory, frozen_clock)
+
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        job = worker.scheduler.get_job(HEARTBEAT_JOB_ID)
+        assert job.next_run_time == FROZEN_START
+        assert job.trigger.interval == timedelta(seconds=15)
+        assert job.coalesce is True
+        assert job.max_instances == 1
+
+        assert (await heartbeat.liveness()).state is WorkerState.NEVER
+        assert HEARTBEAT_JOB_ID in await fire_due(worker.scheduler, frozen_clock.now())
+        assert (await heartbeat.liveness()).last_seen_at == FROZEN_START
+        later = frozen_clock.advance(15)
+        assert HEARTBEAT_JOB_ID in await fire_due(worker.scheduler, later)
+        assert (await heartbeat.liveness()).last_seen_at == later
+
+    # Stopping writes nothing: the row simply ages, however the worker ended.
+    assert (await heartbeat.liveness()).last_seen_at == later
+
+
+async def test_the_heartbeat_runs_while_every_probe_slot_is_stuck(
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    router: respx.MockRouter,
+):
+    names = ("alpha", "bravo", "charlie")
+    created = [await create_monitor(monitors, name) for name in names]
+    one_slot = settings.model_copy(update={"max_concurrent_probes": 1})
+    stuck, release = asyncio.Event(), asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        stuck.set()
+        await release.wait()
+        return httpx.Response(200)
+
+    [every_monitor] = router.routes
+    every_monitor.mock(side_effect=hang)
+    beats: list[JobExecutionEvent] = []
+    beaten = asyncio.Event()
+
+    def record(event: JobExecutionEvent) -> None:
+        if event.job_id == HEARTBEAT_JOB_ID:
+            beats.append(event)
+            beaten.set()
+
+    async with worker_scope(one_slot, session_factory, SystemClock(), paused=True) as worker:
+        # Only the probes are due: one takes the slot, the others queue behind it.
+        worker.scheduler.modify_job(HEARTBEAT_JOB_ID, next_run_time=utcnow() + timedelta(hours=1))
+        for monitor in created:
+            worker.scheduler.modify_job(probe_job_id(monitor.id), next_run_time=utcnow())
+        worker.scheduler.add_listener(record, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
+        worker.scheduler.resume()
+        async with asyncio.timeout(5):  # a safety bound; the events normally arrive in ms
+            await stuck.wait()
+            assert beats == []
+            worker.scheduler.modify_job(HEARTBEAT_JOB_ID, next_run_time=utcnow())
+            await beaten.wait()
+
+        assert [event.code for event in beats] == [EVENT_JOB_EXECUTED]
+        liveness = await WorkerHeartbeatService(session_factory, SystemClock()).liveness()
+        assert liveness.state is WorkerState.OK
+        assert await _runs_per_monitor(session_factory) == {}  # no probe has finished yet
+        release.set()
+
+
+async def test_a_failed_heartbeat_is_logged_and_the_probes_go_on(
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+    router: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monitor = await create_monitor(monitors, "alpha")
+
+    async def locked(self: WorkerHeartbeatService) -> None:
+        raise DatabaseUnavailableError("database is locked")
+
+    monkeypatch.setattr(WorkerHeartbeatService, "beat", locked)
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        fired = await fire_due(worker.scheduler, frozen_clock.advance(30))
+
+    assert {HEARTBEAT_JOB_ID, probe_job_id(monitor.id)} <= set(fired)
+    assert [record["job"] for record in log_records(caplog, "worker.job_error")] == ["heartbeat"]
+    assert await _runs_per_monitor(session_factory) == {monitor.id: 1}
 
 
 # --- shutdown ------------------------------------------------------------------------------
@@ -436,6 +546,7 @@ async def test_watch_paths_add_one_guarded_watch_job_per_file_alongside_probe_jo
 
         assert set(jobs) == {
             probe_job_id(monitor.id),
+            HEARTBEAT_JOB_ID,
             RECONCILE_JOB_ID,
             RETENTION_JOB_ID,
             watch_job_id(0),
