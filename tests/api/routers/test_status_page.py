@@ -17,7 +17,10 @@ from tests.api.routers.test_dashboard import (
     HTTP_METHODS,
     LOCAL_STORAGE_CALL,
     PageInspector,
+    assert_page_basics,
+    color_tokens,
     inspect,
+    stylesheet as dashboard_stylesheet,
 )
 from tests.conftest import FrozenClock
 
@@ -115,7 +118,8 @@ def test_the_status_page_loads_nothing_but_its_favicon(page: PageInspector):
             "type": "image/svg+xml",
             "href": "favicon.svg",
         }, attrs
-        assert tag not in {"iframe", "object", "embed", "base", "form", "a"}
+        assert tag not in {"iframe", "object", "embed", "base", "form"}
+        assert tag != "a" or attrs["href"] == "#main"  # the skip link
         assert not (attrs.get("href") or "").startswith(("http:", "https:", "//")), attrs
     rendered = status_page.render_status_page("n")
     assert "@import" not in rendered
@@ -151,7 +155,7 @@ def test_api_values_reach_the_dom_as_text_only(page: PageInspector):
     script = page.script
 
     assert 'if (name === "text") node.textContent = String(value);' in script
-    assert 'el("div", { class: "m-name", text: monitor.name })' in script
+    assert 'el("div", { class: "m-name", translate: "no", text: monitor.name })' in script
     assert 'el("div", { class: "m-name", text: incident.monitor_name })' in script
     assert 'el("td", { text: incident.title })' in script
 
@@ -247,7 +251,7 @@ def test_the_status_header_uses_the_bold_wordmark_and_the_theme_toggle(page: Pag
     rendered = status_page.render_status_page("n")
     css = stylesheet()
 
-    assert '<h1 class="brand">PulseOps</h1>' in rendered
+    assert '<h1 class="brand" translate="no">PulseOps</h1>' in rendered
     brand = css.split(".brand {", 1)[1].split("}", 1)[0]
     assert "font-size: 19px; font-weight: 700;" in brand
     assert "letter-spacing: -0.02em;" in brand
@@ -373,3 +377,48 @@ def test_the_page_drops_its_last_view_after_90_s_without_an_answer(page: PageIns
     assert "expiry" not in failure
     assert "state.loaded = false;" in expire
     assert "showUnavailable(" in expire
+
+
+def test_the_status_page_shares_the_dashboards_tokens():
+    ours = color_tokens(stylesheet())
+    theirs = color_tokens(dashboard_stylesheet())
+
+    shared = ours.keys() & theirs.keys()
+    assert {"--bg", "--panel", "--control", "--ink-3", "--good", "--warning"} <= shared
+    assert {name: ours[name] for name in shared} == {name: theirs[name] for name in shared}
+
+
+def test_the_status_page_has_the_page_basics(page: PageInspector):
+    css = stylesheet()
+
+    assert_page_basics(page, css, color_tokens(css))
+
+
+def test_the_status_heartbeat_shows_failures_by_shape_and_works_from_the_keyboard(
+    page: PageInspector,
+):
+    css = stylesheet()
+    strip = _body(page.script, "function heartbeat(monitor, outdated) {")
+    keys = _body(page.script, "function beatKey(event) {")
+
+    failed = css.split('\n.tick[data-status="down"] {', 1)[1].split("}", 1)[0]
+    assert "height: 22px;" in failed
+    assert "linear-gradient(" in failed
+    # Old successes turn grey; nothing is dimmed below its contrast.
+    assert '.heartbeat[data-stale] .tick[data-status="up"]' in css
+    assert "opacity: 0.45" not in css
+    assert 'tabindex: "0", role: "slider"' in strip
+    for key in ("ArrowLeft", "ArrowRight", "Home", "End", "Escape"):
+        assert key in keys
+    # A refresh rebuilds the rows without dropping the reader's place.
+    assert "restoreBeat(beat);" in page.script
+
+
+def test_the_status_page_uses_the_dashboards_units_and_captions(page: PageInspector):
+    script = page.script
+
+    assert 'const NBSP = "\\u00a0";' in script
+    assert 'const EMPTY = "—";' in script
+    assert ".toFixed(2)}%`" in script
+    assert '"\u2013"' not in script
+    assert 'counts.down === 1 ? "service failing" : "services failing"' in script
