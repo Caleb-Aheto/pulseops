@@ -1154,6 +1154,19 @@ def test_the_kpi_strip_reflows_at_the_tablet_and_phone_breakpoints():
     assert ".cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }" in phone
 
 
+def test_kpi_words_are_larger_than_titles_and_never_wrap():
+    css = stylesheet()
+    word = '.card[data-kind="status"] .value {'
+    rule = css.split(word, 1)[1].split("}", 1)[0]
+    narrow = css.split("@media (min-width: 1101px) and (max-width: 1279px) {", 1)[1]
+
+    assert "--fs-title: 15px; --fs-word: 18px; --fs-value: 26px;" in css
+    assert "font-size: var(--fs-word);" in rule
+    assert "white-space: nowrap;" in rule
+    # Seven cells below 1280px are too narrow for the larger words.
+    assert f"{word} font-size: var(--fs-title);" in narrow.split("\n}", 1)[0]
+
+
 def test_tables_stack_into_labelled_rows_at_768px(page: PageInspector):
     css = stylesheet()
     rendered = dashboard.render_dashboard("n")
@@ -1646,10 +1659,25 @@ def test_the_rows_wait_for_the_worker_state(page: PageInspector):
 def test_the_readiness_card_is_green_only_with_a_live_worker(page: PageInspector):
     readiness = function_body(page.script, "async function loadReadiness() {")
 
-    assert 'if (workerRunning()) setCard("card-readiness", "Ready", revision, "good");' in readiness
+    ready = 'if (workerRunning()) setCard("card-readiness", "Ready", "worker active", "good");'
+    assert ready in readiness
     assert 'setCard("card-readiness", "No worker", "never seen", "warning")' in readiness
     assert 'setCard("card-readiness", "Worker stale", ' in readiness
     assert readiness.count('"good"') == 1
+
+
+def test_the_schema_revision_is_only_in_the_readiness_tooltip(page: PageInspector):
+    readiness = function_body(page.script, "async function loadReadiness() {")
+
+    assert 'const revision = ready.revision ? ` (revision ${ready.revision})` : "";' in readiness
+    assert (
+        '$("card-readiness").title = '
+        "`The API and its database are ready${revision}. ${workerNote()}`;"
+    ) in readiness
+    # Its two uses above are all there is: no caption shows the hash.
+    assert page.script.count("ready.revision") == 2
+    assert not [call for call in re.findall(r"setCard\([^;]*;", readiness) if "revision" in call]
+    assert len("worker active") <= KPI_CAPTION_MAX
 
 
 def test_stale_monitors_leave_the_up_count_and_both_captions_account_for_them(

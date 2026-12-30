@@ -4,7 +4,8 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from itertools import batched
+from typing import Any, Final
 
 from sqlalchemy import ColumnElement, Row, case, func, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +14,9 @@ from sqlalchemy.orm import InstrumentedAttribute
 from pulseops.db.models import ProbeRun
 from pulseops.domain.enums import ProbeOutcome, ProbeTrigger
 from pulseops.repositories.batches import delete_batch
+
+# SQLite's default limit on the terms of one compound SELECT (SQLITE_MAX_COMPOUND_SELECT).
+UNION_BRANCHES: Final = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,24 +193,24 @@ class ProbeRunRepository:
     ) -> dict[uuid.UUID, list[Row[Any]]]:
         """Each monitor's ``limit`` latest runs as ``(monitor_id, *columns)`` rows, newest first.
 
-        One ``UNION ALL`` statement of per-monitor ``LIMIT`` queries, so each branch walks the
-        ``(monitor_id, started_at)`` index instead of the whole history. SQLite accepts at most
-        500 branches. ``columns`` must include ``started_at``.
+        One ``UNION ALL`` statement of per-monitor ``LIMIT`` queries for every
+        ``UNION_BRANCHES`` monitors, so each branch walks the ``(monitor_id, started_at)`` index.
+        A ``ROW_NUMBER()`` over all monitors would be one statement, but it would read their whole
+        history. ``columns`` must include ``started_at``.
         """
-        if not monitor_ids:
-            return {}
-        branches = [
-            select(ProbeRun.monitor_id, *columns)
-            .where(ProbeRun.monitor_id == monitor_id, *criteria)
-            .order_by(ProbeRun.started_at.desc(), ProbeRun.id)
-            .limit(limit)
-            .subquery()
-            for monitor_id in monitor_ids
-        ]
-        result = await self._session.execute(union_all(*(select(branch) for branch in branches)))
         latest: dict[uuid.UUID, list[Row[Any]]] = {}
-        for row in result:
-            latest.setdefault(row.monitor_id, []).append(row)
+        for chunk in batched(monitor_ids, UNION_BRANCHES):
+            branches = [
+                select(ProbeRun.monitor_id, *columns)
+                .where(ProbeRun.monitor_id == monitor_id, *criteria)
+                .order_by(ProbeRun.started_at.desc(), ProbeRun.id)
+                .limit(limit)
+                .subquery()
+                for monitor_id in chunk
+            ]
+            statement = union_all(*(select(branch) for branch in branches))
+            for row in await self._session.execute(statement):
+                latest.setdefault(row.monitor_id, []).append(row)
         for runs in latest.values():
             runs.sort(key=lambda run: run.started_at, reverse=True)
         return latest
@@ -216,7 +220,7 @@ class ProbeRunRepository:
     ) -> dict[uuid.UUID, list[RecentRun]]:
         """Return each monitor's ``limit`` latest runs of any trigger, newest first.
 
-        One statement; a monitor without runs is absent.
+        One statement per ``UNION_BRANCHES`` monitors; a monitor without runs is absent.
         """
         columns = (
             ProbeRun.id,
@@ -237,7 +241,8 @@ class ProbeRunRepository:
     ) -> dict[uuid.UUID, list[tuple[datetime, ProbeOutcome]]]:
         """Return each monitor's ``limit`` latest ``(started_at, outcome)`` with ``trigger``.
 
-        Newest first. One statement; a monitor without such runs is absent.
+        Newest first. One statement per ``UNION_BRANCHES`` monitors; a monitor without such runs
+        is absent.
         """
         latest = await self._latest_per_monitor(
             monitor_ids,

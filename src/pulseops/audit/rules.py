@@ -83,6 +83,11 @@ def _pct(value: Fraction) -> str:
     return f"{float(value):.2%}"
 
 
+def _plural(count: int, one: str, many: str) -> str:
+    """``count`` and the wording that agrees with it."""
+    return f"{count} {one if count == 1 else many}"
+
+
 def high_5xx_rate(ctx: RuleContext) -> Finding | None:
     """AUD001: ≥ 100 requests and 5xx ratio ≥ 5 % (warning), ≥ 20 % (critical)."""
     s = ctx.summary
@@ -123,13 +128,15 @@ def error_burst(ctx: RuleContext) -> Finding | None:
     if not bursts:
         return None
     worst = sorted(bursts, key=lambda item: (-item[1].responses_5xx, item[0]))
+    whose = "its" if len(bursts) == 1 else "their"
     return Finding(
         rule_id="AUD002",
         severity=Severity.CRITICAL,
         title="5xx error burst",
         detail=(
-            f"{len(bursts)} minute(s) had at least {BURST_MIN_5XX_PER_MINUTE} 5xx responses "
-            f"making up at least {_pct(BURST_MIN_5XX_RATIO)} of their requests."
+            f"{_plural(len(bursts), 'minute', 'minutes')} had at least "
+            f"{BURST_MIN_5XX_PER_MINUTE} 5xx responses making up at least "
+            f"{_pct(BURST_MIN_5XX_RATIO)} of {whose} requests."
         ),
         evidence={
             "burst_minutes": len(bursts),
@@ -175,7 +182,14 @@ def sensitive_path_scan(ctx: RuleContext) -> Finding | None:
         rule_id="AUD004",
         severity=Severity.WARNING,
         title="Sensitive path scan",
-        detail=f"{s.sensitive_requests} request(s) targeted sensitive paths.",
+        detail=(
+            _plural(
+                s.sensitive_requests,
+                "request targeted a sensitive path",
+                "requests targeted sensitive paths",
+            )
+            + "."
+        ),
         evidence={
             "requests": s.sensitive_requests,
             "paths": [{"path": k, "count": v} for k, v in top(s.sensitive_paths, EVIDENCE_LIMIT)],
@@ -207,8 +221,8 @@ def noisy_client(ctx: RuleContext) -> Finding | None:
         severity=Severity.WARNING if warning else Severity.INFO,
         title="Noisy client",
         detail=(
-            f"{len(noisy)} client(s) each sent at least {_pct(NOISY_MIN_SHARE)} of "
-            f"{s.requests} requests."
+            f"{_plural(len(noisy), 'client', 'clients each')} sent at least "
+            f"{_pct(NOISY_MIN_SHARE)} of {s.requests} requests."
         ),
         evidence={
             "requests": s.requests,

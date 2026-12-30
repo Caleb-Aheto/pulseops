@@ -1031,11 +1031,10 @@ have different URLs.
 
 `ProbeRunRepository.latest_outcomes` builds one `UNION ALL` branch per enabled monitor, and SQLite
 refuses more than 500 (`too many terms in compound SELECT`), so `GET /api/v1/public/status` fails. The
-overview is safe: it reads at most 200 monitors per page. Not fixed yet; found while planning the
-overview.
+overview is safe: it reads at most 200 monitors per page. Found while planning the overview; fixed in
+`fix/release-prep` by reading the monitors in chunks of 500.
 
-- [ ] The public status answers with 501 enabled monitors on SQLite, for example by splitting the
-      monitors into chunks, with a regression test.
+- [x] The public status answers with 501 enabled monitors on SQLite, with a regression test.
 
 ---
 

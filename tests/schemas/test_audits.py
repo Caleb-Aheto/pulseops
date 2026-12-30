@@ -19,7 +19,7 @@ FINDING = {
     "rule_id": "AUD004",
     "severity": "warning",
     "title": "Sensitive path scan",
-    "detail": "5 request(s) targeted sensitive paths.",
+    "detail": "5 requests targeted sensitive paths.",
     "evidence": {"paths": [{"path": "/.env", "count": 2}]},
 }
 

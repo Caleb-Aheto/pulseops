@@ -33,8 +33,8 @@
   --shadow-pop: 0 18px 44px -18px light-dark(rgba(9, 9, 11, 0.24), rgba(0, 0, 0, 0.85));
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --radius: 6px; --radius-sm: 4px; --radius-xs: 3px; --control-h: 28px; --field-h: 32px;
-  /* Type: 11 labels, 12 data and controls, 13 body, 15 titles, 26 figures. Space: 4 px steps. */
-  --fs-label: 11px; --fs-data: 12px; --fs-body: 13px; --fs-title: 15px; --fs-value: 26px;
+  /* Type: 11 labels, 12 data and controls, 13 body, 15 titles, 18 KPI words, 26 figures. Space: 4 px steps. */
+  --fs-label: 11px; --fs-data: 12px; --fs-body: 13px; --fs-title: 15px; --fs-word: 18px; --fs-value: 26px;
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px;
   --font: "Inter var", Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace;
@@ -223,7 +223,8 @@ main { max-width: 1480px; margin: 0 auto; padding: var(--sp-5) var(--sp-6) 64px;
 .card .label::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--ind); transition: background-color 0.3s var(--ease); }
 .card .value { display: flex; align-items: center; min-height: 30px; font: 600 var(--fs-value)/1 var(--mono); letter-spacing: -0.02em;
   color: var(--value-ink); font-variant-numeric: tabular-nums; }
-.card[data-kind="status"] .value { font-size: var(--fs-title); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+/* Words, not figures: the longest one (WORKER STALE) stays on one line in a 1280px strip. */
+.card[data-kind="status"] .value { font-size: var(--fs-word); letter-spacing: 0.03em; text-transform: uppercase; white-space: nowrap; }
 .card[data-kind="status"][data-tone="good"] { --value-ink: var(--good); }
 .card[data-kind="status"][data-tone="info"] { --value-ink: var(--info); }
 .card .sub { min-height: 16px; font: var(--fs-label)/1.45 var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -649,6 +650,10 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   #monitors-table > * > tr > :not(:last-child) { padding-right: 4px; }
   #monitors-table td.monitor { min-width: 112px; }
   .tick { width: 3px; }
+}
+/* Seven narrow cells: the KPI words step down so the longest still fits. */
+@media (min-width: 1101px) and (max-width: 1279px) {
+  .card[data-kind="status"] .value { font-size: var(--fs-title); letter-spacing: 0.02em; }
 }
 @media (max-width: 1100px) {
   /* 4 + 4 cells: readiness spans two, so the seven cards fill two even rows. */
@@ -1506,9 +1511,9 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       if (session !== state.session) return;
       state.readiness = ready;
       state.clockOffset = Date.parse(ready.generated_at) - Date.now();
-      const revision = ready.revision ? `revision ${ready.revision}` : "";
-      $("card-readiness").title = `The API and its database are ready${revision && ` (${revision})`}. ${workerNote()}`;
-      if (workerRunning()) setCard("card-readiness", "Ready", revision, "good");
+      const revision = ready.revision ? ` (revision ${ready.revision})` : "";
+      $("card-readiness").title = `The API and its database are ready${revision}. ${workerNote()}`;
+      if (workerRunning()) setCard("card-readiness", "Ready", "worker active", "good");
       else if (ready.worker === "never") setCard("card-readiness", "No worker", "never seen", "warning");
       else setCard("card-readiness", "Worker stale", `seen ${ago(ready.worker_last_seen_at)}`, "warning");
     } catch (error) {
