@@ -347,8 +347,39 @@ async def test_list_filters_by_min_severity_and_monitor_and_pages(
     assert [item["id"] for item in paged.json()["items"]] == [two_reports["nginx"]]
 
 
+async def test_list_filters_by_status_and_combines_it_with_the_other_filters(
+    client: httpx.AsyncClient, two_reports: dict[str, Any]
+):
+    rejected = await upload(client, b"not json\n" * 10, filename="broken.jsonl")
+    failed_id = assert_problem(rejected, 422, "audit_rejected")["report_id"]
+
+    failed = await client.get(REPORTS, params={"status": "failed", "limit": 1})
+    completed = await client.get(REPORTS, params={"status": "completed"})
+    running = await client.get(REPORTS, params={"status": "running"})
+    both = await client.get(REPORTS, params={"status": "completed", "min_severity": "critical"})
+    neither = await client.get(REPORTS, params={"status": "failed", "min_severity": "warning"})
+
+    assert failed.json()["total"] == 1
+    assert [(item["id"], item["status"]) for item in failed.json()["items"]] == [
+        (failed_id, "failed")
+    ]
+    assert completed.json()["total"] == 2
+    assert (running.json()["total"], running.json()["items"]) == (0, [])
+    assert [item["id"] for item in both.json()["items"]] == [two_reports["app"]]
+    assert neither.json()["total"] == 0
+
+
 @pytest.mark.parametrize(
-    "params", [{"min_severity": "fatal"}, {"monitor_id": "x"}, {"limit": 201}, {"offset": -1}]
+    "params",
+    [
+        {"min_severity": "fatal"},
+        {"status": "broken"},
+        {"status": "FAILED"},
+        {"status": ""},
+        {"monitor_id": "x"},
+        {"limit": 201},
+        {"offset": -1},
+    ],
 )
 async def test_list_with_an_invalid_query_returns_422(
     client: httpx.AsyncClient, params: dict[str, object]

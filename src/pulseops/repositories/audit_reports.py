@@ -5,9 +5,10 @@ from collections.abc import Collection, Sequence
 
 from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from pulseops.db.models import AuditReport
-from pulseops.domain.enums import Severity
+from pulseops.domain.enums import AuditStatus, Severity
 
 
 class AuditReportRepository:
@@ -31,23 +32,32 @@ class AuditReportRepository:
         *,
         monitor_id: uuid.UUID | None = None,
         severities: Collection[Severity] | None = None,
+        status: AuditStatus | None = None,
         limit: int,
         offset: int,
     ) -> tuple[Sequence[AuditReport], int]:
         """Return one page of reports, newest first, and the total count.
 
-        ``severities`` keeps only reports whose ``max_severity`` is one of them.
+        ``severities`` keeps only reports whose ``max_severity`` is one of them, ``status`` only
+        reports in that status. The count runs in SQL, and the page never reads the ``summary``
+        and ``findings`` payloads: using either attribute on a listed report raises.
         """
         filters: list[ColumnElement[bool]] = []
         if monitor_id is not None:
             filters.append(AuditReport.monitor_id == monitor_id)
         if severities is not None:
             filters.append(AuditReport.max_severity.in_(list(severities)))
+        if status is not None:
+            filters.append(AuditReport.status == status)
         count = await self._session.execute(
             select(func.count()).select_from(AuditReport).where(*filters)
         )
         page = await self._session.execute(
             select(AuditReport)
+            .options(
+                defer(AuditReport.summary, raiseload=True),
+                defer(AuditReport.findings, raiseload=True),
+            )
             .where(*filters)
             .order_by(AuditReport.created_at.desc(), AuditReport.id)
             .limit(limit)

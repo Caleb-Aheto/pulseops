@@ -161,7 +161,7 @@ main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 64px; display: grid
 .segmented button:focus-visible { outline-offset: -3px; }
 .updated { display: inline-flex; align-items: center; gap: 7px; font: 11px/1 var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .updated::before { content: ""; width: 6px; height: 6px; background: var(--neutral-solid); }
-.updated[data-live="true"]::before { background: var(--good-solid); }
+.updated[data-live="true"][data-state="ok"]::before { background: var(--good-solid); }
 .updated[data-state="error"] { color: var(--critical); }
 .updated[data-state="error"]::before { background: var(--critical-solid); }
 #refresh-button { padding: 0 10px 0 9px; }
@@ -358,6 +358,9 @@ svg.line .ref { stroke: var(--warning-solid); stroke-width: 1; stroke-dasharray:
 .chart-axis { display: flex; justify-content: space-between; gap: 12px; margin: 8px 4px 0 56px; font: 10.5px/1.4 var(--mono); color: var(--ink-3);
   font-variant-numeric: tabular-nums; }
 .drawer-note { font: 11.5px/1.45 var(--mono); color: var(--ink-3); }
+.coverage { padding: 9px 16px; border-bottom: 1px solid var(--line); font: 11.5px/1.45 var(--mono); color: var(--ink-2); }
+.coverage[data-tone="warning"] { color: var(--warning); }
+.coverage[data-tone="critical"] { color: var(--critical); }
 
 /* --- Toasts ---------------------------------------------------------------------------- */
 .toasts { position: fixed; right: 20px; bottom: 20px; z-index: 90; display: flex; flex-direction: column; align-items: flex-end;
@@ -593,7 +596,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       <button type="button" data-window="30d" aria-pressed="false">30d</button>
     </div>
     <span class="spacer"></span>
-    <span class="updated" id="last-updated" data-live="false">Not loaded yet</span>
+    <span class="updated" id="last-updated" data-live="false" data-state="idle">Not loaded yet</span>
     <span class="toolbar-rule" aria-hidden="true"></span>
     <label class="switch" title="Auto-refresh every 10 s"><input type="checkbox" id="auto-refresh"> Auto <span class="unit">10s</span></label>
     <button type="button" id="refresh-button" aria-busy="false"><svg class="refresh-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89"/><path d="M13.5 2.25v3.25h-3.25"/></svg>Refresh</button>
@@ -602,11 +605,11 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   <section class="cards" aria-label="Summary">
     <div class="card" id="card-readiness" data-kind="status"><div class="label">System readiness</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-total" data-kind="count"><div class="label">Monitors</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-up" data-kind="count" title="Enabled monitors whose last scheduled check succeeded"><div class="label">Up</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">last check ok</div></div>
-    <div class="card" id="card-down" data-kind="count" title="Enabled monitors with an open incident"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">open incident</div></div>
-    <div class="card" id="card-paused" data-kind="count" title="Paused monitors: not probed on schedule"><div class="label">Paused</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">not scheduled</div></div>
+    <div class="card" id="card-up" data-kind="count" title="Enabled monitors that are up. A failed check below the failure threshold opens no incident and leaves a monitor up."><div class="label">Up</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-down" data-kind="count" title="Enabled monitors with an open incident"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-paused" data-kind="count" title="Paused monitors: not probed on schedule"><div class="label">Paused</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-incidents" data-kind="count" title="Open incidents"><div class="label">Incidents</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-audit" data-kind="status" title="Maximum severity of the newest audit report"><div class="label">Last audit</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-audit" data-kind="status" title="Maximum severity of the newest audit report, or its state when it has no result"><div class="label">Last audit</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
   </section>
 
   <section class="panel" id="monitors-panel" aria-labelledby="monitors-heading">
@@ -659,9 +662,10 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   <section class="panel" id="audits-panel" aria-labelledby="audits-heading">
     <header>
       <h2 id="audits-heading">Live audit reports</h2>
+      <span class="meta" id="audits-count"></span>
       <span class="hint">uploads and live log watcher batches</span>
       <div class="actions">
-        <div class="filters" id="severity-filter" role="group" aria-label="Filter reports by maximum severity">
+        <div class="filters" id="severity-filter" role="group" aria-label="Filter the reports listed below by maximum severity">
           <button type="button" data-severity="all" aria-pressed="true">All <span class="n" data-count="all"></span></button>
           <button type="button" data-severity="critical" aria-pressed="false">Critical <span class="n" data-count="critical"></span></button>
           <button type="button" data-severity="warning" aria-pressed="false">Warning <span class="n" data-count="warning"></span></button>
@@ -683,6 +687,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       </div>
       <div class="form-error" data-field="error" role="alert"></div>
     </form>
+    <div class="coverage" id="audits-coverage" hidden></div>
     <div class="table-wrap stack">
       <table id="audits-table">
         <thead><tr><th>Severity</th><th>Status</th><th>Source</th><th>Format</th><th>Monitor</th><th class="num">Lines parsed / total</th><th>Created</th><th class="num">Findings</th></tr></thead>
@@ -751,6 +756,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   const ALERT_LIMIT = 25;
   const ALERT_COLUMNS = 7;
   const ALERT_MAX_ATTEMPTS = 3;
+  // The audit panel lists this many of the newest reports and says so when there are more.
+  const AUDIT_LIMIT = 20;
   // TLS certificate thresholds, as the worker applies them (ARCHITECTURE §7.3).
   const DAY_MS = 86400000;
   const TLS_WARNING_DAYS = 14;
@@ -778,6 +785,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     entering: new Set(),
     probeRuns: new Map(),
     lastReports: null,
+    // Critical, warning and failed totals over every stored report, read only when the list is capped.
+    auditTotals: null,
     window: DEFAULT_WINDOW,
     // The window and time of the figures on screen: a failed refresh leaves both alone.
     loadedWindow: null,
@@ -788,6 +797,9 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     timer: null,
     inflight: null,
     again: false,
+    // One token's session: Connect and Disconnect abort it and start another (endSession), and
+    // an answer that belongs to an earlier session is dropped.
+    session: new AbortController(),
     // The monitor the modal is editing (a MonitorRead snapshot), or null while adding.
     editing: null,
   };
@@ -938,6 +950,9 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     }
   }
 
+  // No HTTP answer at all, as opposed to an ApiError, which is an answer.
+  class NetworkError extends Error {}
+
   // The token lives in sessionStorage (this tab only, gone when it closes) unless "Remember
   // token on this device" is checked: then it lives in localStorage until Disconnect (§10.2).
   function storedToken() {
@@ -1016,9 +1031,17 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     } else if (options.form !== undefined) {
       body = options.form;
     }
-    const response = await fetch(url, { method, headers, body, cache: "no-store", credentials: "omit" });
+    // Reads end with their session; a change already sent is left to finish.
+    const signal = method === "GET" ? state.session.signal : undefined;
+    let response;
+    let text;
+    try {
+      response = await fetch(url, { method, headers, body, signal, cache: "no-store", credentials: "omit" });
+      text = response.status === 204 ? "" : await response.text();
+    } catch (error) {
+      throw new NetworkError(error.message);
+    }
     let data = null;
-    const text = response.status === 204 ? "" : await response.text();
     if (text) {
       try { data = JSON.parse(text); } catch (parseError) { data = { detail: text.slice(0, 200) }; }
     }
@@ -1041,10 +1064,15 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     return `${date.toISOString().slice(0, 19).replace("T", " ")} UTC`;
   }
 
-  function formatClock(iso) {
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return String(iso);
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  // The two ends of a chart's time axis: clock times, with the date (and the year, when it
+  // differs) once they fall on different local days.
+  function axisLabels(firstIso, lastIso) {
+    const dates = [new Date(firstIso), new Date(lastIso)];
+    if (dates.some((date) => Number.isNaN(date.getTime()))) return [String(firstIso), String(lastIso)];
+    const options = { hour: "2-digit", minute: "2-digit", second: "2-digit" };
+    if (dates[0].toDateString() !== dates[1].toDateString()) Object.assign(options, { month: "short", day: "numeric" });
+    if (dates[0].getFullYear() !== dates[1].getFullYear()) options.year = "numeric";
+    return dates.map((date) => date.toLocaleString([], options));
   }
 
   function ago(iso) {
@@ -1062,8 +1090,15 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     return el("td", { class: "nowrap", title: iso ? formatTime(iso) : undefined, text: relative ? ago(iso) : formatTime(iso) });
   }
 
-  function percent(value) {
-    return value === null || value === undefined ? "–" : `${Number(value).toFixed(2)} %`;
+  // "100.00 %" means every probe succeeded: anything less stops at 99.99, because two decimals
+  // would turn the API's 99.999 back into 100. `perfect` comes from the probe counts.
+  function percent(value, perfect) {
+    if (value === null || value === undefined) return "–";
+    return `${(perfect ? 100 : Math.min(Number(value), 99.99)).toFixed(2)} %`;
+  }
+
+  function plural(count, noun) {
+    return `${count.toLocaleString()} ${noun}${count === 1 ? "" : "s"}`;
   }
 
   function millis(value) {
@@ -1196,11 +1231,16 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   }
 
   async function loadReadiness() {
+    const session = state.session;
     try {
       const ready = await api("GET", "readyz");
+      if (session !== state.session) return;
       setCard("card-readiness", "Ready", ready.revision ? `revision ${ready.revision}` : "", "good");
     } catch (error) {
-      setCard("card-readiness", "Not ready", error.code || error.message, "critical");
+      if (session !== state.session) return;
+      // No answer says nothing about the database: only an answer can be "not ready".
+      if (error instanceof NetworkError) setCard("card-readiness", "Unknown", "API unreachable", "critical");
+      else setCard("card-readiness", "Not ready", error.code || error.message, "critical");
     }
   }
 
@@ -1225,26 +1265,47 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     }
   }
 
+  // How many stored reports are critical, warnings or failed, from the `total` of row 17's
+  // `min_severity` and `status` filters. A failed report has no severity, so none counts twice.
+  async function loadAuditTotals() {
+    try {
+      const [critical, elevated, failed] = await Promise.all([
+        api("GET", "api/v1/audit-reports", { query: { min_severity: "critical", limit: 1 } }),
+        api("GET", "api/v1/audit-reports", { query: { min_severity: "warning", limit: 1 } }),
+        api("GET", "api/v1/audit-reports", { query: { status: "failed", limit: 1 } }),
+      ]);
+      return { critical: critical.total, warning: Math.max(0, elevated.total - critical.total), failed: failed.total };
+    } catch (error) {
+      return { error: error.message };
+    }
+  }
+
   async function loadData() {
+    const session = state.session;
     const [monitors, incidents, openIncidents, reports, deliveries] = await Promise.all([
       fetchAllMonitors(),
       api("GET", "api/v1/incidents", { query: { limit: 25 } }),
       api("GET", "api/v1/incidents", { query: { status: "open", limit: 1 } }),
-      api("GET", "api/v1/audit-reports", { query: { limit: 20 } }),
+      api("GET", "api/v1/audit-reports", { query: { limit: AUDIT_LIMIT } }),
       api("GET", "api/v1/alerts/deliveries", { query: { limit: ALERT_LIMIT } }),
     ]);
+    if (session !== state.session) return;
     const ids = new Set(monitors.map((monitor) => monitor.id));
     for (const id of state.checksOpen) if (!ids.has(id)) state.checksOpen.delete(id);
     const loadedWindow = state.window;
-    const [uptimes, runs] = await Promise.all([
+    const [uptimes, runs, auditTotals] = await Promise.all([
       Promise.all(monitors.map(loadUptime)),
       Promise.all(monitors.map((monitor) => loadProbeRuns(monitor.id))),
+      reports.total > reports.items.length ? loadAuditTotals() : null,
     ]);
+    // Per-monitor errors are data here, so an aborted read ends up on this line, not in a throw.
+    if (session !== state.session) return;
     state.monitors = monitors;
     state.uptimes = uptimes;
     state.loadedWindow = loadedWindow;
     state.probeRuns = new Map(monitors.map((monitor, index) => [monitor.id, runs[index]]));
     state.monitorNames = new Map(monitors.map((monitor) => [monitor.id, monitor.name]));
+    state.auditTotals = auditTotals;
     // Rows rise in once, on the first load after the skeletons.
     const bodies = ["monitors-body", "incidents-body", "alerts-body", "audits-body"].map($);
     for (const body of bodies) body.dataset.reveal = String(!state.loaded);
@@ -1283,18 +1344,26 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       $(id).textContent = reason;
     }
     for (const id of ["card-total", "card-up", "card-down", "card-paused", "card-incidents", "card-audit"]) {
-      setCard(id, "–", undefined, "neutral");
+      setCard(id, "–", "", "neutral");
     }
+    $("card-audit").querySelector('[data-field="sub"]').removeAttribute("title");
+    for (const id of ["monitors-panel", "incidents-panel", "alerts-panel", "audits-panel"]) $(id).dataset.health = "";
     if ($("card-readiness").querySelector(".skeleton")) setCard("card-readiness", "–", "", "neutral");
-    for (const id of ["monitors-count", "incidents-count", "alerts-count", "monitors-window"]) $(id).textContent = "";
+    for (const id of ["monitors-count", "incidents-count", "alerts-count", "audits-count", "monitors-window"]) $(id).textContent = "";
     for (const node of document.querySelectorAll("#severity-filter [data-count]")) node.textContent = "";
     $("monitors-table").removeAttribute("aria-busy");
     state.reports.clear();
     state.expanded.clear();
     state.lastReports = null;
+    state.auditTotals = null;
+    $("audits-coverage").hidden = true;
+    $("audits-coverage").textContent = "";
     state.monitors = [];
+    state.monitorNames.clear();
+    renderMonitorOptions([]);
     state.uptimes = [];
     state.checksOpen.clear();
+    state.entering.clear();
     state.probeRuns.clear();
     state.loaded = false;
     state.loadedWindow = null;
@@ -1307,9 +1376,20 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   function showUpdated(failed) {
     const at = state.loadedAt ? state.loadedAt.toLocaleTimeString() : "";
     const node = $("last-updated");
-    node.dataset.state = failed ? "error" : "ok";
+    node.dataset.state = failed ? "error" : at ? "ok" : "idle";
     if (failed) node.textContent = at ? `Update failed · data from ${at}` : "Update failed · no data";
     else node.textContent = at ? `Updated ${at}` : "Not loaded yet";
+  }
+
+  // Connect and Disconnect end the current session: its reads are aborted, whatever still
+  // answers is dropped, and the next refresh starts afresh instead of queueing behind them.
+  function endSession() {
+    state.session.abort();
+    state.session = new AbortController();
+    state.inflight = null;
+    state.again = false;
+    setRefreshing(false);
+    $("monitors-table").dataset.stale = "false";
   }
 
   // A refresh requested while one runs is queued, never dropped, so an action's result shows.
@@ -1318,17 +1398,20 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       state.again = true;
       return state.inflight;
     }
+    const session = state.session;
     state.inflight = (async () => {
       setRefreshing(true);
       try {
         do {
           state.again = false;
           await refreshOnce();
-        } while (state.again);
+        } while (session === state.session && state.again);
       } finally {
-        state.inflight = null;
-        setRefreshing(false);
-        $("monitors-table").dataset.stale = "false";
+        if (session === state.session) {
+          state.inflight = null;
+          setRefreshing(false);
+          $("monitors-table").dataset.stale = "false";
+        }
       }
     })();
     return state.inflight;
@@ -1353,10 +1436,18 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     setTimeout(stop, 900);
   }
 
+  // What a failed load says about the connection: an HTTP error is an answer, not an outage.
+  function failureLabel(error) {
+    if (error instanceof NetworkError) return "Unreachable";
+    return error instanceof ApiError ? `API error · HTTP ${error.status}` : "Unexpected response";
+  }
+
   async function refreshOnce() {
+    const session = state.session;
     const readiness = loadReadiness();
     try {
       await loadData();
+      if (session !== state.session) return;
       state.loaded = true;
       state.loadedAt = new Date();
       showUpdated(false);
@@ -1365,6 +1456,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         storedToken() ? "Connected" : "Connected (API has no token)");
       clearNotice();
     } catch (error) {
+      if (session !== state.session) return;
       if (error.status === 401) {
         clearData();
         setConnection("unauthorized", storedToken() ? "Token rejected" : "Token required");
@@ -1373,7 +1465,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       } else {
         if (!state.loaded) clearData("Could not load data · press Refresh");
         showUpdated(true);
-        setConnection("error", "Unreachable");
+        setConnection("error", failureLabel(error));
         // The figures on screen still cover the last loaded window, so select that one again
         // (unless a queued refresh is about to retry).
         const failedWindow = state.window;
@@ -1482,6 +1574,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   // --- Latency chart (inline SVG line over a CSS gradient area) ---------------------------
 
   function latencyPanel(runs) {
+    const [from, to] = axisLabels(runs[0].started_at, runs[runs.length - 1].started_at);
     const successes = runs.filter((run) => run.outcome === "success").map((run) => run.duration_ms).sort((a, b) => a - b);
     const pills = el("div", { class: "pills" }, ...["p50", "p95", "p99"].map((p) =>
       el("span", { class: "pill", title: `Nearest-rank ${p} of the successful checks shown` },
@@ -1493,19 +1586,30 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         pills),
       latencyChart(runs, percentile(successes, 95)),
       el("div", { class: "chart-axis" },
-        el("span", { text: formatClock(runs[0].started_at) }),
+        el("span", { text: from }),
         el("span", { class: "legend" },
           el("span", { text: "duration" }), el("span", { class: "lg-ref", text: "p95" }), el("span", { class: "lg-fail", text: "failed check" })),
-        el("span", { text: formatClock(runs[runs.length - 1].started_at) })));
+        el("span", { text: to })));
+  }
+
+  // Where each run sits on the time axis, 0–100, in proportion to when it started, so a pause
+  // or a burst of manual checks looks like one. Runs that share one instant spread evenly.
+  function timePositions(runs) {
+    const times = runs.map((run) => Date.parse(run.started_at));
+    const start = times[0];
+    const span = times[times.length - 1] - start;
+    if (span > 0) return times.map((time) => ((time - start) / span) * 100);
+    return runs.map((_, index) => (runs.length === 1 ? 50 : (index / (runs.length - 1)) * 100));
   }
 
   function latencyChart(runs, p95) {
     const count = runs.length;
+    const positions = timePositions(runs);
     const top = niceCeil(Math.max(...runs.map((run) => run.duration_ms), 1) * 1.15);
     const round = (value) => Number(value.toFixed(2));
     const points = runs.map((run, index) => ({
       run,
-      x: round(count === 1 ? 50 : (index / (count - 1)) * 100),
+      x: round(positions[index]),
       y: round(100 - (run.duration_ms / top) * 100),
     }));
     const line = count === 1 ? [{ x: 0, y: points[0].y }, { x: 100, y: points[0].y }] : points;
@@ -1570,7 +1674,12 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     };
     plot.addEventListener("pointermove", (event) => {
       const rect = plot.getBoundingClientRect();
-      inspect(Math.round((rect.width ? (event.clientX - rect.left) / rect.width : 1) * (count - 1)));
+      const x = rect.width ? ((event.clientX - rect.left) / rect.width) * 100 : 100;
+      let nearest = 0;
+      points.forEach((point, index) => {
+        if (Math.abs(point.x - x) <= Math.abs(points[nearest].x - x)) nearest = index;
+      });
+      inspect(nearest);
     });
     plot.addEventListener("pointerleave", release);
     chart.addEventListener("focus", () => {
@@ -1654,6 +1763,32 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     return el("div", { class: "drawer-head", "data-tls": tls ? tls.tone : "unknown" }, ...items);
   }
 
+  // How the latest check of a monitor went: "ok", "failed" or "unknown". A failing streak of
+  // scheduled checks counts as failed even when a later manual check, which never resets it
+  // (ADR-5), succeeded.
+  function latestCheck(monitor) {
+    if (monitor.consecutive_failures > 0) return "failed";
+    const data = state.probeRuns.get(monitor.id);
+    const run = data && Array.isArray(data.items) ? data.items[0] : undefined;
+    if (run) return run.outcome === "success" ? "ok" : "failed";
+    return monitor.consecutive_successes > 0 ? "ok" : "unknown";
+  }
+
+  // The Up card's caption: a monitor stays up until its failures reach the threshold (§8.3), so
+  // "last check ok" needs every up monitor's latest check to have succeeded.
+  function upCaption(up) {
+    if (!up.length) return "none up";
+    const checks = up.map(latestCheck);
+    const failed = checks.filter((check) => check === "failed").length;
+    if (failed) return `${plural(failed, "check")} failed`;
+    return checks.includes("unknown") ? "last check n/a" : "last check ok";
+  }
+
+  function statusTitle(monitor) {
+    if (monitor.status === "down" || !monitor.consecutive_failures) return undefined;
+    return `Last scheduled check failed: ${monitor.consecutive_failures} of the ${monitor.failure_threshold} consecutive failures that open an incident`;
+  }
+
   function renderMonitors(monitors, uptimes) {
     const counts = { up: 0, down: 0, paused: 0 };
     const rows = [];
@@ -1664,7 +1799,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       const uptime = uptimes[index] || {};
       const latency = uptime.latency_ms || null;
       const statusCell = el("td", { class: "status" },
-        badge(monitor.status.toUpperCase(), MONITOR_TONES[monitor.status] || "neutral"));
+        badge(monitor.status.toUpperCase(), MONITOR_TONES[monitor.status] || "neutral", statusTitle(monitor)));
       if (!monitor.enabled) statusCell.append(badge("PAUSED", "paused", "Paused: not probed on schedule"));
       const checksOpen = state.checksOpen.has(monitor.id);
       const checksToggle = actionButton(checksOpen ? "Checks ▾" : "Checks ▸", () => toggleChecks(monitor.id));
@@ -1678,7 +1813,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         el("td", {
           class: "num", "data-tone": uptimeTone(uptime),
           title: uptime.error || `${uptime.successful_probes ?? 0} / ${uptime.total_probes ?? 0} scheduled probes over ${state.window}`,
-          text: uptime.error ? "error" : percent(uptime.uptime_pct),
+          text: uptime.error ? "error" : percent(uptime.uptime_pct, uptime.successful_probes === uptime.total_probes),
         }),
         el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p50) }),
         el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p95) }),
@@ -1706,9 +1841,10 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     const unknown = total - counts.up - counts.down - counts.paused;
     const enabled = `${total - counts.paused} enabled`;
     setCard("card-total", total, unknown ? `${enabled} · ${unknown} unknown` : enabled, total ? "ink" : "neutral");
-    setCard("card-up", counts.up, undefined, counts.up ? "good" : "neutral");
-    setCard("card-down", counts.down, undefined, counts.down ? "critical" : "neutral");
-    setCard("card-paused", counts.paused, undefined, counts.paused ? "paused" : "neutral");
+    const up = monitors.filter((monitor) => monitor.enabled && monitor.status === "up");
+    setCard("card-up", counts.up, upCaption(up), counts.up ? "good" : "neutral");
+    setCard("card-down", counts.down, "open incident", counts.down ? "critical" : "neutral");
+    setCard("card-paused", counts.paused, "not scheduled", counts.paused ? "paused" : "neutral");
   }
 
   function monitorLink(monitor) {
@@ -1764,7 +1900,10 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       state.entering.add(monitorId);
       if (!state.probeRuns.has(monitorId)) {
         renderMonitors(state.monitors, state.uptimes);
-        state.probeRuns.set(monitorId, await loadProbeRuns(monitorId));
+        const runs = await loadProbeRuns(monitorId);
+        // Closed meanwhile, or cleared by Disconnect or a 401: nothing to show it in.
+        if (!state.checksOpen.has(monitorId)) return;
+        state.probeRuns.set(monitorId, runs);
       }
     }
     renderMonitors(state.monitors, state.uptimes);
@@ -1858,6 +1997,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   // button stays busy until the last attempt ends.
   async function sendTestAlert() {
     if ($("test-alert-button").getAttribute("aria-busy") === "true") return;
+    const session = state.session;
     setTestAlertBusy(true);
     try {
       const delivery = await api("POST", "api/v1/alerts/test");
@@ -1879,7 +2019,62 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     } finally {
       setTestAlertBusy(false);
     }
+    if (session !== state.session) return;
     await refresh();
+  }
+
+  // What the severity cell and the Last audit card may say about a report. `max_severity` is
+  // "none" until an audit completes, so only a completed audit that read at least one line may
+  // say that nothing was found.
+  function auditVerdict(report) {
+    if (report.status === "failed") {
+      return { known: false, label: "FAILED", tone: "critical", note: "No result: the audit failed, so no rule (AUD001–AUD007) was passed or broken." };
+    }
+    if (report.status !== "completed") {
+      return { known: false, label: report.status.toUpperCase(), tone: "info", note: "No result yet: the audit has not finished." };
+    }
+    if (report.max_severity === "none" && !report.lines_parsed) {
+      return { known: false, label: "NO DATA", tone: "neutral", note: "No result: the log had no line to check against the rules (AUD001–AUD007)." };
+    }
+    return { known: true, label: report.max_severity.toUpperCase(), tone: SEVERITY_TONES[report.max_severity] || "neutral" };
+  }
+
+  // The list holds the newest AUDIT_LIMIT reports and the filters work on that list only: say
+  // so, and say what is missing, whenever a report could otherwise go unnoticed.
+  function renderCoverage(page) {
+    const shown = page.items.length;
+    const capped = page.total > shown;
+    $("audits-count").textContent = capped ? `${shown} newest of ${page.total.toLocaleString()}` : `${page.total.toLocaleString()} total`;
+    const notes = [];
+    let tone = "";
+    if (capped) {
+      const totals = state.auditTotals;
+      const listed = (severity) => page.items.filter((report) => report.max_severity === severity).length;
+      notes.push(`Only the ${shown} newest of ${plural(page.total, "report")} are listed, and the filters cover only these.`);
+      if (!totals || totals.error) {
+        tone = "warning";
+        notes.push("Older reports may include critical or failed ones: they could not be counted.");
+      } else {
+        const critical = Math.max(0, totals.critical - listed("critical"));
+        const warning = Math.max(0, totals.warning - listed("warning"));
+        const failed = Math.max(0, totals.failed - page.items.filter((report) => report.status === "failed").length);
+        if (critical || warning || failed) {
+          tone = critical || failed ? "critical" : "warning";
+          notes.push(`Not listed: ${critical.toLocaleString()} older critical, ${warning.toLocaleString()} older warning and ${failed.toLocaleString()} older failed.`);
+        } else {
+          notes.push("No older report is critical, warning or failed.");
+        }
+      }
+    }
+    const unrated = page.items.filter((report) => !auditVerdict(report).known).length;
+    if (state.severity !== "all" && unrated) {
+      tone = tone || "warning";
+      notes.push(`${plural(unrated, "listed report")} without a result (failed, unfinished or empty) ${unrated === 1 ? "appears" : "appear"} only under All.`);
+    }
+    const node = $("audits-coverage");
+    node.hidden = !notes.length;
+    node.dataset.tone = tone;
+    node.textContent = notes.join(" ");
   }
 
   function renderFilters(page) {
@@ -1897,24 +2092,29 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     state.lastReports = page;
     const latest = page.items[0];
     if (latest) {
-      setCard("card-audit", latest.max_severity.toUpperCase(), ago(latest.created_at), SEVERITY_TONES[latest.max_severity]);
+      const verdict = auditVerdict(latest);
+      setCard("card-audit", verdict.label, ago(latest.created_at), verdict.tone);
       $("card-audit").querySelector('[data-field="sub"]').title = `${latest.source_name} · ${formatTime(latest.created_at)}`;
     } else {
       setCard("card-audit", "–", "no reports yet", "neutral");
       $("card-audit").querySelector('[data-field="sub"]').removeAttribute("title");
     }
     renderFilters(page);
+    renderCoverage(page);
     const ids = new Set(page.items.map((report) => report.id));
     for (const id of state.expanded) if (!ids.has(id)) state.expanded.delete(id);
     await Promise.all([...state.expanded].map((id) => loadReport(id).catch(() => null)));
+    // Cleared or replaced by a newer list while the findings loaded.
+    if (state.lastReports !== page) return;
     const shown = page.items.filter((report) => state.severity === "all" || report.max_severity === state.severity);
     const rows = [];
     for (const report of shown) {
       const expanded = state.expanded.has(report.id);
+      const verdict = auditVerdict(report);
       const toggle = actionButton(expanded ? "Hide ▾" : "Show ▸", () => toggleReport(report.id));
       toggle.setAttribute("aria-expanded", String(expanded));
       rows.push(el("tr", { "data-key": `report:${report.id}`, "data-report-id": report.id },
-        el("td", { class: "nowrap" }, badge(report.max_severity.toUpperCase(), SEVERITY_TONES[report.max_severity] || "neutral")),
+        el("td", { class: "nowrap" }, verdict.known ? badge(verdict.label, verdict.tone) : badge("UNKNOWN", "neutral", verdict.note)),
         el("td", { class: "nowrap", title: report.error_message || undefined },
           badge(report.status.toUpperCase(), AUDIT_STATUS_TONES[report.status] || "neutral")),
         el("td", { text: report.source_name, title: `sha256 ${report.source_sha256}` }),
@@ -1932,14 +2132,16 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     $("audits-empty").textContent = page.items.length
       ? `No ${state.severity} reports among the ${page.items.length} newest.`
       : "No audit reports yet: upload a log file or configure PULSEOPS_WATCH_PATHS.";
-    $("audits-panel").dataset.health = latest ? ({ critical: "critical", warning: "warning" }[latest.max_severity] || "") : "";
+    const health = latest ? auditVerdict(latest).tone : "";
+    $("audits-panel").dataset.health = ["critical", "warning"].includes(health) ? health : "";
   }
 
   function reportDetailRow(summary) {
     const report = state.reports.get(summary.id);
     const cell = el("td", { colspan: 8 });
     if (!report) {
-      cell.append(el("div", { class: "drawer-note", text: "Could not load the findings." }));
+      const text = summary.status === "running" ? auditVerdict(summary).note : "Could not load the findings.";
+      cell.append(el("div", { class: "drawer-note", text }));
     } else {
       cell.append(findingsView(report));
     }
@@ -1952,8 +2154,15 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     if (report.error_message) container.append(el("div", { class: "drawer-note", text: `Error: ${report.error_message}` }));
     container.append(el("div", { class: "findings-meta", text:
       `Window ${formatTime(report.window_start)} → ${formatTime(report.window_end)} · ${report.lines_rejected} rejected line(s) · ${formatBytes(report.source_bytes)}` }));
+    const verdict = auditVerdict(report);
+    if (!verdict.known) {
+      container.append(el("div", { text: verdict.note }));
+      return container;
+    }
     if (!report.findings.length) {
-      container.append(el("div", { text: "No findings: every rule (AUD001–AUD007) passed." }));
+      container.append(el("div", { text: report.lines_rejected
+        ? `No findings in the ${plural(report.lines_parsed, "parsed line")}: every rule (AUD001–AUD007) passed. ${plural(report.lines_rejected, "rejected line")} could not be checked.`
+        : "No findings: every rule (AUD001–AUD007) passed." }));
       return container;
     }
     const severities = state.severity === "all" ? SEVERITY_ORDER : [state.severity];
@@ -2003,6 +2212,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   }
 
   async function runAction(action, success) {
+    const session = state.session;
     try {
       const result = await action();
       notify(success(result), "ok");
@@ -2016,6 +2226,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       }
       return;
     }
+    if (session !== state.session) return;
     await refresh();
   }
 
@@ -2060,7 +2271,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   async function loadReport(id) {
     if (!state.reports.has(id)) {
       const report = await api("GET", "api/v1/audit-reports/{report_id}", { params: { report_id: id } });
-      if (report.status !== "running") state.reports.set(id, report);
+      // Not kept once its row is closed or the panels were cleared (Disconnect, 401).
+      if (report.status !== "running" && state.expanded.has(id)) state.reports.set(id, report);
       return report;
     }
     return state.reports.get(id);
@@ -2074,6 +2286,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       try {
         await loadReport(id);
       } catch (error) {
+        if (!state.expanded.has(id)) return;
         notify(`Could not load the report: ${error.message}`, "error");
       }
     }
@@ -2252,13 +2465,16 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   }
 
   async function createMonitor(form) {
+    const session = state.session;
     const created = await api("POST", "api/v1/monitors", { json: monitorPayload(form) });
     closeMonitorDialog(true);
     notify(`Monitor ${created.name} created; the worker schedules it within one reconcile cycle.`, "ok");
+    if (session !== state.session) return;
     await refresh();
   }
 
   async function saveMonitorChanges(form, monitor) {
+    const session = state.session;
     const changes = monitorChanges(form, monitor);
     if (!Object.keys(changes).length) {
       closeMonitorDialog(true);
@@ -2271,6 +2487,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     });
     closeMonitorDialog(true);
     notify(`Monitor ${updated.name} updated; changes apply from its next check.`, "ok");
+    if (session !== state.session) return;
     await refresh();
   }
 
@@ -2310,22 +2527,24 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     event.preventDefault();
     const form = event.currentTarget;
     formError(form, "");
+    const session = state.session;
     const data = new FormData(form);
     if (!data.get("monitor_id")) data.delete("monitor_id");
     const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     try {
       const report = await api("POST", "api/v1/audit-reports", { form: data });
-      state.reports.set(report.id, report);
-      state.expanded.add(report.id);
       form.reset();
       showFileName();
       notify(`Audit of ${report.source_name}: ${report.findings.length} finding(s), max severity ${report.max_severity}.`, "ok");
+      if (session !== state.session) return;
+      state.reports.set(report.id, report);
+      state.expanded.add(report.id);
       await refresh();
     } catch (error) {
       const suffix = error.reportId ? ` (failed report ${error.reportId})` : "";
       formError(form, error.message + suffix);
-      if (error.reportId) await refresh();
+      if (error.reportId && session === state.session) await refresh();
     } finally {
       button.disabled = false;
     }
@@ -2339,6 +2558,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     const token = input.value.trim();
     input.value = "";
     saveToken(token, $("remember-token").checked);
+    endSession();
     clearNotice();
     setConnection("connecting", "Connecting…");
     if (!state.loaded) showSkeletons();
@@ -2347,9 +2567,11 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
 
   function disconnect() {
     forgetToken();
+    endSession();
     $("remember-token").checked = false;
     $("token-input").value = "";
     clearData();
+    setCard("card-readiness", "–", "", "neutral");
     clearNotice();
     setConnection("idle", "Disconnected");
     notify("Disconnected: the token was removed from this browser.", "info");
@@ -2426,7 +2648,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   setAutoRefresh(autoRefresh);
   $("remember-token").checked = tokenRemembered();
   if (storedToken()) {
-    setConnection("connected", tokenRemembered() ? "Token remembered on this device" : "Token saved for this tab");
+    // Saved is not connected: only an answered refresh says that.
+    setConnection("connecting", "Token saved · checking…");
   }
   showSkeletons();
   refresh();

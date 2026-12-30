@@ -22,7 +22,8 @@ from pulseops.api.app import create_app
 from pulseops.api.routers import dashboard
 from pulseops.audit import rules
 from pulseops.core.config import Settings
-from pulseops.domain.enums import Severity, UptimeWindow
+from pulseops.domain.enums import AuditStatus, Severity, UptimeWindow
+from pulseops.domain.stats import uptime_pct
 from pulseops.domain.tls_policy import CRITICAL_WITHIN, WARNING_WITHIN
 from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
 
@@ -717,7 +718,14 @@ def test_section_headers_read_as_technical_breadcrumbs(page: PageInspector):
     metas = [attrs["id"] for tag, attrs in page.tags if attrs.get("class") == "meta"]
 
     # #50 added ALERTS · 25 RECENT after the incidents panel.
-    assert metas == ["monitors-count", "monitors-window", "incidents-count", "alerts-count"]
+    # LIVE AUDIT REPORTS · 20 NEWEST OF 137 tells what the capped list covers.
+    assert metas == [
+        "monitors-count",
+        "monitors-window",
+        "incidents-count",
+        "alerts-count",
+        "audits-count",
+    ]
     assert not [attrs for _, attrs in page.tags if attrs.get("class") == "chip"]
     # MONITORS · 1 TOTAL · 24H and INCIDENTS · 0 OPEN: the CSS adds the dots and the case.
     assert '.meta::before { content: "·";' in css
@@ -968,10 +976,15 @@ def test_kpi_captions_are_short_enough_to_never_clip_mid_word():
         )
     )
 
-    assert captions["card-up"] == "last check ok"
-    assert captions["card-down"] == "open incident"
-    assert captions["card-paused"] == "not scheduled"
-    assert all(len(caption) <= KPI_CAPTION_MAX for caption in captions.values()), captions
+    # No caption claims anything before data is loaded: the script writes them all.
+    assert set(captions.values()) == {""}
+    script = inspect(rendered).script
+    assert 'setCard("card-down", counts.down, "open incident",' in script
+    assert 'setCard("card-paused", counts.paused, "not scheduled",' in script
+    up = re.findall(r'"([^"]+)"', function_body(script, "function upCaption(up) {"))
+    written = {"open incident", "not scheduled", "99 checks failed", *up}
+    assert {"last check ok", "last check n/a", "none up"} <= written
+    assert all(len(caption) <= KPI_CAPTION_MAX for caption in written), written
     # The long explanations moved into the card tooltips.
     for card in ("card-up", "card-down", "card-paused"):
         [attrs] = [attrs for _, attrs in inspect(rendered).tags if attrs.get("id") == card]
@@ -983,10 +996,7 @@ def test_the_last_audit_caption_is_a_relative_age_with_the_source_in_its_tooltip
 ):
     script = page.script
 
-    assert (
-        'setCard("card-audit", latest.max_severity.toUpperCase(), ago(latest.created_at), '
-        "SEVERITY_TONES[latest.max_severity]);"
-    ) in script
+    assert ('setCard("card-audit", verdict.label, ago(latest.created_at), verdict.tone);') in script
     assert (
         '$("card-audit").querySelector(\'[data-field="sub"]\').title = '
         "`${latest.source_name} · ${formatTime(latest.created_at)}`;"
@@ -1246,7 +1256,7 @@ def test_a_failed_refresh_never_stamps_the_data_as_updated(page: PageInspector):
     assert "Update failed · data from ${at}" in updated
     # The failed state outranks the green auto-refresh marker.
     css = stylesheet()
-    assert css.index('.updated[data-live="true"]::before') < css.index(
+    assert css.index('.updated[data-live="true"][data-state="ok"]::before') < css.index(
         '.updated[data-state="error"]::before { background: var(--critical-solid); }'
     )
 
@@ -1326,3 +1336,194 @@ def test_the_latency_chart_speaks_each_inspected_check(page: PageInspector):
     assert 'chart.setAttribute("aria-valuetext", runSummary(point.run));' in chart
     for part in ("formatTime(run.started_at)", "run.outcome", "millis(run.duration_ms)"):
         assert part in summary
+
+
+# --- Trust states: nothing on screen claims more than the API said ----------------------------
+
+
+def test_connect_and_disconnect_end_the_session_of_every_running_read(page: PageInspector):
+    script = page.script
+    end = function_body(script, "function endSession() {")
+    connect = function_body(script, "function connect(event) {")
+    disconnect = function_body(script, "function disconnect() {")
+
+    assert end.index("state.session.abort();") < end.index("state.session = new AbortController();")
+    assert "state.inflight = null;" in end
+    assert "state.again = false;" in end
+    # The old session ends once the stored token changed and before the panels do.
+    assert (
+        connect.index("saveToken(") < connect.index("endSession();") < connect.index("refresh();")
+    )
+    assert (
+        disconnect.index("forgetToken();")
+        < disconnect.index("endSession();")
+        < disconnect.index("clearData();")
+    )
+    # Only reads are aborted: a change already sent must not end up half-reported.
+    assert 'const signal = method === "GET" ? state.session.signal : undefined;' in script
+
+
+def test_an_answer_from_an_ended_session_is_dropped_before_it_renders(page: PageInspector):
+    script = page.script
+    guard = "if (session !== state.session) return;"
+    load = function_body(script, "async function loadData() {")
+    once = function_body(script, "async function refreshOnce() {")
+    readiness = function_body(script, "async function loadReadiness() {")
+    success, failure = once.split("} catch (error) {", 1)
+
+    assert load.count(guard) == 2
+    assert load.rindex(guard) < load.index("state.monitors = monitors;")
+    assert success.index(guard) < success.index("state.loaded = true;")
+    assert failure.index(guard) < failure.index("clearData();")
+    assert readiness.count(guard) == 2
+    # The per-row loads drop an answer whose drawer or row was cleared meanwhile.
+    checks = function_body(script, "async function toggleChecks(monitorId) {")
+    assert checks.index("if (!state.checksOpen.has(monitorId)) return;") < checks.index(
+        "state.probeRuns.set(monitorId, runs);"
+    )
+    assert "if (state.lastReports !== page) return;" in script
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "async function runAction(action, success) {",
+        "async function createMonitor(form) {",
+        "async function saveMonitorChanges(form, monitor) {",
+        "async function submitAudit(event) {",
+        "async function sendTestAlert() {",
+    ],
+)
+def test_a_change_that_outlives_its_session_does_not_refresh(page: PageInspector, signature: str):
+    body = function_body(page.script, signature)
+
+    assert "const session = state.session;" in body
+    assert body.index("if (session !== state.session) return;") < body.index("await refresh();")
+
+
+def test_clearing_the_panels_resets_captions_tones_and_monitor_names(page: PageInspector):
+    clear = page.script.split("function clearData(", 1)[1].split("\n  }\n", 1)[0]
+
+    assert 'setCard(id, "\u2013", "", "neutral");' in clear  # en dash
+    for panel in ("monitors", "incidents", "alerts", "audits"):
+        assert f'"{panel}-panel"' in clear.split(".dataset.health", 1)[0]
+    assert '"audits-count"' in clear
+    assert '$("audits-coverage").hidden = true;' in clear
+    assert "state.auditTotals = null;" in clear
+    # The names also fill the upload form's monitor list.
+    assert clear.index("state.monitorNames.clear();") < clear.index("renderMonitorOptions([]);")
+
+
+def test_only_a_completed_audit_with_parsed_lines_can_report_no_findings(page: PageInspector):
+    script = page.script
+    verdict = function_body(script, "function auditVerdict(report) {")
+    view = function_body(script, "function findingsView(report) {")
+
+    assert f'report.status === "{AuditStatus.FAILED}"' in verdict
+    assert f'report.status !== "{AuditStatus.COMPLETED}"' in verdict
+    assert 'report.max_severity === "none" && !report.lines_parsed' in verdict
+    assert verdict.count("known: false") == 3
+    assert verdict.count("known: true") == 1
+    assert 'label: "FAILED", tone: "critical"' in verdict
+    # The all-clear comes only after the reports without a result have returned.
+    assert view.index("if (!verdict.known) {") < view.index("No findings: every rule")
+    assert script.count("No findings: every rule") == 1
+    assert "could not be checked" in view
+    assert 'badge("UNKNOWN", "neutral", verdict.note)' in script
+
+
+def test_a_capped_audit_list_says_what_it_leaves_out(app: FastAPI, page: PageInspector):
+    script = page.script
+    totals = function_body(script, "async function loadAuditTotals() {")
+    coverage = function_body(script, "function renderCoverage(page) {")
+    listing = app.openapi()["paths"]["/api/v1/audit-reports"]["get"]
+    parameters = {parameter["name"] for parameter in listing["parameters"]}
+
+    assert "const AUDIT_LIMIT = 20;" in script
+    assert "reports.total > reports.items.length ? loadAuditTotals() : null," in script
+    # Counted through the documented row 17 filters only.
+    assert set(re.findall(r"(\w+):", " ".join(re.findall(r"query: \{([^}]*)\}", totals)))) == {
+        "min_severity",
+        "status",
+        "limit",
+    }
+    assert {"min_severity", "status", "limit"} <= parameters
+    assert f'status: "{AuditStatus.FAILED}", limit: 1' in totals
+    assert "older critical" in coverage
+    assert "the filters cover only these" in coverage
+    # Totals that failed to load never read as "none".
+    assert coverage.index("they could not be counted") < coverage.index("No older report is")
+    # Older failed audits are counted, and are as loud as critical ones.
+    assert "older failed" in coverage
+    assert 'tone = critical || failed ? "critical" : "warning";' in coverage
+
+
+def test_uptime_below_one_hundred_percent_never_reads_as_one_hundred(page: PageInspector):
+    script = page.script
+
+    assert "(perfect ? 100 : Math.min(Number(value), 99.99)).toFixed(2)" in script
+    assert "uptime.successful_probes === uptime.total_probes" in script
+    # One failure in 30 days of 10 s probes. Two decimals alone would undo the API's cap, so the
+    # page clamps first: the same arithmetic, with the limit the shipped script uses.
+    pct = uptime_pct(259_199, 259_200)
+    assert pct == 99.999
+    assert f"{pct:.2f}" == "100.00"
+    [limit] = re.findall(r"Math\.min\(Number\(value\), ([\d.]+)\)", script)
+    assert f"{min(pct, float(limit)):.2f}" == "99.99"
+
+
+def test_last_check_ok_needs_a_successful_latest_check(page: PageInspector):
+    script = page.script
+    latest = function_body(script, "function latestCheck(monitor) {")
+    caption = function_body(script, "function upCaption(up) {")
+    fields = set(re.findall(r"monitor\.(\w+)", latest)) | set(
+        re.findall(r"monitor\.(\w+)", function_body(script, "function statusTitle(monitor) {"))
+    )
+
+    assert fields <= set(MonitorRead.model_fields)
+    assert 'if (monitor.consecutive_failures > 0) return "failed";' in latest
+    assert 'run.outcome === "success" ? "ok" : "failed"' in latest
+    assert caption.index("if (failed) return") < caption.index('"last check ok"')
+    assert script.count('"last check ok"') == 2  # upCaption and the comment above it
+
+
+def test_the_connection_tag_tells_an_error_answer_from_no_answer(page: PageInspector):
+    script = page.script
+    label = function_body(script, "function failureLabel(error) {")
+    startup = script.rsplit("if (storedToken()) {", 1)[1]
+    readiness = function_body(script, "async function loadReadiness() {")
+
+    assert 'if (error instanceof NetworkError) return "Unreachable";' in label
+    assert "`API error · HTTP ${error.status}`" in label
+    assert script.count('"Unreachable"') == 1
+    assert 'setCard("card-readiness", "Unknown", "API unreachable", "critical")' in readiness
+    # A saved token alone is not a connection: only a loaded refresh sets "connected".
+    assert 'setConnection("connecting", "Token saved · checking…");' in startup
+    assert script.count('"connected"') == 1
+    assert '"connected"' in function_body(script, "async function refreshOnce() {")
+
+
+def test_the_update_marker_is_green_only_beside_loaded_data(page: PageInspector):
+    css = stylesheet()
+    [line] = [attrs for _, attrs in page.tags if attrs.get("id") == "last-updated"]
+
+    assert line["data-state"] == "idle"
+    assert 'failed ? "error" : at ? "ok" : "idle"' in page.script
+    assert re.findall(r"(\.updated\S*::before) \{ background: var\(--good-solid\)", css) == [
+        '.updated[data-live="true"][data-state="ok"]::before'
+    ]
+
+
+def test_chart_points_follow_time_and_the_axis_names_the_day(page: PageInspector):
+    script = page.script
+    positions = function_body(script, "function timePositions(runs) {")
+    chart = function_body(script, "function latencyChart(runs, p95) {")
+    axis = function_body(script, "function axisLabels(firstIso, lastIso) {")
+
+    assert "((time - start) / span) * 100" in positions
+    assert "x: round(positions[index])," in chart
+    # The pointer picks the nearest point in time, not an index in proportion to the width.
+    assert "Math.abs(point.x - x) <= Math.abs(points[nearest].x - x)" in chart
+    assert "* (count - 1)" not in chart
+    assert "dates[0].toDateString() !== dates[1].toDateString()" in axis
+    assert 'month: "short", day: "numeric"' in axis

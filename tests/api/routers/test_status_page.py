@@ -24,6 +24,7 @@ from tests.conftest import FrozenClock
 from pulseops.api.app import create_app
 from pulseops.api.routers import dashboard, status_page
 from pulseops.core.config import Settings
+from pulseops.domain.stats import uptime_pct
 
 API_CALL: Final = re.compile(r'\bapi\(\s*"([A-Z]+)"\s*,\s*"([^"]+)"')
 STYLE_BLOCK: Final = re.compile(r"<style[^>]*>(.*?)</style>", re.DOTALL)
@@ -285,3 +286,27 @@ def test_an_unavailable_status_never_reads_as_no_incidents(page: PageInspector):
     # The next good load restores the ordinary empty lines.
     assert '$("services-empty").textContent = "No services listed";' in script
     assert '$("incidents-empty").textContent = "No open incidents";' in script
+
+
+def test_the_operational_caption_needs_a_successful_latest_check(page: PageInspector):
+    script = page.script
+    rendered = status_page.render_status_page("n")
+    caption = script.split("function upCaption(up, failed) {", 1)[1].split("\n  }\n", 1)[0]
+
+    # Nothing is claimed before data is loaded.
+    assert "last check ok</div>" not in rendered
+    assert caption.index("if (failed) return") < caption.index('"last check ok"')
+    assert 'monitor.checks[monitor.checks.length - 1].status !== "up"' in script
+    assert "upCaption(up, failed)" in script
+
+
+def test_public_uptime_below_one_hundred_percent_never_reads_as_one_hundred(page: PageInspector):
+    assert "(value < 100 ? Math.min(value, 99.99) : 100).toFixed(2)" in page.script
+    # The page has no probe counts, so it relies on the API keeping any failure below 100, and
+    # clamps before two decimals can undo that: the same arithmetic, with the script's own limit.
+    [limit] = re.findall(r"Math\.min\(value, ([\d.]+)\)", page.script)
+    for probes in (60_480, 259_200):  # 7 and 30 days at the shortest interval, 10 s
+        pct = uptime_pct(probes - 1, probes)
+        assert pct is not None
+        assert pct < 100
+        assert f"{min(pct, float(limit)):.2f}" == "99.99"

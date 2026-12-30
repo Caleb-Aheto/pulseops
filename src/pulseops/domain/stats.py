@@ -19,6 +19,8 @@ WINDOW_DURATIONS: Final[Mapping[UptimeWindow, timedelta]] = MappingProxyType(
 )
 
 UPTIME_DECIMALS: Final = 3
+# The largest 3 dp value below 100: what uptime reads at most once a probe has failed.
+MAX_IMPERFECT_UPTIME_PCT: Final = 99.999
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,13 +53,18 @@ def percentile[T: (int, float)](values: Sequence[T], p: float) -> T | None:
 
 
 def uptime_pct(success: int, total: int) -> float | None:
-    """``100 * success / total`` rounded to 3 dp; ``None`` when there were no probes."""
+    """``100 * success / total`` rounded to 3 dp; ``None`` when there were no probes.
+
+    ``100.0`` means that every probe succeeded: after any failure the result stops at
+    ``MAX_IMPERFECT_UPTIME_PCT``, however close to 100 it would round (ARCHITECTURE §8.5).
+    """
     if not 0 <= success <= total:
         msg = f"need 0 <= success <= total, got success={success}, total={total}"
         raise ValueError(msg)
     if total == 0:
         return None
-    return round(100 * success / total, UPTIME_DECIMALS)
+    pct = round(100 * success / total, UPTIME_DECIMALS)
+    return pct if success == total else min(pct, MAX_IMPERFECT_UPTIME_PCT)
 
 
 def overlap_seconds(interval: Interval, window: Interval) -> float:

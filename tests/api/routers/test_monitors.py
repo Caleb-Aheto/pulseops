@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from tests.api.conftest import assert_problem
 from tests.conftest import FROZEN_START, FrozenClock
@@ -722,6 +723,38 @@ async def test_uptime_accepts_every_window(client: httpx.AsyncClient, window: st
     assert body["window"] == window
     assert datetime.fromisoformat(body["start"]) == FROZEN_START - timedelta(hours=hours)
     assert (body["total_probes"], body["uptime_pct"], body["latency_ms"]) == (0, None, None)
+
+
+@pytest.mark.slow  # Stores 259,200 real runs: the smallest honest proof of the cap end to end.
+async def test_one_failure_in_259200_runs_is_never_100_percent(
+    client: httpx.AsyncClient, session_factory: SessionFactory
+):
+    monitor = await create(client, "payments-api")
+    monitor_id = uuid.UUID(str(monitor["id"]))
+    total = 259_200  # 30 days of 10 s probes, squeezed into one day so every window sees them all
+    rows = [
+        {
+            "monitor_id": monitor_id,
+            "trigger": ProbeTrigger.SCHEDULED,
+            "started_at": (at := FROZEN_START - timedelta(milliseconds=300 * (index + 1))),
+            "finished_at": at,
+            "duration_ms": 100,
+            "outcome": ProbeOutcome.SUCCESS if index else ProbeOutcome.FAILURE,
+            "attempts": 1,
+        }
+        for index in range(total)
+    ]
+    async with session_factory() as session, session.begin():
+        await session.execute(insert(ProbeRun), rows)
+
+    uptime = await client.get(f"{MONITORS}/{monitor['id']}/uptime", params={"window": "30d"})
+    public = await client.get("/api/v1/public/status")
+
+    body = uptime.json()
+    assert (body["total_probes"], body["successful_probes"]) == (total, total - 1)
+    assert body["uptime_pct"] == 99.999
+    [item] = public.json()["monitors"]
+    assert (item["uptime_24h"], item["uptime_7d"]) == (99.999, 99.999)
 
 
 async def test_uptime_with_an_invalid_window_returns_422(client: httpx.AsyncClient):

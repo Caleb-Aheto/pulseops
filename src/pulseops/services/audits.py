@@ -235,12 +235,14 @@ class AuditService:
         *,
         monitor_id: uuid.UUID | None = None,
         min_severity: Severity | None = None,
+        status: AuditStatus | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
         offset: int = 0,
     ) -> Page[AuditReportSummary]:
         """Return one page of reports, newest first, without ``summary`` or ``findings``.
 
-        ``min_severity`` keeps reports whose ``max_severity`` is at least that severe.
+        ``min_severity`` keeps reports whose ``max_severity`` is at least that severe, and
+        ``status`` those in that status; together, reports must match both.
         """
         if not 1 <= limit <= MAX_PAGE_LIMIT:
             raise DomainValidationError(f"limit must be between 1 and {MAX_PAGE_LIMIT}.")
@@ -249,7 +251,11 @@ class AuditService:
         severities = severities_at_least(min_severity) if min_severity is not None else None
         async with unit_of_work(self._session_factory) as session:
             reports, total = await AuditReportRepository(session).list(
-                monitor_id=monitor_id, severities=severities, limit=limit, offset=offset
+                monitor_id=monitor_id,
+                severities=severities,
+                status=status,
+                limit=limit,
+                offset=offset,
             )
             items = [AuditReportSummary.model_validate(report) for report in reports]
         return Page[AuditReportSummary](items=items, total=total, limit=limit, offset=offset)

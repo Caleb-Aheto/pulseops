@@ -11,7 +11,7 @@ from fastapi import APIRouter, Query, Request, Response
 
 from pulseops.api.deps import AuditServiceDep, SettingsDep
 from pulseops.api.uploads import UPLOAD_OPENAPI, AuditUploadDep
-from pulseops.domain.enums import Severity
+from pulseops.domain.enums import AuditStatus, Severity
 from pulseops.schemas.audits import AuditReportRead, AuditReportSummary
 from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 
@@ -53,12 +53,17 @@ async def list_audit_reports(
     min_severity: Annotated[
         Severity | None, Query(description="Only reports whose max severity is at least this.")
     ] = None,
+    status: Annotated[AuditStatus | None, Query(description="Only this status.")] = None,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Page[AuditReportSummary]:
     """List reports newest first, without ``summary`` or ``findings`` (row 17)."""
     return await service.list(
-        monitor_id=monitor_id, min_severity=min_severity, limit=limit, offset=offset
+        monitor_id=monitor_id,
+        min_severity=min_severity,
+        status=status,
+        limit=limit,
+        offset=offset,
     )
 
 
