@@ -997,6 +997,36 @@ browser smoke test in CI.
 - [ ] `EXPLAIN (ANALYZE, BUFFERS)` of the `30d` overview on a PostgreSQL with production-sized
       history (measured on SQLite only so far).
 
+### Durable alert outbox and webhook visibility (no GitHub issue)
+
+**Goal:** an incident that was recorded is also announced, whatever happens to the worker or the webhook
+in between, and the dashboard never suggests that alerts work when they cannot go out.
+
+**Branch:** `feat/durable-alert-outbox`
+
+**Scope** (ARCHITECTURE §8.6, §10 row 25, §10.2, ADR-18, which amends ADR-11 and ADR-13)
+- Alembic revision `19b00d2d55d5`: table `alert_outbox` and the nullable
+  `worker_heartbeats.alert_webhook_configured`. `alert_deliveries` is unchanged.
+- Alerts queued in the probe's or audit's own transaction; an `alert_dispatch` job every 5 s with a
+  30 s claim, 10 attempts, `Retry-After` for the whole queue and per-monitor order.
+- `GET /api/v1/alerts/status` and the Alerts panel's states.
+- Moved here from the Icebox: the durable retry queue and honouring `Retry-After`.
+
+**Out of scope:** alerting on a dead worker, repeat reminders while a monitor stays down, several
+webhooks, re-sending from the history (all in the Icebox), and detecting that the API and the worker
+have different URLs.
+
+**Acceptance criteria**
+- [x] A rolled-back probe or audit leaves no alert; a committed one leaves exactly one.
+- [x] An alert survives a restart, and one whose sender died is sent again after 30 s with the same `id`.
+- [x] Two senders never send one claimed alert twice; a sender that lost its claim changes nothing.
+- [x] `Retry-After` only ever moves alerts later; `created_at` ties go by `id`; alerts without a monitor
+      never wait for each other.
+- [x] Nothing is queued without a webhook; alerts waiting when the URL is removed are kept.
+- [x] The prune never deletes a waiting alert.
+- [x] The downgrade keeps `alert_deliveries`; `alembic check` is clean.
+- [ ] The outbox tests on PostgreSQL (the CI job; not run locally).
+
 ### Bug: `/status` fails with more than 500 enabled monitors (no GitHub issue)
 
 `ProbeRunRepository.latest_outcomes` builds one `UNION ALL` branch per enabled monitor, and SQLite
@@ -1013,8 +1043,9 @@ overview.
 
 - Notifications beyond the #40 webhook: email, several targets, per-monitor routing and alert
   cooldowns, signed (HMAC) payloads.
-- Alert follow-ups to #50: a durable retry queue that survives restarts, honouring
-  `Retry-After`, and re-sending a failed delivery from the history.
+- Alert follow-ups to #50 and ADR-18: re-sending a failed delivery from the history, repeat reminders
+  while a monitor stays down, and a test alert sent through the worker.
+- Dead-worker alerts: an outgoing heartbeat ping from the worker to an external dead man's switch.
 - Prometheus `/metrics` (probe latency histogram, incident gauges) and OpenTelemetry traces.
 - Custom request headers and bodies (with secret masking), TCP/DNS probes.
 - TLS follow-ups to #48: expiry for `verify_tls=false` monitors, intermediate-certificate expiry,

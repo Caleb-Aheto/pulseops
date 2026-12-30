@@ -32,10 +32,16 @@ class WorkerHeartbeatService:
         self._session_factory = session_factory
         self._clock = clock
 
-    async def beat(self) -> None:
-        """Record that the worker is alive now."""
+    async def beat(self, *, alert_webhook_configured: bool | None = None) -> None:
+        """Record that the worker is alive now, and whether it has an alert webhook (§8.6).
+
+        The API may run with other settings, so only the worker can say that; ``None`` means
+        that it did not.
+        """
         async with unit_of_work(self._session_factory) as session:
-            await WorkerHeartbeatRepository(session).record(self._clock.now())
+            await WorkerHeartbeatRepository(session).record(
+                self._clock.now(), alert_webhook_configured=alert_webhook_configured
+            )
 
     async def liveness(self) -> WorkerLiveness:
         """Whether the worker is reporting, and when it last did."""

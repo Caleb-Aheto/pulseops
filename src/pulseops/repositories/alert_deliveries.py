@@ -19,8 +19,16 @@ class AlertDeliveryRepository:
         self._session = session
 
     async def monitor_exists(self, monitor_id: uuid.UUID) -> bool:
-        """Whether the monitor still exists (it may be deleted while its alert is delivered)."""
-        result = await self._session.execute(select(Monitor.id).where(Monitor.id == monitor_id))
+        """Whether the monitor still exists (it may be deleted while its alert is delivered).
+
+        PostgreSQL keeps it from being deleted until the caller's transaction ends, so a row that
+        references it can be inserted; SQLite has one writer at a time and ignores the lock.
+        """
+        result = await self._session.execute(
+            select(Monitor.id)
+            .where(Monitor.id == monitor_id)
+            .with_for_update(read=True, key_share=True)
+        )
         return result.scalar_one_or_none() is not None
 
     async def add(self, delivery: AlertDelivery) -> AlertDelivery:

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlalchemy import Uuid, bindparam, inspect, text
+from sqlalchemy import JSON, Uuid, bindparam, inspect, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -24,6 +24,7 @@ CORE_TABLES = frozenset(
         "incidents",
         "audit_reports",
         "alert_deliveries",
+        "alert_outbox",
         "log_watch_offsets",
         "worker_heartbeats",
     }
@@ -34,6 +35,7 @@ ALERT_DELIVERIES = "575d9f726d17"  # #50: the alert_deliveries table
 LOG_WATCH_OFFSETS = "e53e3a965238"  # #54: the log_watch_offsets table
 WORKER_HEARTBEATS = "62d7c614ebdd"  # ADR-16: the worker_heartbeats table
 RETENTION_INDEXES = "d8420885423b"  # ADR-17: four indexes, no table or column
+ALERT_OUTBOX = "19b00d2d55d5"  # ADR-18: alert_outbox and worker_heartbeats.alert_webhook_configured
 
 
 async def _table_names(engine: AsyncEngine) -> set[str]:
@@ -49,6 +51,7 @@ def test_packaged_scripts_are_one_linear_chain_from_the_core_tables_baseline():
     revisions = list(scripts.walk_revisions())
 
     assert [revision.revision for revision in revisions] == [
+        ALERT_OUTBOX,
         RETENTION_INDEXES,
         WORKER_HEARTBEATS,
         LOG_WATCH_OFFSETS,
@@ -58,17 +61,19 @@ def test_packaged_scripts_are_one_linear_chain_from_the_core_tables_baseline():
     ]
     assert revisions[-1].down_revision is None
     assert revisions[-1].doc == "create core tables"
-    assert revisions[4].down_revision == BASELINE
-    assert revisions[4].doc.startswith("add monitor tls expiry columns")
-    assert revisions[3].down_revision == TLS_EXPIRY
-    assert revisions[3].doc.startswith("create alert deliveries table")
-    assert revisions[2].down_revision == ALERT_DELIVERIES
-    assert revisions[2].doc.startswith("create log watch offsets table")
-    assert revisions[1].down_revision == LOG_WATCH_OFFSETS
-    assert revisions[1].doc.startswith("create worker heartbeats table")
-    assert revisions[0].down_revision == WORKER_HEARTBEATS
-    assert revisions[0].doc.startswith("add retention and overview indexes")
-    assert migrate.head_revision() == RETENTION_INDEXES
+    assert revisions[5].down_revision == BASELINE
+    assert revisions[5].doc.startswith("add monitor tls expiry columns")
+    assert revisions[4].down_revision == TLS_EXPIRY
+    assert revisions[4].doc.startswith("create alert deliveries table")
+    assert revisions[3].down_revision == ALERT_DELIVERIES
+    assert revisions[3].doc.startswith("create log watch offsets table")
+    assert revisions[2].down_revision == LOG_WATCH_OFFSETS
+    assert revisions[2].doc.startswith("create worker heartbeats table")
+    assert revisions[1].down_revision == WORKER_HEARTBEATS
+    assert revisions[1].doc.startswith("add retention and overview indexes")
+    assert migrate.head_revision() == ALERT_OUTBOX
+    assert revisions[0].down_revision == RETENTION_INDEXES
+    assert revisions[0].doc.startswith("create alert outbox table")
 
 
 async def _monitor_columns(engine: AsyncEngine) -> dict[str, dict[str, object]]:
@@ -133,7 +138,7 @@ async def test_tls_expiry_revision_downgrades_to_the_baseline_and_back(
     assert await migrate.current_revision(empty_engine) == BASELINE
     assert {"tls_expires_at", "tls_alert_level"}.isdisjoint(await _monitor_columns(empty_engine))
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == RETENTION_INDEXES
+    assert await migrate.current_revision(empty_engine) == ALERT_OUTBOX
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -231,7 +236,7 @@ async def test_alert_deliveries_revision_creates_the_table_and_downgrades_cleanl
     assert "alert_deliveries" not in await _table_names(empty_engine)
     assert await migrate.current_revision(empty_engine) == TLS_EXPIRY
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == RETENTION_INDEXES
+    assert await migrate.current_revision(empty_engine) == ALERT_OUTBOX
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -339,7 +344,7 @@ async def test_log_watch_offsets_revision_creates_the_table_and_downgrades_clean
     assert "log_watch_offsets" not in await _table_names(empty_engine)
     assert await migrate.current_revision(empty_engine) == ALERT_DELIVERIES
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == RETENTION_INDEXES
+    assert await migrate.current_revision(empty_engine) == ALERT_OUTBOX
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -444,7 +449,7 @@ async def test_worker_heartbeats_revision_starts_empty_and_downgrades_cleanly(
     async with empty_engine.connect() as connection:
         assert await connection.scalar(text("SELECT count(*) FROM monitors")) == 1
     await migrate.upgrade(empty_engine)
-    assert await migrate.current_revision(empty_engine) == RETENTION_INDEXES
+    assert await migrate.current_revision(empty_engine) == ALERT_OUTBOX
     await migrate.run_command(empty_engine, command.check)
 
 
@@ -491,8 +496,81 @@ async def test_the_retention_indexes_revision_adds_and_drops_exactly_four_indexe
         empty_engine, lambda config: command.downgrade(config, WORKER_HEARTBEATS)
     )
     assert await _indexes(empty_engine) == before
-    assert await _table_names(empty_engine) == CORE_TABLES | {"alembic_version"}
+    assert await _table_names(empty_engine) == CORE_TABLES - {"alert_outbox"} | {"alembic_version"}
     async with empty_engine.connect() as connection:
         assert await connection.scalar(text("SELECT count(*) FROM monitors")) == 1
     await migrate.upgrade(empty_engine)
     await migrate.run_command(empty_engine, command.check)
+
+
+# --- ADR-18: alert_outbox ------------------------------------------------------------------------
+
+# Typed parameters, so each dialect gets its own form of UUID, JSON and timestamp.
+_OUTBOX_INSERT = text(
+    "INSERT INTO alert_outbox (id, event_type, severity, title, payload, attempts,"
+    " next_attempt_at, created_at)"
+    " VALUES (:id, 'incident.opened', 'critical', 'legacy is down', :payload, :attempts,"
+    " CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+).bindparams(bindparam("id", type_=Uuid()), bindparam("payload", type_=JSON()))
+
+
+async def _insert_outbox(engine: AsyncEngine, *, attempts: int = 0) -> None:
+    async with engine.begin() as connection:
+        await connection.execute(
+            _OUTBOX_INSERT, {"id": uuid.uuid4(), "payload": {}, "attempts": attempts}
+        )
+
+
+async def _column_names(engine: AsyncEngine, table: str) -> set[str]:
+    async with engine.connect() as connection:
+        columns = await connection.run_sync(lambda sync: inspect(sync).get_columns(table))
+    return {column["name"] for column in columns}
+
+
+async def test_the_outbox_revision_keeps_the_history_and_the_heartbeat_both_ways(
+    empty_engine: AsyncEngine,
+):
+    await migrate.upgrade(empty_engine, RETENTION_INDEXES)
+    await _insert_baseline_monitor(empty_engine)
+    await _insert_delivery(empty_engine)
+    insert_heartbeat = (
+        "INSERT INTO worker_heartbeats (id, last_seen_at) VALUES ({}, '2026-01-01 12:00:00')"
+    )
+    async with empty_engine.begin() as connection:
+        await connection.execute(text(insert_heartbeat.format(1)))
+
+    await migrate.upgrade(empty_engine, ALERT_OUTBOX)
+    async with empty_engine.connect() as connection:
+        # The old worker never said whether it has a webhook: unknown, not "no".
+        flag = await connection.execute(
+            text("SELECT alert_webhook_configured FROM worker_heartbeats")
+        )
+        assert flag.scalars().all() == [None]
+        history = (await connection.execute(text("SELECT * FROM alert_deliveries"))).all()
+    assert len(history) == 1
+    await _insert_outbox(empty_engine)
+
+    await migrate.run_command(
+        empty_engine, lambda config: command.downgrade(config, RETENTION_INDEXES)
+    )
+    assert "alert_outbox" not in await _table_names(empty_engine)
+    assert await _column_names(empty_engine, "worker_heartbeats") == {"id", "last_seen_at"}
+    async with empty_engine.connect() as connection:
+        after = (await connection.execute(text("SELECT * FROM alert_deliveries"))).all()
+        assert await connection.scalar(text("SELECT count(*) FROM worker_heartbeats")) == 1
+    assert after == history
+    # SQLite rebuilds the table to drop the column: the single-row CHECK must survive that.
+    with pytest.raises(IntegrityError, match="single_row"):
+        async with empty_engine.begin() as connection:
+            await connection.execute(text(insert_heartbeat.format(2)))
+
+    await migrate.upgrade(empty_engine)
+    assert await migrate.current_revision(empty_engine) == ALERT_OUTBOX
+    await migrate.run_command(empty_engine, command.check)
+
+
+async def test_the_outbox_rejects_negative_attempts(empty_engine: AsyncEngine):
+    await migrate.upgrade(empty_engine)
+
+    with pytest.raises(IntegrityError, match="ck_alert_outbox_attempts_nonneg"):
+        await _insert_outbox(empty_engine, attempts=-1)

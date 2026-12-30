@@ -7,8 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Upgrading from 0.3.0:** two new Alembic revisions (`62d7c614ebdd`, table `worker_heartbeats`;
-`d8420885423b`, four indexes); run `pulseops db upgrade` before starting the new API and worker.
+**Upgrading from 0.3.0:** three new Alembic revisions (`62d7c614ebdd`, table `worker_heartbeats`;
+`d8420885423b`, four indexes; `19b00d2d55d5`, table `alert_outbox` and a column on
+`worker_heartbeats`); run `pulseops db upgrade` before starting the new API and worker.
 **On PostgreSQL, stop the worker while upgrading:** building an index blocks writes to its table, and
 `probe_runs` can be large. Reads continue.
 **The first worker start deletes audit reports older than 30 days**; set
@@ -16,10 +17,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 not start on the newer schema and `pulseops db` has no downgrade command, so run
 `uv run alembic downgrade e53e3a965238` from a checkout of this version, with
 `PULSEOPS_DATABASE_URL` set, **before** going back to the older image. It drops only the four indexes
-and that table, whose one row is a timestamp. Deleted audit reports do not come back.
+and those two tables; the alert delivery history stays. Deleted audit reports do not come back.
+**Alerts still waiting in `alert_outbox` are lost by the downgrade.** In this order: wait until
+`pending` in `GET /api/v1/alerts/status` is 0, stop the worker (and any `audit watch`), then downgrade.
 
 ### Added
 
+- **Durable alerts**: an alert is saved in the same transaction as the incident, certificate change or
+  audit report it announces, and sent by a worker job every 5 s. A worker restart, a burst of more
+  than 100 alerts or a webhook outage of a few hours no longer loses any. Payloads gain an `id`, the
+  same on every attempt; after a crash an alert can arrive twice.
+- **`GET /api/v1/alerts/status`** and a line in the dashboard's Alerts panel: whether the worker is
+  running and has a webhook, whether the API has one, and how many alerts are waiting, since when and
+  why. No new setting or dependency.
 - **`GET /api/v1/overview`**: every monitor with its uptime, p50/p95/p99 latency over
   `1h`/`24h`/`7d`/`30d` and its latest 30 checks, up to 200 monitors per request in four SQL
   statements. `GET /api/v1/monitors`, `/uptime`, `/probe-runs` and the CLI are unchanged.
@@ -38,6 +48,12 @@ and that table, whose one row is a timestamp. Deleted audit reports do not come 
 
 ### Changed
 
+- **Webhook retries**: up to 10 attempts over about 3.5 hours instead of 3 within seconds, honouring
+  `Retry-After` on 429 and 503 up to 1 hour, and one monitor's alerts always go out in order. A failed
+  alert therefore reaches the delivery history only when it is given up; until then it counts as
+  waiting. An alert can go out up to 5 s later than before. The test alert still makes 3 quick attempts.
+- The log events `alert.dropped`, `alert.cancelled` and `alert.record_failed` and the `abandoned` field
+  are gone; `alert.claim_lost` and `alert.dispatch_failed` are new.
 - The dashboard loads all monitors with one request per 200 instead of two per monitor, plus one per
   open **Checks** drawer.
 - Old probe runs, alert deliveries and audit reports are deleted in batches of 500 with a pause in

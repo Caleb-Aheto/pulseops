@@ -67,6 +67,7 @@ def test_db_upgrade_creates_all_tables_and_current_prints_head(
         "incidents",
         "audit_reports",
         "alert_deliveries",
+        "alert_outbox",
         "log_watch_offsets",
         "worker_heartbeats",
     }

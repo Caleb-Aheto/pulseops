@@ -3,15 +3,15 @@
 ``run_worker`` is the ``pulseops worker`` process: it owns the engine, the two probe HTTP clients
 and the scheduler, and stops on SIGINT/SIGTERM. Besides probing, the scheduler polls each log
 file listed in ``PULSEOPS_WATCH_PATHS`` (§12.5), records a heartbeat every 15 s, which tells the
-API that the worker is alive (§8.7), prunes old history daily (§13) and ends interrupted audits every
-5 min (§12.1). ``start_embedded``/``stop_embedded`` run the
+API that the worker is alive (§8.7), sends queued webhook alerts every 5 s when
+``PULSEOPS_ALERT_WEBHOOK_URL`` is set (§8.6), prunes old history daily (§13) and ends interrupted
+audits every 5 min (§12.1). ``start_embedded``/``stop_embedded`` run the
 same worker inside the API process on the API's session factory (``serve --embedded-worker``).
 
-Shutdown stops scheduling new runs, ends a running prune after its current batch, waits at most
-``SHUTDOWN_GRACE_SECONDS`` for running jobs, cancels the rest, and only then closes the HTTP
-clients and the engine. The alert notifier (``PULSEOPS_ALERT_WEBHOOK_URL``, §8.6) is opened first
-and closed last, so alerts raised by the last jobs still get their short delivery grace; closing it
-wakes deliveries waiting between retries at once, so a backoff never delays the exit.
+Shutdown stops scheduling new runs, ends a running prune after its current batch and a running
+alert dispatch after its current alert, waits at most ``SHUTDOWN_GRACE_SECONDS`` for running jobs,
+cancels the rest, and only then closes the HTTP clients and the engine. Alerts not sent yet stay in
+the outbox and go out after the next start (ADR-18).
 """
 
 import asyncio
@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from types import FrameType
 from typing import Final, Protocol
 
@@ -33,8 +34,11 @@ from pulseops.core.clock import Clock, SystemClock
 from pulseops.core.config import Settings
 from pulseops.core.logging import log_event
 from pulseops.db.engine import create_engine, create_session_factory
-from pulseops.services.alert_deliveries import AlertDeliveryService
-from pulseops.services.alerts import AlertNotifier, open_alert_notifier
+from pulseops.services.alert_outbox import (
+    DISPATCH_INTERVAL,
+    AlertOutboxService,
+    open_alert_outbox,
+)
 from pulseops.services.audits import AuditService
 from pulseops.services.log_watch import (
     LogWatcher,
@@ -58,6 +62,7 @@ RECONCILE_JOB_ID: Final = "reconcile"
 RETENTION_JOB_ID: Final = "retention"
 AUDIT_RETENTION_JOB_ID: Final = "audit_retention"
 AUDIT_RECOVERY_JOB_ID: Final = "audit_recovery"
+ALERT_DISPATCH_JOB_ID: Final = "alert_dispatch"
 RETENTION_INTERVAL: Final = timedelta(days=1)
 AUDIT_RECOVERY_INTERVAL: Final = timedelta(minutes=5)
 STOP_SIGNALS: Final = (signal.SIGINT, signal.SIGTERM)
@@ -66,7 +71,7 @@ EMBEDDED_WORKER_ATTR: Final = "embedded_worker"
 
 
 class Worker:
-    """The scheduler of one process: heartbeat, probe, log-watch, reconcile and upkeep jobs."""
+    """The scheduler of one process: heartbeat, probe, log-watch, alert and upkeep jobs."""
 
     def __init__(
         self,
@@ -76,11 +81,11 @@ class Worker:
         probes: ProbeService,
         clock: Clock,
         rng: random.Random | None = None,
-        notifier: AlertNotifier | None = None,
+        outbox: AlertOutboxService | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock
-        self._notifier = notifier
+        self.outbox = outbox  # None: no webhook, so no alert is queued or sent
         # Parsed first: a malformed PULSEOPS_WATCH_PATHS fails before anything starts.
         self._watch_specs = parse_watch_paths(settings.watch_paths)
         self._monitors = MonitorService(session_factory, clock)
@@ -100,8 +105,10 @@ class Worker:
         failed beat is logged and never stops the probes. The reconcile job repeats every
         ``reconcile_interval_seconds``. Probe and audit retention run at startup and then daily,
         as two jobs, so that one failing never holds up the other (§13). Interrupted audits are
-        ended at startup and then every 5 min (§12.1). Each watched log file resumes from its
-        saved offset when it is still the same file and not shorter, restarts at byte 0 after a
+        ended at startup and then every 5 min (§12.1). With an alert webhook, queued alerts are sent
+        at startup, which picks up what the last run left, and then every 5 s (§8.6).
+
+        Each watched log file resumes from its saved offset when it is still the same file and not shorter, restarts at byte 0 after a
         rotation or truncation, and starts at its current end when no offset was saved yet
         (§12.5, ADR-15); it is polled every ``watch_interval_seconds``. An unknown monitor in
         ``PULSEOPS_WATCH_PATHS`` raises ``NotFoundError`` before the scheduler starts. With
@@ -117,7 +124,10 @@ class Worker:
         add_interval_job(
             self.scheduler,
             HEARTBEAT_JOB_ID,
-            self.guard.wrap("heartbeat", self.heartbeat.beat),
+            self.guard.wrap(
+                "heartbeat",
+                partial(self.heartbeat.beat, alert_webhook_configured=self.outbox is not None),
+            ),
             interval=HEARTBEAT_INTERVAL,
             first_run=now,
         )
@@ -150,13 +160,21 @@ class Worker:
             interval=AUDIT_RECOVERY_INTERVAL,
             first_run=now,
         )
+        if self.outbox is not None:
+            add_interval_job(
+                self.scheduler,
+                ALERT_DISPATCH_JOB_ID,
+                self.guard.wrap("alert_dispatch", self.outbox.dispatch_due),
+                interval=DISPATCH_INTERVAL,
+                first_run=now,
+            )
         watch_every = timedelta(seconds=self._settings.watch_interval_seconds)
         for index, target in enumerate(targets):
             watcher = LogWatcher(
                 self._audits,
                 target,
                 max_bytes=self._settings.audit_max_upload_bytes,
-                notifier=self._notifier,
+                alerts=self.outbox,
                 offsets=self._offsets,
             )
             await watcher.start()
@@ -181,12 +199,15 @@ class Worker:
     async def stop(self, grace_seconds: float = SHUTDOWN_GRACE_SECONDS) -> None:
         """Stop scheduling, wait up to ``grace_seconds`` for running jobs, cancel the rest.
 
-        A running prune ends after its current batch, so a long backlog never uses the grace up.
+        A running prune ends after its current batch and an alert dispatch after its current alert,
+        so a long backlog never uses the grace up.
         """
         if not self.scheduler.running:
             return
         self.scheduler.pause()
         self.retention.stop()
+        if self.outbox is not None:
+            self.outbox.stop()
         pending = await self.guard.drain(grace_seconds)
         for task in pending:
             task.cancel()
@@ -218,14 +239,10 @@ async def worker_scope(
     paused: bool = False,
     rng: random.Random | None = None,
 ) -> AsyncIterator[Worker]:
-    """Open the alert notifier and probe HTTP clients, start a worker; stop it, then close them.
-
-    The notifier records every finished delivery in ``alert_deliveries`` (§8.6, ADR-13).
-    """
-    recorder = AlertDeliveryService(session_factory, clock, settings)
+    """Open the alert outbox and probe HTTP clients, start a worker; stop it, then close them."""
     async with (
-        open_alert_notifier(settings, recorder=recorder, clock=clock) as notifier,
-        open_probe_service(session_factory, settings, clock, notifier=notifier) as probes,
+        open_alert_outbox(settings, session_factory, clock) as outbox,
+        open_probe_service(session_factory, settings, clock, alerts=outbox) as probes,
     ):
         worker = Worker(
             settings=settings,
@@ -233,7 +250,7 @@ async def worker_scope(
             probes=probes,
             clock=clock,
             rng=rng,
-            notifier=notifier,
+            outbox=outbox,
         )
         try:
             await worker.start(paused=paused)

@@ -11,7 +11,14 @@ from tests.conftest import FROZEN_START, FrozenClock
 
 from pulseops.core.config import Settings
 from pulseops.core.errors import DatabaseUnavailableError
-from pulseops.db.models import AlertDelivery, AuditReport, Incident, Monitor, ProbeRun
+from pulseops.db.models import (
+    AlertDelivery,
+    AlertOutbox,
+    AuditReport,
+    Incident,
+    Monitor,
+    ProbeRun,
+)
 from pulseops.domain.enums import (
     AlertDeliveryStatus,
     AlertEvent,
@@ -190,6 +197,28 @@ async def test_prune_deletes_alert_deliveries_older_than_the_cutoff(
     assert kept == {at_cutoff.id, recent.id}
     [record] = [r for r in caplog.records if getattr(r, "event", None) == "retention.pruned"]
     assert record.pulseops_fields["alert_deliveries_deleted"] == 2
+
+
+async def test_prune_never_deletes_an_alert_that_still_waits(
+    service: RetentionService, session_factory: SessionFactory
+):
+    long_ago = CUTOFF - timedelta(days=400)
+    async with session_factory() as session, session.begin():
+        waiting = AlertOutbox(
+            event_type=AlertEvent.INCIDENT_OPENED,
+            severity=Severity.CRITICAL,
+            title="payments-api is down: status_mismatch",
+            payload={},
+            attempts=4,
+            next_attempt_at=long_ago,
+            created_at=long_ago,
+        )
+        session.add(waiting)
+
+    await service.prune()
+
+    async with session_factory() as session:
+        assert (await session.execute(select(AlertOutbox.id))).scalars().all() == [waiting.id]
 
 
 # --- audit reports and batches (ADR-17) -------------------------------------------------------

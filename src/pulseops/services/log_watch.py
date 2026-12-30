@@ -8,8 +8,8 @@ between polls, so log rotation on Windows is not blocked by an open handle.
 Each poll that finds new complete lines hands exactly those bytes to
 :meth:`AuditService.run_audit`, which persists an ordinary ``AuditReport``. A failed batch is
 logged and dropped, never retried, and the watcher keeps going. A completed report whose
-``max_severity`` is ``warning`` or ``critical`` is also handed to the ``AlertNotifier``
-(§8.6), which never blocks the watcher.
+``max_severity`` is ``warning`` or ``critical`` is saved together with its alert (§8.6), which is
+sent later, so a slow webhook never blocks the watcher.
 
 Given an :class:`OffsetStore` (the worker's watches, ADR-15), a watcher resumes from the
 position saved by the previous run when the file is still the same file and not shorter, and
@@ -29,12 +29,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from pulseops.audit.engine import MAX_LINE_BYTES
 from pulseops.core.errors import AuditRejectedError, ConfigurationError, PulseOpsError
 from pulseops.core.logging import log_event
 from pulseops.domain.enums import LogFormat, WatchStartMode
 from pulseops.schemas.audits import AuditReportRead
-from pulseops.services.alerts import AlertMonitor, AlertNotifier, NullNotifier, audit_alert
+from pulseops.services.alerts import AlertMonitor, AlertQueue, audit_alert
 from pulseops.services.audits import CHUNK_BYTES, AuditService
 from pulseops.services.monitors import MonitorService
 
@@ -393,7 +395,7 @@ class LogWatcher:
         *,
         max_bytes: int,
         sleep: Sleep = asyncio.sleep,
-        notifier: AlertNotifier | None = None,
+        alerts: AlertQueue | None = None,
         offsets: OffsetStore | None = None,
     ) -> None:
         self.target = target
@@ -401,7 +403,7 @@ class LogWatcher:
         self._audits = audits
         self._max_bytes = max_bytes
         self._sleep = sleep
-        self._notifier: AlertNotifier = notifier if notifier is not None else NullNotifier()
+        self._alerts = alerts  # None: no webhook, so no alerts
         self._offsets = offsets
         self._path_key: str | None = None
         self._saved: SavedOffset | None = None
@@ -446,7 +448,7 @@ class LogWatcher:
         Returns ``None`` when there is nothing new or the batch failed. A failure (unreadable
         file, rejected or failed audit) is logged as a warning and never raised, so the
         watcher keeps going. ``CancelledError`` still propagates. A completed report with
-        ``max_severity`` ``warning`` or ``critical`` is handed to the notifier (§8.6).
+        ``max_severity`` ``warning`` or ``critical`` is saved together with its alert (§8.6).
 
         With an offset store, the position is saved only once the batch is handled (audited,
         rejected or failed), so a crash or cancellation mid-batch re-reads it after a restart.
@@ -481,10 +483,13 @@ class LogWatcher:
             lines_total=report.lines_total,
             max_severity=report.max_severity.value,
         )
-        alert = audit_alert(report, self.target.alert_monitor)
-        if alert is not None:
-            self._notifier.notify(alert)
         return report
+
+    async def _queue_alert(self, session: AsyncSession, report: AuditReportRead) -> None:
+        """Queue the report's alert, if it deserves one, in the report's own transaction."""
+        alert = audit_alert(report, self.target.alert_monitor)
+        if alert is not None and self._alerts is not None:
+            await self._alerts.enqueue(session, alert)
 
     async def _audit(self, batch: bytes) -> AuditReportRead | None:
         """Audit one batch; log and swallow a rejected or failed audit (§12.5), never retried."""
@@ -496,6 +501,7 @@ class LogWatcher:
                 self.target.fmt,
                 monitor_id=self.target.monitor_id,
                 max_bytes=self._max_bytes,
+                on_completed=self._queue_alert,
             )
         except AuditRejectedError as exc:
             log_event(

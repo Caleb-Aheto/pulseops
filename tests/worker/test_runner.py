@@ -30,7 +30,13 @@ from tests.worker.conftest import create_monitor, fire_due, log_records, url_of
 from pulseops.core.clock import SystemClock, utcnow
 from pulseops.core.config import Settings
 from pulseops.core.errors import ConfigurationError, DatabaseUnavailableError, NotFoundError
-from pulseops.db.models import AuditReport, LogWatchOffset, ProbeRun
+from pulseops.db.models import (
+    AlertOutbox,
+    AuditReport,
+    LogWatchOffset,
+    ProbeRun,
+    WorkerHeartbeat,
+)
 from pulseops.domain.enums import (
     AlertDeliveryStatus,
     AuditStatus,
@@ -48,6 +54,7 @@ from pulseops.services.monitors import MonitorService
 from pulseops.services.retention import RetentionService
 from pulseops.services.worker_heartbeat import WorkerHeartbeatService
 from pulseops.worker.runner import (
+    ALERT_DISPATCH_JOB_ID,
     AUDIT_RECOVERY_JOB_ID,
     AUDIT_RETENTION_JOB_ID,
     EMBEDDED_WORKER_ATTR,
@@ -55,6 +62,7 @@ from pulseops.worker.runner import (
     RECONCILE_JOB_ID,
     RETENTION_JOB_ID,
     STOP_SIGNALS,
+    Worker,
     run_worker,
     start_embedded,
     stop_embedded,
@@ -980,6 +988,30 @@ def _error_burst(count: int = 20) -> bytes:
     )
 
 
+async def _dispatch(worker: Worker) -> None:
+    await worker.scheduler.get_job(ALERT_DISPATCH_JOB_ID).func()
+
+
+@pytest.mark.parametrize("configured", [True, False])
+async def test_the_dispatch_job_and_the_heartbeat_flag_follow_the_webhook_setting(
+    settings: Settings, session_factory: SessionFactory, frozen_clock: FrozenClock, configured: bool
+):
+    chosen = _alerting(settings) if configured else settings
+
+    async with worker_scope(chosen, session_factory, frozen_clock, paused=True) as worker:
+        job = worker.scheduler.get_job(ALERT_DISPATCH_JOB_ID)
+        await worker.scheduler.get_job(HEARTBEAT_JOB_ID).func()
+
+    async with session_factory() as session:
+        [heartbeat] = (await session.execute(select(WorkerHeartbeat))).scalars()
+    assert heartbeat.alert_webhook_configured is configured
+    assert (job is not None) is configured
+    if job is not None:
+        assert job.trigger.interval == timedelta(seconds=5)
+        assert job.next_run_time == FROZEN_START  # continues at once after a restart
+        assert job.max_instances == 1
+
+
 async def test_a_probe_job_that_opens_an_incident_alerts_the_webhook(
     router: respx.MockRouter,
     settings: Settings,
@@ -998,7 +1030,8 @@ async def test_a_probe_job_that_opens_an_incident_alerts_the_webhook(
     ) as worker:
         await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
         await worker.scheduler.get_job(probe_job_id(monitor.id)).func()  # EXTEND: no alert
-    # Leaving the scope drained the delivery.
+        assert webhook.call_count == 0  # queued: the probe does not wait for the webhook
+        await _dispatch(worker)
 
     assert webhook.call_count == 1
     payload = json.loads(webhook.calls.last.request.content)
@@ -1029,6 +1062,7 @@ async def test_a_watch_job_with_a_critical_batch_alerts_the_webhook(
         await worker.scheduler.get_job(watch_job_id(0)).func()
         _append(app_log, JSONL_LINE)
         await worker.scheduler.get_job(watch_job_id(0)).func()  # a clean batch: no alert
+        await _dispatch(worker)
 
     assert webhook.call_count == 1
     payload = json.loads(webhook.calls.last.request.content)
@@ -1040,7 +1074,7 @@ async def test_a_watch_job_with_a_critical_batch_alerts_the_webhook(
     assert [f["rule_id"] for f in payload["audit_report"]["findings"]] == ["AUD002"]
 
 
-async def test_a_failing_webhook_does_not_fail_the_probe_job(
+async def test_an_unsent_alert_survives_a_worker_restart(
     router: respx.MockRouter,
     settings: Settings,
     session_factory: SessionFactory,
@@ -1049,46 +1083,68 @@ async def test_a_failing_webhook_does_not_fail_the_probe_job(
     caplog: pytest.LogCaptureFixture,
 ):
     caplog.set_level(logging.INFO)
-    router.post(WEBHOOK_URL).mock(side_effect=httpx.ConnectError("refused"))
+    webhook = router.post(WEBHOOK_URL).mock(side_effect=httpx.ConnectError("refused"))
     monitor = await create_monitor(
         monitors, "checkout", expected_status_codes=[204], failure_threshold=1
     )
+    alerting = _alerting(settings)
+    history = AlertDeliveryService(session_factory, frozen_clock, settings)
+
+    async with worker_scope(alerting, session_factory, frozen_clock, paused=True) as worker:
+        await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+        await _dispatch(worker)
+
+    # The failure touched neither the probe nor its incident, and the alert waits for a retry.
+    assert log_records(caplog, "worker.job_error") == []
+    assert (await monitors.get(monitor.id)).status.value == "down"
+    assert (await history.list()).items == []
+    assert (await history.status()).pending == 1
+    first_id = json.loads(webhook.calls.last.request.content)["id"]
+
+    webhook.mock(side_effect=None, return_value=httpx.Response(204))
+    frozen_clock.advance(5)
+    async with worker_scope(alerting, session_factory, frozen_clock, paused=True) as worker:
+        await _dispatch(worker)
+
+    assert json.loads(webhook.calls.last.request.content)["id"] == first_id
+    [delivery] = (await history.list()).items
+    assert (delivery.status, delivery.attempts) == (AlertDeliveryStatus.DELIVERED, 2)
+    assert delivery.monitor_name == "checkout"
+
+
+async def test_stopping_the_worker_leaves_the_rest_of_a_burst_queued(
+    router: respx.MockRouter,
+    settings: Settings,
+    session_factory: SessionFactory,
+    monitors: MonitorService,
+    frozen_clock: FrozenClock,
+):
+    for name in ("alpha", "bravo", "charlie"):
+        await create_monitor(monitors, name, expected_status_codes=[204], failure_threshold=1)
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        asked.set()
+        await answer.wait()
+        return httpx.Response(204)
+
+    webhook = router.post(WEBHOOK_URL).mock(side_effect=slow)
 
     async with worker_scope(
         _alerting(settings), session_factory, frozen_clock, paused=True
     ) as worker:
-        await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+        for monitor in (await monitors.list(limit=10)).items:
+            await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+        dispatch = asyncio.create_task(_dispatch(worker))
+        await asked.wait()
+        stopping = asyncio.create_task(worker.stop())
+        await asyncio.sleep(0)  # a yield, not a delay: lets the stop request run
+        answer.set()
+        await asyncio.gather(stopping, dispatch)
 
-    assert log_records(caplog, "worker.job_error") == []
-    # The refused connection is transient, so a retry was scheduled after 1 s; stopping the
-    # worker closed the notifier, which woke that wait at once instead of sleeping (ADR-13).
-    assert log_records(caplog, "alert.retrying") == [
-        {
-            "alert_event": "incident.opened",
-            "host": "hooks.example.test",
-            "attempt": 1,
-            "delay_seconds": 1.0,
-            "error_class": "ConnectError",
-        }
-    ]
-    assert log_records(caplog, "alert.failed") == [
-        {
-            "alert_event": "incident.opened",
-            "host": "hooks.example.test",
-            "attempts": 1,
-            "error_class": "ConnectError",
-            "abandoned": True,
-        }
-    ]
-    assert (await monitors.get(monitor.id)).status.value == "down"
-    # The worker's notifier records the abandoned delivery before the scope closes.
-    [delivery] = (await AlertDeliveryService(session_factory, frozen_clock, settings).list()).items
-    assert delivery.status is AlertDeliveryStatus.FAILED
-    assert delivery.attempts == 1
-    assert delivery.monitor_name == "checkout"
-    assert delivery.error_summary == (
-        "Retry abandoned at shutdown after 1 attempt(s); last: ConnectError: network error"
-    )
+    status = await AlertDeliveryService(session_factory, frozen_clock, settings).status()
+    assert webhook.call_count == 1  # the current alert was finished, the others were not started
+    assert status.pending == 2
 
 
 async def test_without_a_webhook_url_the_worker_sends_no_alert(
@@ -1112,6 +1168,9 @@ async def test_without_a_webhook_url_the_worker_sends_no_alert(
 
     assert (await monitors.get(monitor.id)).status.value == "down"
     assert {call.request.method for call in router.calls} == {"GET"}
+    # Nothing is queued either: without a webhook the outbox can never grow (ADR-18).
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(AlertOutbox)) == 0
 
 
 async def test_the_embedded_worker_alerts_the_webhook(
@@ -1135,6 +1194,7 @@ async def test_the_embedded_worker_alerts_the_webhook(
     worker = await start_embedded(app_state)
     try:
         await worker.scheduler.get_job(probe_job_id(monitor.id)).func()
+        await _dispatch(worker)
     finally:
         await stop_embedded(app_state)
 

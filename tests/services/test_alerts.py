@@ -1,4 +1,4 @@
-"""Outbound webhook alerts (ARCHITECTURE §8.6): pure builders, the payload and the notifiers.
+"""Outbound webhook alerts (ARCHITECTURE §8.6): pure builders, the payload and the sender.
 
 Every outbound request goes to a respx route (``assert_all_mocked=True``): no real network.
 A hanging webhook waits on an ``asyncio.Event`` instead of sleeping, so no test waits.
@@ -14,13 +14,9 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 import respx
-from pydantic import SecretStr
-from sqlalchemy.exc import OperationalError
 from tests.conftest import FROZEN_START, FrozenClock
 
 from pulseops import __version__
-from pulseops.core.config import Settings
-from pulseops.core.errors import DatabaseUnavailableError
 from pulseops.domain.enums import (
     AlertDeliveryStatus,
     AlertEvent,
@@ -38,14 +34,14 @@ from pulseops.services.alerts import (
     ALERT_TIMEOUT_SECONDS,
     CHAT_TEXT_LIMIT,
     ERROR_SUMMARY_LIMIT,
+    RETRY_AFTER_LIMIT_SECONDS,
     TITLE_LIMIT,
     USER_AGENT,
     Alert,
     AlertMonitor,
     AlertTls,
     DeliveryOutcome,
-    NullNotifier,
-    WebhookNotifier,
+    WebhookSender,
     alert_payload,
     audit_alert,
     chat_text,
@@ -56,7 +52,8 @@ from pulseops.services.alerts import (
     incident_alert,
     is_retryable_error,
     is_retryable_status,
-    open_alert_notifier,
+    open_webhook_sender,
+    parse_retry_after,
     retry_delay,
     sanitize_error_summary,
     tls_alert,
@@ -66,6 +63,7 @@ from pulseops.services.alerts import (
 
 LOGGER = "pulseops.services.alerts"
 WEBHOOK_URL = "https://hooks.example.test/services/T000/B000/secret-path-token"
+DELIVERY_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
 MONITOR = AlertMonitor(
     uuid.UUID("11111111-1111-4111-8111-111111111111"),
     "payments-api",
@@ -357,7 +355,7 @@ def test_tls_payload_carries_the_level_the_expiry_and_the_days_left():
     alert = tls_alert(MONITOR, TlsAlertLevel.CRITICAL, expires_at, FROZEN_START)
     assert alert is not None
 
-    payload = alert_payload(alert)
+    payload = alert_payload(alert, DELIVERY_ID)
 
     assert payload["event"] == "tls.expiry"
     assert payload["severity"] == "critical"
@@ -383,7 +381,7 @@ def test_tls_payload_of_an_undated_expiry_has_null_date_fields():
     alert = tls_alert(MONITOR, TlsAlertLevel.EXPIRED, None, FROZEN_START)
     assert alert is not None
 
-    assert alert_payload(alert)["tls"] == {
+    assert alert_payload(alert, DELIVERY_ID)["tls"] == {
         "alert_level": "expired",
         "expires_at": None,
         "days_left": None,
@@ -394,9 +392,11 @@ def test_tls_payload_of_an_undated_expiry_has_null_date_fields():
 
 
 def test_incident_payload_has_the_documented_shape():
-    payload = alert_payload(opened_alert())
+    payload = alert_payload(opened_alert(), DELIVERY_ID)
 
+    assert payload["id"] == str(DELIVERY_ID)
     assert set(payload) == {
+        "id",
         "source",
         "version",
         "event",
@@ -440,7 +440,7 @@ def test_incident_payload_has_the_documented_shape():
 
 
 def test_payload_content_and_text_render_in_discord_and_slack():
-    payload = alert_payload(opened_alert())
+    payload = alert_payload(opened_alert(), DELIVERY_ID)
 
     assert payload["content"] == (
         "[PulseOps] CRITICAL: payments-api is down: status_mismatch\n"
@@ -455,7 +455,7 @@ def test_slack_text_escapes_its_control_characters():
     alert = incident_alert(Action.OPEN, MONITOR, incident, FROZEN_START)
     assert alert is not None
 
-    payload = alert_payload(alert)
+    payload = alert_payload(alert, DELIVERY_ID)
 
     assert "<b>bad</b> & worse" in str(payload["content"])
     assert "&lt;b&gt;bad&lt;/b&gt; &amp; worse" in str(payload["text"])
@@ -465,7 +465,7 @@ def test_audit_payload_lists_findings_without_their_evidence():
     alert = audit_alert(make_report(), None)
     assert alert is not None
 
-    payload = alert_payload(alert)
+    payload = alert_payload(alert, DELIVERY_ID)
 
     report = payload["audit_report"]
     assert isinstance(report, dict)
@@ -508,7 +508,7 @@ def test_chat_text_is_capped_at_the_discord_limit():
     assert text.endswith("…")
 
 
-# --- WebhookNotifier ---------------------------------------------------------------------------
+# --- WebhookSender ---------------------------------------------------------------------------
 
 
 async def test_deliver_posts_the_payload_as_json(
@@ -519,13 +519,13 @@ async def test_deliver_posts_the_payload_as_json(
 
     async with httpx.AsyncClient() as client:
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            outcome = await WebhookNotifier(client, WEBHOOK_URL).deliver(alert)
+            outcome = await WebhookSender(client, WEBHOOK_URL).deliver(alert)
 
     assert outcome.delivered is True
     assert (outcome.attempts, outcome.http_status, outcome.error_summary) == (1, 204, None)
     request = route.calls.last.request
     assert request.headers["content-type"] == "application/json"
-    assert json.loads(request.content) == alert_payload(alert)
+    assert json.loads(request.content) == alert_payload(alert, outcome.id)
     [sent] = _records(caplog, "alert.sent")
     assert _fields(sent) == {
         "alert_event": "incident.opened",
@@ -562,9 +562,9 @@ async def test_failed_delivery_logs_a_warning_and_returns_a_failed_outcome(
         route.mock(return_value=response)
 
     async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps)
+        sender = WebhookSender(client, WEBHOOK_URL, sleep=sleeps)
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            outcome = await notifier.deliver(opened_alert())
+            outcome = await sender.deliver(opened_alert())
 
     assert outcome.delivered is False
     assert outcome.attempts == attempts
@@ -593,9 +593,9 @@ async def test_delivery_past_the_deadline_is_abandoned(
     router.post(WEBHOOK_URL).mock(side_effect=hang)
 
     async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, timeout=0, sleep=sleeps)
+        sender = WebhookSender(client, WEBHOOK_URL, timeout=0, sleep=sleeps)
         with caplog.at_level(logging.WARNING, logger=LOGGER):
-            outcome = await notifier.deliver(opened_alert())
+            outcome = await sender.deliver(opened_alert())
 
     assert outcome.delivered is False
     assert outcome.error_summary == "TimeoutError: no answer in time"
@@ -604,126 +604,23 @@ async def test_delivery_past_the_deadline_is_abandoned(
     assert _fields(failed)["attempts"] == 3  # a deadline miss is transient: retried
 
 
-async def test_notify_returns_before_the_webhook_answers(router: respx.MockRouter):
-    gate = asyncio.Event()
-
-    async def hang(request: httpx.Request) -> httpx.Response:
-        await gate.wait()
-        return httpx.Response(200)
-
-    route = router.post(WEBHOOK_URL).mock(side_effect=hang)
-
-    async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL)
-        notifier.notify(opened_alert())  # synchronous: it cannot wait for the webhook
-
-        assert notifier.pending == 1
-        gate.set()
-        await notifier.aclose()
-
-    assert notifier.pending == 0
-    assert route.call_count == 1
-
-
-async def test_a_full_backlog_drops_new_alerts(
+async def test_open_webhook_sender_names_pulseops_and_never_follows_redirects(
     router: respx.MockRouter, caplog: pytest.LogCaptureFixture
 ):
-    gate = asyncio.Event()
-
-    async def hang(request: httpx.Request) -> httpx.Response:
-        await gate.wait()
-        return httpx.Response(200)
-
-    router.post(WEBHOOK_URL).mock(side_effect=hang)
-
-    async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, max_pending=2)
-        with caplog.at_level(logging.WARNING, logger=LOGGER):
-            for _ in range(3):
-                notifier.notify(opened_alert())
-
-        assert notifier.pending == 2
-        gate.set()
-        await notifier.aclose()
-
-    [dropped] = _records(caplog, "alert.dropped")
-    assert _fields(dropped) == {"alert_event": "incident.opened", "pending": 2}
-
-
-async def test_aclose_cancels_deliveries_still_running_after_the_grace(
-    router: respx.MockRouter, caplog: pytest.LogCaptureFixture
-):
-    async def hang(request: httpx.Request) -> httpx.Response:
-        await asyncio.Event().wait()  # never answers
-        msg = "the webhook was expected to hang"
-        raise AssertionError(msg)
-
-    router.post(WEBHOOK_URL).mock(side_effect=hang)
-
-    async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL)
-        notifier.notify(opened_alert())
-        await asyncio.sleep(0)  # let the delivery start
-        with caplog.at_level(logging.WARNING, logger=LOGGER):
-            await notifier.aclose(grace_seconds=0)
-
-    assert notifier.pending == 0
-    [cancelled] = _records(caplog, "alert.cancelled")
-    assert _fields(cancelled) == {"cancelled": 1}
-
-
-async def test_aclose_without_pending_deliveries_returns_at_once():
-    async with httpx.AsyncClient() as client:
-        await WebhookNotifier(client, WEBHOOK_URL).aclose()
-
-
-async def test_null_notifier_discards_alerts(router: respx.MockRouter):
-    NullNotifier().notify(opened_alert())
-
-    assert not router.calls
-
-
-# --- open_alert_notifier ---------------------------------------------------------------------
-
-
-async def test_open_alert_notifier_is_a_null_notifier_without_a_url(settings: Settings):
-    async with open_alert_notifier(settings) as notifier:
-        assert isinstance(notifier, NullNotifier)
-
-
-async def test_open_alert_notifier_posts_with_its_user_agent_and_drains_on_exit(
-    router: respx.MockRouter, settings: Settings
-):
-    route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(200))
-    configured = settings.model_copy(update={"alert_webhook_url": SecretStr(WEBHOOK_URL)})
-
-    async with open_alert_notifier(configured) as notifier:
-        assert isinstance(notifier, WebhookNotifier)
-        notifier.notify(opened_alert())
-
-    # Leaving the block waited for the delivery.
-    assert route.call_count == 1
-    assert route.calls.last.request.headers["user-agent"] == USER_AGENT
-
-
-async def test_open_alert_notifier_never_follows_redirects(
-    router: respx.MockRouter, settings: Settings, caplog: pytest.LogCaptureFixture
-):
-    router.post(WEBHOOK_URL).mock(
+    route = router.post(WEBHOOK_URL).mock(
         return_value=httpx.Response(307, headers={"Location": "https://elsewhere.example.test/"})
     )
-    configured = settings.model_copy(update={"alert_webhook_url": SecretStr(WEBHOOK_URL)})
 
-    async with open_alert_notifier(configured) as notifier:
-        assert isinstance(notifier, WebhookNotifier)
+    async with open_webhook_sender(WEBHOOK_URL) as sender:
         with caplog.at_level(logging.WARNING, logger=LOGGER):
-            assert (await notifier.deliver(opened_alert())).delivered is False
+            assert (await sender.deliver(opened_alert())).delivered is False
 
     [failed] = _records(caplog, "alert.failed")
     assert _fields(failed)["status_code"] == 307
+    assert route.calls.last.request.headers["user-agent"] == USER_AGENT
 
 
-# --- #50: retries, delivery outcomes, secret scrubbing, shutdown -----------------------------
+# --- #50: retries, delivery outcomes, secret scrubbing ---------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -781,9 +678,9 @@ async def test_a_transient_failure_is_retried_until_the_webhook_accepts(
     )
 
     async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps)
+        sender = WebhookSender(client, WEBHOOK_URL, sleep=sleeps)
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            outcome = await notifier.deliver(opened_alert())
+            outcome = await sender.deliver(opened_alert())
 
     assert outcome.delivered is True
     assert (outcome.attempts, outcome.http_status, outcome.error_summary) == (3, 204, None)
@@ -816,7 +713,7 @@ async def test_429_is_retried_at_most_three_times_in_total(
     route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(429))
 
     async with httpx.AsyncClient() as client:
-        outcome = await WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps).deliver(opened_alert())
+        outcome = await WebhookSender(client, WEBHOOK_URL, sleep=sleeps).deliver(opened_alert())
 
     assert route.call_count == 3
     assert sleeps.delays == [1.0, 2.0]
@@ -840,7 +737,7 @@ async def test_other_non_2xx_answers_fail_at_once_without_a_retry(
     route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(status_code))
 
     async with httpx.AsyncClient() as client:
-        outcome = await WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps).deliver(opened_alert())
+        outcome = await WebhookSender(client, WEBHOOK_URL, sleep=sleeps).deliver(opened_alert())
 
     assert route.call_count == 1
     assert sleeps.delays == []
@@ -858,8 +755,8 @@ async def test_the_outcome_describes_the_alert_and_its_timing(
     clock = FrozenClock()
 
     async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps, clock=clock)
-        outcome = await notifier.deliver(opened_alert())
+        sender = WebhookSender(client, WEBHOOK_URL, sleep=sleeps, clock=clock)
+        outcome = await sender.deliver(opened_alert())
 
     assert isinstance(outcome, DeliveryOutcome)
     assert outcome.event_type is AlertEvent.INCIDENT_OPENED
@@ -874,7 +771,7 @@ async def test_a_long_title_is_cut_to_the_stored_length(router: respx.MockRouter
     alert = Alert(AlertEvent.TEST, "x" * 400, Severity.INFO, "summary", FROZEN_START)
 
     async with httpx.AsyncClient() as client:
-        outcome = await WebhookNotifier(client, WEBHOOK_URL).deliver(alert)
+        outcome = await WebhookSender(client, WEBHOOK_URL).deliver(alert)
 
     assert len(outcome.title) == TITLE_LIMIT
     assert outcome.title.endswith("…")
@@ -888,15 +785,13 @@ async def test_error_summaries_and_logs_never_contain_the_webhook_url(
     router: respx.MockRouter, caplog: pytest.LogCaptureFixture, sleeps: FakeSleep
 ):
     router.post(WEBHOOK_URL).mock(side_effect=httpx.ConnectError(SECRET_MESSAGE))
-    recorder = RecordingRecorder()
 
     async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps, recorder=recorder)
+        sender = WebhookSender(client, WEBHOOK_URL, sleep=sleeps)
         with caplog.at_level(logging.DEBUG, logger=LOGGER):
-            outcome = await notifier.deliver(opened_alert())
+            outcome = await sender.deliver(opened_alert())
 
     assert outcome.error_summary == "ConnectError: network error"
-    assert recorder.outcomes == [outcome]
     for text in (caplog.text, repr(outcome)):
         assert "secret-path-token" not in text
         assert "/services/T000" not in text
@@ -946,108 +841,9 @@ def test_describe_status_names_the_standard_phrase_only():
     assert describe_status(299) == "HTTP 299"  # not a standard status: no phrase
 
 
-class RecordingRecorder:
-    """A ``DeliveryRecorder`` that keeps every outcome in memory."""
-
-    def __init__(self, error: Exception | None = None) -> None:
-        self.outcomes: list[DeliveryOutcome] = []
-        self._error = error
-
-    async def record(self, outcome: DeliveryOutcome) -> None:
-        if self._error is not None:
-            raise self._error
-        self.outcomes.append(outcome)
-
-
-@pytest.mark.parametrize(
-    "error",
-    [DatabaseUnavailableError("Database unavailable: locked"), OperationalError("x", {}, None)],
-)
-async def test_a_recorder_failure_is_logged_and_never_raised(
-    router: respx.MockRouter, caplog: pytest.LogCaptureFixture, error: Exception
-):
-    router.post(WEBHOOK_URL).mock(return_value=httpx.Response(204))
-
-    async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, recorder=RecordingRecorder(error))
-        with caplog.at_level(logging.WARNING, logger=LOGGER):
-            outcome = await notifier.deliver(opened_alert())
-
-    assert outcome.delivered is True
-    [record_failed] = _records(caplog, "alert.record_failed")
-    assert _fields(record_failed) == {
-        "alert_event": "incident.opened",
-        "delivery_id": str(outcome.id),
-        "error_class": type(error).__name__,
-    }
-
-
-async def test_closing_wakes_a_pending_backoff_at_once_and_records_the_failure(
-    router: respx.MockRouter, caplog: pytest.LogCaptureFixture
-):
-    started = asyncio.Event()
-
-    async def never_wakes(seconds: float) -> None:
-        started.set()
-        await asyncio.Event().wait()  # a backoff that would never end on its own
-
-    route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(503))
-    recorder = RecordingRecorder()
-
-    async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=never_wakes, recorder=recorder)
-        notifier.notify(opened_alert())
-        await started.wait()  # the delivery is now sleeping before its second attempt
-        with caplog.at_level(logging.WARNING, logger=LOGGER):
-            await notifier.aclose(grace_seconds=60)
-
-    assert notifier.pending == 0
-    assert route.call_count == 1
-    [outcome] = recorder.outcomes
-    assert outcome.status is AlertDeliveryStatus.FAILED
-    assert outcome.attempts == 1
-    assert outcome.error_summary == (
-        "Retry abandoned at shutdown after 1 attempt(s); last: HTTP 503 Service Unavailable"
-    )
-    [failed] = _records(caplog, "alert.failed")
-    assert _fields(failed)["abandoned"] is True
-    assert not _records(caplog, "alert.cancelled")  # woken, not cancelled
-
-
-async def test_no_retry_starts_once_the_notifier_is_closing(
-    router: respx.MockRouter, sleeps: FakeSleep
-):
-    route = router.post(WEBHOOK_URL).mock(return_value=httpx.Response(500))
-
-    async with httpx.AsyncClient() as client:
-        notifier = WebhookNotifier(client, WEBHOOK_URL, sleep=sleeps)
-        await notifier.aclose()
-        outcome = await notifier.deliver(opened_alert())
-
-    assert route.call_count == 1
-    assert sleeps.delays == []
-    assert outcome.attempts == 1
-    assert outcome.error_summary is not None
-    assert outcome.error_summary.startswith("Retry abandoned at shutdown")
-
-
-async def test_open_alert_notifier_hands_deliveries_to_its_recorder(
-    router: respx.MockRouter, settings: Settings
-):
-    router.post(WEBHOOK_URL).mock(return_value=httpx.Response(204))
-    configured = settings.model_copy(update={"alert_webhook_url": SecretStr(WEBHOOK_URL)})
-    recorder = RecordingRecorder()
-
-    async with open_alert_notifier(configured, recorder=recorder) as notifier:
-        notifier.notify(opened_alert())
-
-    [outcome] = recorder.outcomes
-    assert outcome.delivered is True
-
-
 def test_the_test_alert_is_harmless_info_without_a_monitor():
     alert = webhook_test_alert(FROZEN_START)
-    payload = alert_payload(alert)
+    payload = alert_payload(alert, DELIVERY_ID)
 
     assert payload["event"] == "alert.test"
     assert payload["severity"] == "info"
@@ -1059,3 +855,56 @@ def test_the_test_alert_is_harmless_info_without_a_monitor():
     assert payload["allowed_mentions"] == {"parse": []}
     assert str(payload["content"]).startswith("[PulseOps] INFO: PulseOps test alert")
     assert payload["text"] == payload["content"]
+
+
+# --- Retry-After (ADR-18) ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [
+        ("120", 120.0),
+        ("99999", RETRY_AFTER_LIMIT_SECONDS),
+        ("Thu, 01 Jan 2026 12:02:00 GMT", 120.0),
+        ("Thu, 01 Jan 2026 12:02:00 -0000", 120.0),  # no zone given: read as UTC
+        ("Fri, 02 Jan 2026 12:00:00 GMT", RETRY_AFTER_LIMIT_SECONDS),
+        ("Thu, 01 Jan 2026 11:59:00 GMT", None),  # already past
+        ("0", None),
+        ("-5", None),
+        ("nan", None),
+        ("inf", None),
+        ("soon", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_retry_after_reads_seconds_and_dates_and_stops_at_an_hour(
+    value: str | None, seconds: float | None
+):
+    assert parse_retry_after(value, FROZEN_START) == seconds
+
+
+@pytest.mark.parametrize(
+    ("status_code", "retry_after", "rate_limited"),
+    [(429, 30.0, True), (503, 30.0, True), (500, None, False), (404, None, False)],
+)
+async def test_retry_after_counts_only_on_429_and_503(
+    router: respx.MockRouter, status_code: int, retry_after: float | None, rate_limited: bool
+):
+    router.post(WEBHOOK_URL).mock(
+        return_value=httpx.Response(status_code, headers={"Retry-After": "30"})
+    )
+
+    async with open_webhook_sender(WEBHOOK_URL, clock=FrozenClock()) as sender:
+        attempt = await sender.attempt({})
+
+    assert (attempt.retry_after, attempt.rate_limited) == (retry_after, rate_limited)
+
+
+async def test_a_429_without_retry_after_still_counts_as_rate_limited(router: respx.MockRouter):
+    router.post(WEBHOOK_URL).mock(return_value=httpx.Response(429))
+
+    async with open_webhook_sender(WEBHOOK_URL) as sender:
+        attempt = await sender.attempt({})
+
+    assert (attempt.retry_after, attempt.rate_limited) == (None, True)

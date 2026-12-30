@@ -50,7 +50,7 @@ PulseOps is a single self-hosted process group that probes endpoints, stores eve
 | **Live log watcher** | `pulseops audit watch` or `PULSEOPS_WATCH_PATHS` in the worker tails log files by polling (no extra dependency; works on Linux, Windows and Docker bind mounts), survives rotation and truncation, never splits a line, and audits each batch of new lines into a normal report. The worker saves its position after every batch, so a restart picks up the lines written while it was down. |
 | **Web dashboard** | `GET /dashboard`: a self-contained operator console (no extra dependency, no build step) with monitor, incident, alert and audit panels, one-click probe, pause/resume, edit, delete, each monitor's recent checks, acknowledge and log upload, and a 10 s auto-refresh. The page is open, but it reads and acts only through `/api/v1` with your bearer token, which it can remember on your device if you ask it to. |
 | **TLS certificate expiry** | Every scheduled probe of an `https` monitor also reads the server certificate's expiry over a verified, SNI-enabled handshake (standard library only). The API, `monitor show` and the dashboard show the date; the webhook hears about it at 14 days, 7 days and expiry, once per step. A failed check is logged and never affects the probe. |
-| **Webhook alerts** | Set `PULSEOPS_ALERT_WEBHOOK_URL` and the worker POSTs a JSON alert when an incident opens, reopens or resolves, when a monitor's TLS certificate nears or passes expiry, and when a live-watched log batch has warning or critical findings. The payload renders as-is in Discord and Slack. Delivery runs in the background with up to 3 attempts for transient failures, and every delivery is kept in a history you can read and test from the API, the CLI and the dashboard. A slow or failing webhook never delays or rolls back a probe. |
+| **Webhook alerts** | Set `PULSEOPS_ALERT_WEBHOOK_URL` and the worker POSTs a JSON alert when an incident opens, reopens or resolves, when a monitor's TLS certificate nears or passes expiry, and when a live-watched log batch has warning or critical findings. The payload renders as-is in Discord and Slack. Alerts are saved with the incident they announce and retried for about 3.5 hours, so a restart or a webhook outage does not lose them. Every delivery is kept in a history you can read from the API, the CLI and the dashboard, and a slow or failing webhook never delays a probe. |
 | **Three entry points** | Typer CLI, FastAPI REST API (bearer auth, RFC 9457 `problem+json` errors), singleton APScheduler worker. All three call the same service layer in-process. |
 | **Portable persistence** | SQLAlchemy 2.x async over `aiosqlite` or `asyncpg`. Alembic migrations ship inside the package. |
 
@@ -186,6 +186,7 @@ curl -s -H "$AUTH" "$API/audit-reports?min_severity=warning"
 # Alert webhook: send a test alert, then read the delivery history (newest first)
 curl -s -H "$AUTH" -X POST "$API/alerts/test"
 curl -s -H "$AUTH" "$API/alerts/deliveries?status=failed&limit=25"
+curl -s -H "$AUTH" "$API/alerts/status"   # can alerts go out, and how many are waiting
 ```
 
 ### Web dashboard
@@ -198,7 +199,7 @@ curl -s -H "$AUTH" "$API/alerts/deliveries?status=failed&limit=25"
 - **Stale data is never shown as healthy.** When the worker stops reporting for 60 s, or a monitor's check is overdue, its `UP` turns into an amber `STALE`, it leaves the **Up** count (the caption says how many), and the update line says that checks have stopped. **Last check** marks each overdue monitor.
 - **Monitors.** Status, URL, a 30-check heartbeat bar (hover a tick for its time, HTTP status and latency), uptime %, p50/p95/p99 latency over the chosen window, **TLS** days left (`64d`; amber from 14 days, crimson from 7 days and `exp` once expired; `—` for HTTP or not yet known) and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (headed by the exact TLS certificate expiry in UTC, then a response-time chart of the last 30 checks with p50/p95/p99, then the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Edit** (the monitor modal pre-filled with its name, URL, method, interval, timeout, expected codes, keyword and **Verify TLS**; **Save changes** sends only what you changed, keeps its checks, incidents and alert deliveries, and shows validation or name conflicts in the modal), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **Add monitor** (the same modal with Healthz, Web Page and REST API presets).
 - **Incidents.** Open first, then the most recent, with status badges, a derived severity (critical while open and unacknowledged) and **Acknowledge**.
-- **Alerts.** The 25 latest webhook deliveries (time, event, monitor, status, attempts, HTTP status and the title or error), and a **Test alert** button that sends a harmless `alert.test` and reports the result in a toast, including how to set `PULSEOPS_ALERT_WEBHOOK_URL` when none is configured.
+- **Alerts.** Whether alerts can go out right now (worker not running, no webhook on the worker, or alerts waiting, with the age of the oldest and the last error), the 25 latest webhook deliveries (time, event, monitor, status, attempts, HTTP status and the title or error), and a **Test alert** button that sends a harmless `alert.test` from the API and reports the result in a toast, including how to set `PULSEOPS_ALERT_WEBHOOK_URL` when none is configured.
 - **Live audit reports.** Uploads and `PULSEOPS_WATCH_PATHS` batches alike, severity filter pills, findings AUD001–AUD007 with colour-coded rule badges grouped by severity on demand, and a drag-and-drop upload zone for a one-off log check.
 - **Auto-refresh** every 10 s (**Auto 10s**), toggled per tab. Notices appear as toasts in the bottom-right corner.
 
@@ -241,13 +242,23 @@ uv run pulseops worker
 | `audit.findings` | `warning` / `critical` | a live-watched log batch (`PULSEOPS_WATCH_PATHS` or `pulseops audit watch`) has findings that severe |
 | `tls.expiry` | `warning` / `critical` | an `https` monitor's certificate gets worse: 14 days or less (`warning`), 7 days or less (`critical`), expired (`critical`). Once per step; a renewal resets it silently |
 
-Each alert carries `event`, `title`, `severity`, `summary`, `timestamp`, the `monitor` (id, name, URL) and the `incident`, `audit_report` or `tls` state (`alert_level`, `expires_at`, `days_left`) it concerns, plus `content` and `text` fields that Discord and Slack display directly.
+Each alert carries an `id` (the same on every attempt), `event`, `title`, `severity`, `summary`, `timestamp`, the `monitor` (id, name, URL) and the `incident`, `audit_report` or `tls` state (`alert_level`, `expires_at`, `days_left`) it concerns, plus `content` and `text` fields that Discord and Slack display directly.
 
-Delivery runs in the background, after the probe or audit has been saved, so it never delays or rolls back probes, incidents or audits. Each attempt has a 5 s deadline and redirects are not followed. A network error, a timeout, HTTP `429` or a `5xx` answer is retried twice, after 1 s and then 2 s; any other answer fails at once. Stopping the worker cuts a pending retry short instead of waiting for it.
+An alert is saved in the database together with the incident or audit it announces, and the worker sends it within about 5 s, so a webhook never delays a probe and a restart loses nothing. Each attempt has a 5 s deadline and redirects are not followed. A network error, a timeout, HTTP `429` or a `5xx` answer is retried up to 10 times over about 3.5 hours, waiting at least as long as a `Retry-After` header asks (up to 1 hour); any other answer fails at once. One monitor's alerts always arrive in order. After a crash an alert can arrive twice, with the same `id`.
+
+Alerts raised while no webhook is configured are not saved, so setting one later does not send old news. If you remove the URL while alerts are waiting, they are kept and go out once you set one again. **Give the API, the worker and `audit watch` the same URL**: the worker sends the real alerts, the API only the test alert. `GET /api/v1/alerts/status` and the dashboard show whether each has a webhook, but not whether the URLs differ.
+
+**A dead worker cannot tell you that it is dead.** Have an independent monitor poll `/readyz` and check that the JSON field `worker` equals `"ok"`:
+
+```bash
+curl -fsS "http://127.0.0.1:8000/readyz" | jq -e '.worker == "ok"'
+```
+
+Where only text can be matched, look for `"worker":"ok"` in the body (it has no spaces). A second PulseOps on another host can do that with a keyword monitor.
 
 Every delivery that ends, delivered or failed, is recorded (#50) with its attempts, the final HTTP status and a short error summary such as `HTTP 503 Service Unavailable`. Read the history with `pulseops alert deliveries [--status failed] [--json]`, `GET /api/v1/alerts/deliveries` or the dashboard's **Alerts** panel. It is pruned, like the probe history, after `PULSEOPS_RETENTION_DAYS`. To check the webhook end to end, send a harmless `alert.test` with `pulseops alert test`, `POST /api/v1/alerts/test` or the dashboard's **Test alert** button. Without a webhook configured, these return a `409 webhook_not_configured` (CLI exit 4).
 
-The URL is treated as a secret: it is never logged or stored, and error summaries are built without it. After upgrading, run `pulseops db upgrade` (#50 adds the `alert_deliveries` table). Full contract: [ARCHITECTURE §8.6](ARCHITECTURE.md#86-outbound-alerts-servicesalertspy-servicesalert_deliveriespy-v02-v03).
+The URL is treated as a secret: it is never logged or stored, and error summaries are built without it. After upgrading, run `pulseops db upgrade` (it adds the `alert_deliveries` and `alert_outbox` tables). Full contract: [ARCHITECTURE §8.6](ARCHITECTURE.md#86-outbound-alerts-servicesalertspy-servicesalert_outboxpy-servicesalert_deliveriespy).
 
 ### TLS certificate expiry
 
@@ -262,7 +273,7 @@ uv run pulseops monitor show payments-api --json | jq '{tls_expires_at, tls_aler
 
 ## Docker Compose
 
-One image runs every role. Startup order: `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then serves; healthy when `/readyz` returns 200) → `worker`. `/readyz` stays 200 when the worker is missing or dead, so to be told about that, watch its `worker` field (`ok`, `stale` or `never`), not its status code.
+One image runs every role. Startup order: `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then serves; healthy when `/readyz` returns 200) → `worker`. `/readyz` stays 200 when the worker is missing or dead, so to be told about that, watch its `worker` field (`ok`, `stale` or `never`), not its status code ([how](#webhook-alerts)).
 
 ```bash
 # 1. Secrets (.env is git-ignored; Compose refuses to start without both)
@@ -316,7 +327,7 @@ Environment variables prefixed `PULSEOPS_` (a `.env` file is also read). Full ta
 | `PULSEOPS_WATCH_PATHS` | *empty* | Comma-separated `path:format[:monitor_name]` files the worker tails and audits |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | `5` | Poll interval of the worker's log-watch jobs (1–3600) |
 | `PULSEOPS_PUBLIC_STATUS_ENABLED` | `true` | Serve the anonymous `/status` page and `/api/v1/public/status`; `false` answers `404` |
-| `PULSEOPS_ALERT_WEBHOOK_URL` | *empty* | `http(s)` webhook for incident, TLS, live-audit and test alerts (Discord and Slack ready). Empty: no alerts. |
+| `PULSEOPS_ALERT_WEBHOOK_URL` | *empty* | `http(s)` webhook for incident, TLS, live-audit and test alerts (Discord and Slack ready). Empty: no alerts. Set the same URL for the API and the worker. |
 
 ## Engineering standards
 
@@ -345,7 +356,7 @@ pulseops/
 │   ├── core/              settings, error hierarchy, clock, logging
 │   ├── domain/            pure: enums, incident_policy state machine, tls_policy, public_status, stats
 │   ├── db/                models, async engine, SQLite pragmas, Alembic migrations
-│   ├── repositories/      monitors, probe_runs, incidents, audit_reports, alert_deliveries, log_watch_offsets
+│   ├── repositories/      monitors, probe_runs, incidents, audit_reports, alert_deliveries, alert_outbox, log_watch_offsets
 │   ├── schemas/           Pydantic v2 I/O models shared by API and CLI --json
 │   ├── services/          monitors, probing, incidents, uptime, overview, audits, log_watch (+ offsets), retention, alerts, public_status
 │   ├── probes/            HttpProber, TlsInspector, ProbeSpec / ProbeResult

@@ -1,11 +1,11 @@
-"""Alert delivery history response model (ARCHITECTURE §8.6, §10 rows 20-21)."""
+"""Alert delivery history and alerting status response models (ARCHITECTURE §8.6, §10)."""
 
 import uuid
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
-from pulseops.domain.enums import AlertDeliveryStatus, AlertEvent, Severity
+from pulseops.domain.enums import AlertDeliveryStatus, AlertEvent, Severity, WorkerState
 
 
 class AlertDeliveryRead(BaseModel):
@@ -25,3 +25,19 @@ class AlertDeliveryRead(BaseModel):
     error_summary: str | None
     created_at: datetime
     completed_at: datetime
+
+
+class AlertingStatusRead(BaseModel):
+    """Whether real alerts can go out, and what is waiting (row 25).
+
+    ``worker_webhook_configured`` is what the worker last reported, so it is current only while
+    ``worker`` is ``ok``; ``null`` means that it never said. ``api_webhook_configured`` is about the
+    API's own setting, which only the test alert uses.
+    """
+
+    worker: WorkerState
+    worker_webhook_configured: bool | None
+    api_webhook_configured: bool
+    pending: int
+    oldest_pending_at: datetime | None
+    last_error: str | None

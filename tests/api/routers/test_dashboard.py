@@ -460,6 +460,7 @@ def test_every_route_the_dashboard_calls_is_in_the_openapi_contract(
         ("GET", "/api/v1/audit-reports/{report_id}"),
         ("POST", "/api/v1/audit-reports"),
         ("GET", "/api/v1/alerts/deliveries"),
+        ("GET", "/api/v1/alerts/status"),
         ("POST", "/api/v1/alerts/test"),
     }
 
@@ -828,7 +829,7 @@ def test_empty_tables_show_one_full_width_line_without_a_placeholder_box(page: P
     assert "white-space: nowrap" in empty
     assert "display: grid" not in empty
     assert '$("incidents-empty").textContent = "No incidents recorded";' in page.script
-    assert '$("alerts-empty").textContent = "No alert deliveries recorded";' in page.script
+    assert '"No recent deliveries" : "Webhook configured · no recent deliveries"' in page.script
     for table in ("monitors", "incidents", "alerts", "audits"):
         rendered = dashboard.render_dashboard("n")
         assert rendered.index(f'id="{table}-table"') < rendered.index(f'id="{table}-empty"')
@@ -953,11 +954,51 @@ def test_the_delivery_log_loads_the_newest_twenty_five_with_the_other_lists(page
     assert "const ALERT_LIMIT = 25;" in script
     assert 'api("GET", "api/v1/alerts/deliveries", { query: { limit: ALERT_LIMIT } })' in script
     # Rows are built with el()/textContent only: titles and errors are untrusted text.
-    render = script.split("function renderAlerts(page) {", 1)[1].split("\n  }\n", 1)[0]
+    render = script.split("function renderAlerts(page, alerting) {", 1)[1].split("\n  }\n", 1)[0]
     assert "text: delivery.title" in render
     assert "text: delivery.error_summary" in render
     assert "innerHTML" not in render
     assert 'const DELIVERY_TONES = { delivered: "good", failed: "critical" };' in script
+
+
+def test_the_alerts_panel_judges_the_worker_before_its_webhook_and_the_queue(page: PageInspector):
+    """ADR-18: the worker sends real alerts, so the API's own setting never decides alone."""
+    line = page.script.split("function alertingLine(alerting) {", 1)[1].split("\n  }\n", 1)[0]
+    states = [
+        'if (alerting.worker !== "ok")',
+        "Alerts are not being sent",
+        "if (alerting.worker_webhook_configured === null)",
+        "Webhook state unknown · update and restart the worker",
+        "if (!alerting.worker_webhook_configured)",
+        "only the API has one: Test alert works, but real alerts are not sent",
+        "No webhook configured on the worker",
+        "if (waiting)",
+        "if (!alerting.api_webhook_configured)",
+        "return null;",
+    ]
+
+    positions = [line.index(state) for state in states]
+
+    assert positions == sorted(positions)
+    # Waiting alerts show in every state, with their age.
+    assert line.count("${more}") == 3
+    assert "waiting · oldest ${ago(alerting.oldest_pending_at)}" in line
+    render = page.script.split("function renderAlerts(page, alerting) {", 1)[1]
+    assert '$("alerts-status").textContent = status ? status.text : "";' in render
+    [node] = [attrs for _, attrs in page.tags if attrs.get("id") == "alerts-status"]
+    assert node["class"] == "coverage"
+    assert "hidden" in node
+
+
+def test_the_alerts_panel_is_only_green_while_alerts_can_go_out(page: PageInspector):
+    render = page.script.split("function renderAlerts(page, alerting) {", 1)[1]
+    render = render.split("\n  }\n", 1)[0]
+
+    assert (
+        'const ready = alerting.worker === "ok" && alerting.worker_webhook_configured === true;'
+        in render
+    )
+    assert 'let health = latest && ready ? "good" : "";' in render
 
 
 def test_the_test_alert_button_is_a_monochrome_primary_that_is_busy_while_sending(
@@ -985,7 +1026,7 @@ def test_the_test_alert_reports_every_outcome_as_a_toast(page: PageInspector):
     assert '"ok", { key: "test-alert" }' in send
     assert '"error", { key: "test-alert" }' in send
     assert 'error.code === "webhook_not_configured"' in send
-    assert "set PULSEOPS_ALERT_WEBHOOK_URL and restart PulseOps to enable alerts." in send
+    assert "set PULSEOPS_ALERT_WEBHOOK_URL and restart PulseOps to send test alerts." in send
     assert "error.status === 401" in send
     # The button is released on every path, and a sent alert refreshes the log.
     assert "} finally {\n      setTestAlertBusy(false);" in send
