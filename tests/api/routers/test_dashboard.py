@@ -81,6 +81,12 @@ REQUIRED_IDS: Final = (
     "monitor-dialog-note",
     "monitor-presets",
     "monitor-submit-button",
+    # Connection menu, row menu, confirmation dialog and the incident list's coverage line.
+    "connection-toggle",
+    "connection-menu",
+    "row-menu",
+    "confirm-dialog",
+    "incidents-coverage",
 )
 
 
@@ -329,12 +335,16 @@ def test_the_remember_checkbox_is_labelled_and_outside_the_form_data(page: PageI
 
 def test_delete_asks_for_confirmation_before_calling_the_api(page: PageInspector):
     script = page.script
-    body = script.split("function deleteMonitor(monitor) {", 1)[1].split("\n  }\n", 1)[0]
+    body = function_body(script, "async function deleteMonitor(monitor) {")
 
-    confirm_at = body.index("window.confirm(")
-    assert body.index('api("DELETE", "api/v1/monitors/{monitor_id}"') > confirm_at
-    assert "if (!window.confirm(question)) return" in body
-    assert 'actionButton("Delete", () => deleteMonitor(monitor), "danger")' in script
+    # The page's own dialog, never the browser's: it names the monitor and what is lost.
+    assert "window.confirm" not in script
+    asked = body.index("const confirmed = await askConfirmation({")
+    refused = body.index("if (!confirmed) return undefined;")
+    assert asked < refused < body.index('api("DELETE", "api/v1/monitors/{monitor_id}"')
+    assert "title: `Delete ${monitor.name}?`" in body
+    assert "Its check history and incidents are deleted too. This cannot be undone." in body
+    assert 'accept: "Delete monitor"' in body
 
 
 def test_heartbeat_and_checks_share_the_thirty_latest_probe_runs(page: PageInspector):
@@ -466,6 +476,10 @@ def test_the_monitor_form_fields_are_monitor_create_fields(page: PageInspector):
         "expected_status_codes",
         "keyword",
         "verify_tls",
+        "follow_redirects",
+        "failure_threshold",
+        "recovery_threshold",
+        "reopen_cooldown_seconds",
     }
 
 
@@ -500,7 +514,8 @@ def test_the_window_switcher_offers_every_uptime_window_and_defaults_to_24h(page
     assert "query: { window: state.window }" in script
     # The choice is kept per tab, never in localStorage.
     assert "sessionStorage.setItem(WINDOW_KEY, windowName);" in script
-    assert '$("uptime-heading").textContent = `Uptime ${state.window}`;' in script
+    # The heading names the window of the figures shown, not one that is still loading.
+    assert '$("uptime-heading").textContent = `Uptime ${shown}`;' in script
 
 
 def test_the_monitors_table_shows_p50_p95_and_p99(page: PageInspector):
@@ -508,7 +523,7 @@ def test_the_monitors_table_shows_p50_p95_and_p99(page: PageInspector):
 
     assert {"p50-heading", "p95-heading", "p99-heading"} <= headings
     for percentile in ("p50", "p95", "p99"):
-        assert f"millis(latency && latency.{percentile})" in page.script
+        assert f'latencyCell("{percentile}", latency && latency.{percentile})' in page.script
     # Ten columns since #48 added TLS between p99 and Last check.
     assert "const MONITOR_COLUMNS = 10;" in page.script
 
@@ -518,9 +533,10 @@ def test_the_token_bar_collapses_to_a_connected_pill_once_a_token_is_saved(page:
     rendered = dashboard.render_dashboard("n")
     [disconnect] = [attrs for _, attrs in page.tags if attrs.get("id") == "disconnect-button"]
 
+    # An API that needs no token has nothing to connect with either.
     assert (
-        '$("token-form").dataset.collapsed = '
-        'String(hasToken && state.connection !== "unauthorized");'
+        'form.dataset.collapsed = String(state.connection === "open" || '
+        '(hasToken && state.connection !== "unauthorized"));'
     ) in script
     assert '$("disconnect-button").hidden = !hasToken;' in script
     assert 'form.token[data-collapsed="true"] .token-entry { display: none; }' in rendered
@@ -735,7 +751,7 @@ def test_section_headers_read_as_technical_breadcrumbs(page: PageInspector):
     assert "var(--mono)" in heading
     assert "text-transform: uppercase" in css.split(".meta {", 1)[1].split("}", 1)[0]
     assert '$("monitors-count").textContent = `${monitors.length} total`;' in script
-    assert '$("monitors-window").textContent = state.window;' in script
+    assert "`${shown} · loading ${state.window}…`" in script
     assert '$("incidents-count").textContent = `${openTotal} open`;' in script
 
 
@@ -827,7 +843,7 @@ def test_the_tls_column_sits_between_p99_and_last_check():
         "Actions",
     ]
     assert len(headings) == 10  # MONITOR_COLUMNS
-    assert '<th class="num" id="tls-heading"' in head
+    assert '<th scope="col" class="num" id="tls-heading"' in head
 
 
 def test_the_tls_cell_reads_only_monitor_read_fields(page: PageInspector):
@@ -862,7 +878,8 @@ def test_the_tls_cell_uses_the_worker_thresholds_and_compact_labels(page: PageIn
     # HTTP targets and unknown certificates show an em dash.
     assert "if (!isHttps(monitor)) return null;" in status
     cell = script.split("function tlsCell(monitor) {", 1)[1].split("\n  }\n", 1)[0]
-    assert 'text: "—"' in cell
+    assert "text: EMPTY" in cell
+    assert 'const EMPTY = "—";' in script
     assert 'el("span", { class: "tls-days", "data-tone": tls.tone, text: tls.text })' in cell
 
 
@@ -980,10 +997,12 @@ def test_kpi_captions_are_short_enough_to_never_clip_mid_word():
     # No caption claims anything before data is loaded: the script writes them all.
     assert set(captions.values()) == {""}
     script = inspect(rendered).script
-    assert 'setCard("card-down", counts.down, "open incident",' in script
-    assert 'setCard("card-paused", counts.paused, "not scheduled",' in script
+    # Down counts monitors, matching its number; only the Incidents card talks of incidents.
+    down = re.findall(r'"([^"]+)"', function_body(script, "function downCaption(down, current) {"))
+    assert down == ["monitor failing", "monitors failing", "none failing", "none known"]
+    assert 'counts.paused ? "not scheduled" : "none paused"' in script
     up = re.findall(r'"([^"]+)"', function_body(script, "function upCaption(up) {"))
-    written = {"open incident", "not scheduled", "99 checks failed", *up}
+    written = {*down, "not scheduled", "none paused", "99 checks failed", "99 acked in list", *up}
     assert {"last check ok", "last check n/a", "none up"} <= written
     assert all(len(caption) <= KPI_CAPTION_MAX for caption in written), written
     # The long explanations moved into the card tooltips.
@@ -1002,7 +1021,7 @@ def test_the_last_audit_caption_is_a_relative_age_with_the_source_in_its_tooltip
         '$("card-audit").querySelector(\'[data-field="sub"]\').title = '
         "`${latest.source_name} · ${formatTime(latest.created_at)}`;"
     ) in script
-    assert 'setCard("card-audit", "\u2013", "no reports yet", "neutral");' in script  # en dash
+    assert 'setCard("card-audit", EMPTY, "no reports yet", "neutral");' in script
 
 
 # --- #52: favicon, header and typography polish, responsive layout ----------------------------
@@ -1021,7 +1040,7 @@ def test_the_header_wordmark_is_larger_and_bold_without_a_version_subtitle(page:
     css = stylesheet()
     rendered = dashboard.render_dashboard("n")
 
-    assert '<h1 class="brand">PulseOps</h1>' in rendered
+    assert '<h1 class="brand" translate="no">PulseOps</h1>' in rendered
     assert "<small>" not in rendered
     assert ".brand small" not in css
     assert "__PULSEOPS_VERSION__" not in dashboard.TEMPLATE
@@ -1045,14 +1064,14 @@ def test_the_header_links_the_status_page_in_a_new_tab(page: PageInspector):
 @pytest.mark.parametrize(
     ("selector", "weight"),
     [
-        ("section.panel h2 {", "font: 700 12px/1 var(--mono);"),
-        (".card .label {", "font: 600 10.5px/1 var(--mono);"),
-        (".card .value {", "font: 600 26px/1 var(--mono);"),
-        ("\nth {", "font: 600 10.5px/1 var(--mono);"),
-        (".segmented button {", "font: 600 11.5px/1 var(--mono);"),
-        (".toolbar-label {", "font: 600 10.5px/1 var(--mono);"),
+        ("section.panel h2 {", "font: 700 var(--fs-data)/1 var(--mono);"),
+        (".card .label {", "font: 600 var(--fs-label)/1 var(--mono);"),
+        (".card .value {", "font: 600 var(--fs-value)/1 var(--mono);"),
+        ("\nth {", "font: 600 var(--fs-label)/1 var(--mono);"),
+        (".segmented button {", "font: 600 var(--fs-data)/1 var(--mono);"),
+        (".toolbar-label {", "font: 600 var(--fs-label)/1 var(--mono);"),
         (".filters button {", "font-weight: 600;"),
-        (".m-name {", "font-size: 13.5px; font-weight: 600;"),
+        (".m-name {", "font-size: var(--fs-body); font-weight: 600;"),
     ],
 )
 def test_headings_labels_and_controls_get_stronger_weights(selector: str, weight: str):
@@ -1124,11 +1143,13 @@ def test_each_monitor_row_has_an_edit_action_between_pause_and_checks(page: Page
         actions.index('actionButton(monitor.enabled ? "Pause" : "Resume"'),
         actions.index("editButton(monitor)"),
         actions.index("checksToggle"),
-        actions.index('actionButton("Delete"'),
+        actions.index("moreButton(monitor)"),
     ]
     assert order == sorted(order)
+    # Delete is not a button of the row: it sits apart, in the row's menu.
+    assert "Delete" not in actions
     # A plain monochrome action like Check now (no tone), findable after a refresh.
-    assert 'actionButton("Edit", () => openEditDialog(monitor))' in button
+    assert 'actionButton("Edit", () => openEditDialog(monitor), "roomy-only")' in button
     assert 'button.dataset.action = "edit";' in button
 
 
@@ -1136,8 +1157,12 @@ def test_the_edit_button_is_in_the_stacked_mobile_card_actions():
     css = stylesheet()
     phone = css.split("@media (max-width: 768px) {", 1)[1].split("\n}\n", 1)[0]
 
-    # The same `td.actions` cell, so Edit wraps as a 30 px button with the others.
-    assert ".stack > table > tbody > tr > td.actions button { height: 30px;" in phone
+    # The same `td.actions` cell, so Edit wraps as a field-height button with the others.
+    assert ".stack > table > tbody > tr > td.actions button { height: var(--field-h);" in phone
+    # `roomy-only` hides Edit between the phone and desktop layouts only, where the menu has it.
+    middle = css.split("@media (min-width: 769px) and (max-width: 1279px) {", 1)[1]
+    assert ".roomy-only { display: none; }" in middle.split("\n}\n", 1)[0]
+    assert ".roomy-only { display: none; }" not in phone
 
 
 def test_edit_reuses_the_monitor_modal_prefilled_from_monitor_read(page: PageInspector):
@@ -1208,9 +1233,11 @@ def test_edit_errors_stay_in_the_modal_and_success_toasts_and_refreshes(page: Pa
     assert "if (state.editing) await saveMonitorChanges(form, state.editing);" in submit
     # 422 validation, 409 monitor_name_taken and 404 problem details land in the form.
     assert 'formError(form, error.status === 401 ? "Unauthorized: connect' in submit
-    assert "error.message" in submit
+    assert "const [refused, rest] = serverProblems(form, error);" in submit
+    assert "showFieldErrors(form, refused);" in submit
+    assert "error.message" in function_body(script, "function serverProblems(form, error) {")
     # The modal closes only once the PATCH succeeded (an error throws before it).
-    assert save.index('api("PATCH"') < save.rindex("closeMonitorDialog(true);")
+    assert save.index('api("PATCH"') < save.rindex("closeMonitorDialog();")
     assert (
         'notify(`Monitor ${updated.name} updated; changes apply from its next check.`, "ok");'
         in (save)
@@ -1219,13 +1246,15 @@ def test_edit_errors_stay_in_the_modal_and_success_toasts_and_refreshes(page: Pa
 
 
 def test_closing_an_edit_resets_the_modal_for_the_next_add(page: PageInspector):
-    close = function_body(page.script, "function closeMonitorDialog(reset) {")
+    # On the dialog's own `close` event, so every way out resets the form.
+    assert '$("monitor-dialog").addEventListener("close", monitorDialogClosed);' in page.script
+    close = function_body(page.script, "function monitorDialogClosed() {")
     opener = function_body(page.script, "function openMonitorDialog() {")
 
-    assert "if (reset || edited) resetMonitorForm();" in close
-    assert "if (edited) setDialogMode(null);" in close
+    assert "resetMonitorForm();" in close
+    assert "setDialogMode(null);" in close
     # Focus goes back to the row's Edit button, found by id without building a selector.
-    assert "editButtonOf(edited.id)" in close
+    assert 'rowButton(edited.id, "edit") || rowButton(edited.id, "more")' in close
     assert "setDialogMode(null);" in opener
 
 
@@ -1301,7 +1330,8 @@ def test_a_refresh_patches_keyed_rows_instead_of_rebuilding_them(page: PageInspe
     ):
         assert f'"data-key": {key}' in script
     # An open Evidence block and a busy button are page state that a new row never carries.
-    assert 'const KEPT_ATTRIBUTES = new Set(["open", "aria-disabled", "data-label"]);' in script
+    kept = 'const KEPT_ATTRIBUTES = new Set(["open", "aria-disabled", "data-label", "data-more"]);'
+    assert kept in script
     # A control that is gone hands focus to its panel's heading, not to <body>.
     patch = function_body(script, "function patchRows(bodyId, rows) {")
     assert 'body.closest("section").querySelector("h2")' in patch
@@ -1309,14 +1339,16 @@ def test_a_refresh_patches_keyed_rows_instead_of_rebuilding_them(page: PageInspe
 
 
 def test_a_row_action_runs_one_request_at_a_time_and_keeps_focus(page: PageInspector):
-    action = function_body(page.script, "function actionButton(label, handler, tone) {")
+    button = function_body(page.script, "function actionButton(label, handler, className) {")
+    action = function_body(page.script, "async function pressOnce(button, handler) {")
 
     guard = 'if (button.getAttribute("aria-disabled") === "true") return;'
     assert action.index(guard) < action.index('button.setAttribute("aria-disabled", "true");')
     # The handler is looked up on press, so a patched button acts on the newest row data.
-    assert "await buttonHandlers.get(button)();" in action
+    assert "pressOnce(button, () => buttonHandlers.get(button)())" in button
+    assert "await handler();" in action
     assert 'button.removeAttribute("aria-disabled");' in action.split("} finally {", 1)[1]
-    assert "button.disabled" not in action
+    assert "button.disabled" not in action + button
     assert 'button:disabled, button[aria-disabled="true"] {' in stylesheet()
 
 
@@ -1329,7 +1361,7 @@ def test_the_window_switcher_draws_its_focus_ring_inside_the_clipped_group():
 
 def test_the_latency_chart_speaks_each_inspected_check(page: PageInspector):
     script = page.script
-    chart = function_body(script, "function latencyChart(runs, p95) {")
+    chart = function_body(script, "function latencyChart(runs, p95, scale) {")
     summary = function_body(script, "function runSummary(run) {")
 
     assert 'role: "slider"' in chart
@@ -1405,7 +1437,7 @@ def test_a_change_that_outlives_its_session_does_not_refresh(page: PageInspector
 def test_clearing_the_panels_resets_captions_tones_and_monitor_names(page: PageInspector):
     clear = page.script.split("function clearData(", 1)[1].split("\n  }\n", 1)[0]
 
-    assert 'setCard(id, "\u2013", "", "neutral");' in clear  # en dash
+    assert 'setCard(id, EMPTY, "", "neutral");' in clear
     for panel in ("monitors", "incidents", "alerts", "audits"):
         assert f'"{panel}-panel"' in clear.split(".dataset.health", 1)[0]
     assert '"audits-count"' in clear
@@ -1518,7 +1550,7 @@ def test_the_update_marker_is_green_only_beside_loaded_data(page: PageInspector)
 def test_chart_points_follow_time_and_the_axis_names_the_day(page: PageInspector):
     script = page.script
     positions = function_body(script, "function timePositions(runs) {")
-    chart = function_body(script, "function latencyChart(runs, p95) {")
+    chart = function_body(script, "function latencyChart(runs, p95, scale) {")
     axis = function_body(script, "function axisLabels(firstIso, lastIso) {")
 
     assert "((time - start) / span) * 100" in positions
@@ -1608,10 +1640,337 @@ def test_every_failed_check_is_red_timeouts_included(page: PageInspector):
     css = stylesheet()
 
     for part in ("tick", "focus-dot"):
-        [rule] = re.findall(rf'[^\n]*\.{part}\[data-outcome="timeout"\][^\n]*', css)
-        assert "var(--critical-solid)" in rule, part
+        rules = re.findall(rf'\n\.{part}\[data-outcome="failure"\][^{{]*\{{[^}}]*\}}', css)
+        assert rules, part
+        assert '[data-outcome="timeout"]' in rules[0], part
+        assert "var(--critical-solid)" in rules[0], part
     # Chart markers are drawn only for failed checks: one red rule, with no exception by outcome.
     [marker] = re.findall(r"\n\.marker \{([^}]*)\}", css)
     assert "background: var(--critical-solid);" in marker
     assert ".marker[data-outcome" not in css
     assert 'timeout: "critical", error: "critical"' in page.script
+
+
+# --- Contrast, overlays, units and page basics ------------------------------------------------
+
+THEME_INDEX: Final = {"light": 0, "dark": 1}
+LIGHT_DARK: Final = re.compile(r"(--[a-z0-9-]+): light-dark\((#[0-9a-f]{6}), (#[0-9a-f]{6})\);")
+type Rgb = tuple[float, float, float]
+
+
+def color_tokens(css: str) -> dict[str, tuple[str, str]]:
+    """Return the (light, dark) hex pair of every colour token in the first ``:root`` rule."""
+    root = css.split(":root {", 1)[1].split("\n}", 1)[0]
+    return {name: (light, dark) for name, light, dark in LIGHT_DARK.findall(root)}
+
+
+def rgb(color: str) -> Rgb:
+    """Parse ``#rrggbb``."""
+    return (int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16))
+
+
+def mix(top: Rgb, share: float, under: Rgb) -> Rgb:
+    """Lay ``top`` over ``under`` at the given opacity, as ``color-mix(..., transparent)`` does."""
+    red, green, blue = (t * share + u * (1 - share) for t, u in zip(top, under, strict=True))
+    return (red, green, blue)
+
+
+def contrast(first: Rgb, second: Rgb) -> float:
+    """WCAG 2 contrast ratio of two opaque colours."""
+
+    def luminance(color: Rgb) -> float:
+        linear = [
+            c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+            for c in (channel / 255 for channel in color)
+        ]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    low, high = sorted((luminance(first), luminance(second)))
+    return (high + 0.05) / (low + 0.05)
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_text_and_controls_meet_wcag_aa_on_every_surface(theme: str):
+    tokens = {
+        name: rgb(pair[THEME_INDEX[theme]]) for name, pair in color_tokens(stylesheet()).items()
+    }
+
+    for surface in ("--bg", "--panel", "--panel-head", "--field"):
+        for ink in ("--ink", "--ink-2", "--ink-3", "--good", "--warning", "--critical", "--info"):
+            ratio = contrast(tokens[ink], tokens[surface])
+            assert ratio >= 4.5, (ink, surface, round(ratio, 2))
+        # The confirming button's edge is `--critical-solid`: `--danger` alone is too dark in dark.
+        for edge in ("--control", "--critical-solid"):
+            assert contrast(tokens[edge], tokens[surface]) >= 3, (edge, surface)
+
+
+def test_the_light_canvas_is_visibly_apart_from_its_panels():
+    tokens = color_tokens(stylesheet())
+    canvas, panel = rgb(tokens["--bg"][0]), rgb(tokens["--panel"][0])
+
+    # It was 1.04:1, so panels were outlines on white.
+    assert contrast(canvas, panel) >= 1.2
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_every_rule_badge_is_readable_on_its_own_tint(theme: str):
+    css = stylesheet()
+    index = THEME_INDEX[theme]
+    panel = rgb(color_tokens(css)["--panel"][index])
+    badges = re.findall(
+        r'\.rule\[data-rule="(AUD\d+)"\] \{ --rule: light-dark\((#\w{6}), (#\w{6})\); \}', css
+    )
+
+    assert {code for code, *_ in badges} == {f"AUD00{n}" for n in range(1, 8)}
+    assert "background: color-mix(in srgb, var(--rule) 9%, transparent);" in css
+    for code, *pair in badges:
+        text = rgb(pair[index])
+        ratio = contrast(text, mix(text, 0.09, panel))
+        assert ratio >= 4.5, (code, round(ratio, 2))
+
+
+def test_controls_use_the_control_border_and_cards_keep_their_dividers():
+    css = stylesheet()
+
+    for selector in ("button", ".token-entry", ".segmented"):
+        rule = css.split(f"\n{selector} {{", 1)[1].split("}", 1)[0]
+        assert "border: 1px solid var(--control);" in rule, selector
+    # The dividers are the strip's own background seen through 1px gaps: no card can cover them.
+    cards = css.split("\n.cards {", 1)[1].split("}", 1)[0]
+    assert "gap: 1px;" in cards
+    assert "background: var(--line);" in cards
+
+
+def test_a_loading_window_keeps_its_figures_readable(page: PageInspector):
+    css = stylesheet()
+
+    stale = re.findall(r'table\[data-stale="true"\][^{]*\{[^}]*\}', css)
+    assert stale
+    assert not any("opacity" in rule for rule in stale)
+    assert "opacity: 0.45" not in css
+    assert '$("monitors-table").setAttribute("aria-busy"' in page.script
+
+
+def test_a_failed_refresh_quiets_the_old_figures(page: PageInspector):
+    css = stylesheet()
+    updated = function_body(page.script, "function showUpdated(failed) {")
+
+    assert '$("main").dataset.stale = String(failed && Boolean(at));' in updated
+    assert 'main[data-stale="true"]' in css
+    # An old outage keeps its colour in the heartbeats; an old success loses its green.
+    assert 'main[data-stale="true"] .tick[data-outcome="success"]' in css
+    assert 'main[data-stale="true"] .tick[data-outcome="failure"]' not in css
+
+
+def test_the_confirmation_is_a_modal_alert_that_defaults_to_no(page: PageInspector):
+    [dialog] = [attrs for _, attrs in page.tags if attrs.get("id") == "confirm-dialog"]
+    ask = function_body(
+        page.script, 'function askConfirmation({ title, body, accept, cancel = "Cancel" }) {'
+    )
+
+    assert dialog["role"] == "alertdialog"
+    assert dialog["aria-labelledby"] == "confirm-title"
+    assert dialog["aria-describedby"] == "confirm-body"
+    assert "dialog.showModal();" in ask
+    assert ask.index("showModal()") < ask.index('$("confirm-cancel").focus();')
+    # Escape and the backdrop close without the accepting value.
+    assert 'resolve(dialog.returnValue === "accept")' in ask
+    assert 'dialog.returnValue = "";' in ask
+
+
+def test_the_row_menu_holds_delete_and_works_from_the_keyboard(page: PageInspector):
+    [menu] = [attrs for _, attrs in page.tags if attrs.get("id") == "row-menu"]
+    items = [attrs for _, attrs in page.tags if attrs.get("role") == "menuitem"]
+    keys = function_body(page.script, "function menuKey(event) {")
+    close = function_body(page.script, "function closeRowMenu() {")
+
+    assert menu["role"] == "menu"
+    assert [item["data-command"] for item in items] == ["pause", "edit", "delete"]
+    for key in ("ArrowDown", "ArrowUp", "Home", "End", "Escape", "Tab"):
+        assert key in keys
+    assert "if (inside) trigger.focus({ preventScroll: true });" in close
+    assert "{ pause: togglePause, edit: openEditDialog, delete: deleteMonitor }" in page.script
+
+
+def test_unsaved_edits_are_not_dropped_by_escape_or_the_backdrop(page: PageInspector):
+    script = page.script
+    dismiss = function_body(script, "async function dismissMonitorDialog() {")
+
+    assert dismiss.index("if (hasUnsavedEdits()) {") < dismiss.index("askConfirmation({")
+    assert dismiss.index("if (!discard) return;") < dismiss.index("closeMonitorDialog();")
+    assert 'onBackdropClick($("monitor-dialog"), dismissMonitorDialog);' in script
+    assert '$("close-monitor-button").addEventListener("click", dismissMonitorDialog);' in script
+    cancel = script.split('$("monitor-dialog").addEventListener("cancel", (event) => {', 1)[1]
+    assert "event.preventDefault();" in cancel.split("});", 1)[0]
+    assert 'window.addEventListener("beforeunload"' in script
+
+
+def test_each_form_field_owns_its_label_and_its_error(page: PageInspector):
+    ids = {attrs["id"] for _, attrs in page.tags if attrs.get("id")}
+    labels = {attrs.get("for") for tag, attrs in page.tags if tag == "label"}
+    errors = {
+        attrs["data-error-for"]: attrs["id"]
+        for _, attrs in page.tags
+        if attrs.get("data-error-for")
+    }
+    fields = {
+        attrs["name"]: attrs
+        for tag, attrs in page.tags
+        if tag in {"input", "select"} and attrs.get("name") in page.form_fields["monitor-form"]
+    }
+
+    switches = {"verify_tls", "follow_redirects"}
+    assert set(errors) == set(fields) - switches
+    for name, error_id in errors.items():
+        described = (fields[name].get("aria-describedby") or "").split()
+        assert error_id in described, name
+        assert set(described) <= ids, name
+        assert fields[name]["id"] in labels, name
+    for name in ("name", "url", "expected_status_codes"):
+        assert fields[name]["spellcheck"] == "false"
+
+
+def test_the_form_limits_are_the_api_limits_and_accept_a_stored_timeout(page: PageInspector):
+    inputs = {attrs.get("name"): attrs for tag, attrs in page.tags if tag == "input"}
+
+    # `step="0.1"` refused a stored 2.25 before the API could accept it.
+    assert inputs["timeout_seconds"]["step"] == "any"
+    schema = MonitorCreate.model_json_schema()
+    for name in ("failure_threshold", "recovery_threshold", "reopen_cooldown_seconds"):
+        field = schema["properties"][name]
+        # A `type` alias is a shared definition in the schema.
+        limits = schema["$defs"][field["$ref"].rsplit("/", 1)[1]] if "$ref" in field else field
+        assert int(inputs[name]["min"] or "") == limits["minimum"], name
+        assert int(inputs[name]["max"] or "") == limits["maximum"], name
+        assert int(inputs[name]["value"] or "") == field["default"], name
+
+
+def test_the_heartbeat_shows_failures_by_shape_and_works_from_the_keyboard(page: PageInspector):
+    css = stylesheet()
+    strip = function_body(page.script, "function heartbeat(monitor) {")
+    keys = function_body(page.script, "function beatKey(event) {")
+
+    height = int(re.findall(r"\n\.tick \{[^}]*height: (\d+)px", css)[0])
+    failed = css.split('\n.tick[data-outcome="failure"]', 1)[1].split("}", 1)[0]
+    assert int(re.findall(r"height: (\d+)px", failed)[0]) > height
+    assert "linear-gradient(" in failed  # broken in two
+    assert 'tabindex: "0", role: "slider"' in strip
+    for key in ("ArrowLeft", "ArrowRight", "Home", "End", "Escape"):
+        assert key in keys
+
+
+def test_checks_that_failed_to_load_never_read_as_no_checks(page: PageInspector):
+    strip = function_body(page.script, "function heartbeat(monitor) {")
+
+    assert strip.index("if (data.error)") < strip.index('"No checks yet"')
+    assert '"Checks not loaded"' in strip.split("if (data.error)", 1)[1].split("\n", 1)[0]
+
+
+def test_a_timeout_spike_never_flattens_normal_latency(page: PageInspector):
+    scale = function_body(page.script, "function chartScale(runs, successes) {")
+    panel = function_body(page.script, "function latencyPanel(runs) {")
+    chart = function_body(page.script, "function latencyChart(runs, p95, scale) {")
+
+    # The axis follows the ordinary checks; what it cuts is counted and keeps its real value.
+    assert "durations.filter((value) => value <= median * 4)" in scale
+    assert "clipped: durations.filter((value) => value > top).length" in scale
+    assert "above ${millis(scale.top)}, off scale`" in panel
+    assert "const { top, slowest, clipped } = scale;" in chart
+    assert "text: millis(slowest)" in chart
+    assert "showRunTip(point.run" in chart
+
+
+def test_p95_leads_and_slow_figures_stay_calm(page: PageInspector):
+    css = stylesheet()
+    cell = function_body(page.script, "function latencyCell(name, value) {")
+
+    assert '"data-lead": name === "p95"' in cell
+    assert 'name !== "p50" && value >= SLOW_MS' in cell
+    slow = re.findall(r"\.latency\[data-slow\][^{]*\{[^}]*\}", css)
+    assert slow
+    assert not any("critical" in rule for rule in slow)
+
+
+def test_incidents_show_their_duration_and_no_severity_once_resolved(page: PageInspector):
+    rendered = dashboard.render_dashboard("n")
+    head = rendered.split('id="incidents-table"', 1)[1].split("</thead>", 1)[0]
+    body = function_body(page.script, "function renderIncidents(page, openTotal) {")
+
+    assert ">Duration</th>" in head
+    assert "duration(incident.opened_at, incident.resolved_at)" in body
+    assert "const INCIDENT_COLUMNS = 9;" in page.script
+    assert head.count("<th ") == 9
+    assert "OK" not in function_body(page.script, "function incidentSeverity(incident) {")
+    assert "Resolved: no current severity" in body
+
+
+def test_the_incident_list_says_what_it_leaves_out(page: PageInspector):
+    coverage = function_body(page.script, "function renderIncidentCoverage(page, openMissing) {")
+    body = function_body(page.script, "function renderIncidents(page, openTotal) {")
+
+    assert "const INCIDENT_LIMIT = 25;" in page.script
+    assert "node.hidden = page.total <= page.items.length;" in coverage
+    assert 'Showing ${page.items.length} of ${plural(page.total, "incident")}.' in coverage
+    # Acknowledgements are known for the loaded rows only.
+    assert '`${acked} acked${partial ? " in list" : ""}`' in body
+
+
+def test_units_are_joined_by_one_convention(page: PageInspector):
+    script = page.script
+
+    assert 'const NBSP = "\\u00a0";' in script
+    assert ".toFixed(2)}%`" in script
+    assert "}${NBSP}ms`" in script
+    for unit in "smhd":
+        assert f"}}{unit}${{NBSP}}ago`" in function_body(script, "function ago(iso) {")
+    assert "(s)" not in "".join(re.findall(r"`[^`]*`", script))
+    assert '"\u2013"' not in script  # an empty value is an em dash everywhere
+
+
+def test_the_connection_menu_holds_what_only_matters_once_connected(page: PageInspector):
+    rendered = dashboard.render_dashboard("n")
+    menu = rendered.split('id="connection-menu"', 1)[1].split("</form>", 1)[0]
+
+    assert 'id="remember-token"' in menu
+    assert 'id="disconnect-button"' in menu
+    [toggle] = [attrs for _, attrs in page.tags if attrs.get("id") == "connection-toggle"]
+    assert toggle["aria-expanded"] == "false"
+    assert toggle["aria-controls"] == "connection-menu"
+
+
+def assert_page_basics(page: PageInspector, css: str, tokens: dict[str, tuple[str, str]]) -> None:
+    """What both pages share: skip link, theme colour, header scopes and focus rings."""
+    links = [attrs for tag, attrs in page.tags if tag == "a"]
+    assert links[0]["class"] == "skip-link"
+    assert links[0]["href"] == "#main"
+    [main] = [attrs for tag, attrs in page.tags if tag == "main"]
+    assert (main["id"], main["tabindex"]) == ("main", "-1")
+    colors = [attrs["content"] for _, attrs in page.tags if attrs.get("name") == "theme-color"]
+    assert colors == list(tokens["--panel"])
+    assert all(attrs.get("scope") == "col" for tag, attrs in page.tags if tag == "th")
+    assert "touch-action: manipulation;" in css
+    assert "@media (forced-colors: active) {" in css
+    # An outline survives forced colours, a box-shadow does not.
+    focus = re.findall(r"\n([^\n{]*:focus-visible[^{]*)\{([^}]*)\}", css)
+    assert any("outline: 2px solid" in rule for _, rule in focus)
+    weak = [selector for selector, rule in focus if re.search(r"outline: (1px|none|0)", rule)]
+    # The token input leaves the ring to the box around it and its Connect button.
+    assert weak in ([], ['.token-entry input[type="password"]:focus-visible '])
+    if weak:
+        ring = re.findall(r"\n\.token-entry:(?:has|focus-within)[^{]*\{([^}]*)\}", css)
+        assert any("outline: 2px solid" in rule for rule in ring)
+
+
+def test_the_dashboard_has_the_page_basics(page: PageInspector):
+    css = stylesheet()
+
+    assert_page_basics(page, css, color_tokens(css))
+    assert "overscroll-behavior: contain;" in css
+
+
+def test_wide_tables_say_that_they_scroll(page: PageInspector):
+    cues = [attrs for _, attrs in page.tags if "scroll-cue" in (attrs.get("class") or "")]
+    tables = [attrs for _, attrs in page.tags if "stack" in (attrs.get("class") or "").split()]
+
+    assert len(cues) == len(tables) == 4
+    assert "function updateScrollCue(wrap) {" in page.script

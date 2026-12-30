@@ -5,27 +5,34 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark light">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f0f12">
 <title>PulseOps · Status</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <style nonce="__CSP_NONCE__">
-/* Public status page (ARCHITECTURE §10.3, #52): the dashboard's precision telemetry design
+/* Public status page (ARCHITECTURE §10.3, #52). Colour, type and space tokens equal the
+   dashboard's (a test compares them; there is no build step to share them). The dashboard's precision telemetry design
    (§10.2) — flat zinc surfaces, 1px hairlines, 3–6px radii, 6px square markers, monochrome
    controls — read-only. Every colour token is a light-dark() pair; the header toggle pins a
    theme with data-theme on <html>. The markup has no style attribute. */
 :root {
   color-scheme: dark light;
-  --bg: light-dark(#fafafa, #09090b); --panel: light-dark(#ffffff, #0c0c0e); --panel-head: light-dark(#fafafa, #0f0f12);
-  --raised: light-dark(#f4f4f5, #17171a); --raised-2: light-dark(#e9e9ec, #222226);
-  --line: light-dark(#e4e4e7, #1f1f23); --line-strong: light-dark(#d4d4d8, #2e2e34);
-  --ink: light-dark(#09090b, #f4f4f5); --ink-2: light-dark(#52525b, #a1a1aa); --ink-3: light-dark(#71717a, #85858f);
+  --bg: light-dark(#e8e8ec, #09090b); --panel: light-dark(#ffffff, #0f0f12); --panel-head: light-dark(#f6f6f8, #141418);
+  --field: light-dark(#ffffff, #09090b); --raised: light-dark(#f1f1f4, #1b1b1f); --raised-2: light-dark(#e2e2e7, #27272c);
+  --line: light-dark(#d0d0d7, #2a2a30); --line-strong: light-dark(#b9b9c2, #3a3a42); --control: light-dark(#74747e, #70707b);
+  --ink: light-dark(#09090b, #f4f4f5); --ink-2: light-dark(#4a4a53, #a8a8b1); --ink-3: light-dark(#5b5b64, #93939d);
   --primary: light-dark(#09090b, #f8fafc); --primary-ink: light-dark(#ffffff, #09090b);
-  --good: light-dark(#047857, #34d399); --good-solid: light-dark(#059669, #10b981);
-  --warning: light-dark(#b45309, #fbbf24); --warning-solid: light-dark(#d97706, #f59e0b);
+  --good: light-dark(#065f46, #34d399); --good-solid: light-dark(#059669, #10b981);
+  --warning: light-dark(#92400e, #fbbf24); --warning-solid: light-dark(#d97706, #f59e0b);
   --critical: light-dark(#be123c, #fb7185); --critical-solid: light-dark(#e11d48, #f43f5e);
-  --neutral-solid: light-dark(#a1a1aa, #5c5c66);
-  --track: light-dark(#e4e4e7, #1f1f23); --sk-a: light-dark(#f4f4f5, #131316); --sk-b: light-dark(#e4e4e7, #1f1f24);
+  --neutral-solid: light-dark(#74747e, #70707b);
+  --track: light-dark(#dcdce1, #2a2a30); --sk-a: light-dark(#f1f1f4, #17171b); --sk-b: light-dark(#dcdce1, #26262c);
+  --shadow-pop: 0 18px 44px -18px light-dark(rgba(9, 9, 11, 0.24), rgba(0, 0, 0, 0.85)); --edge: light-dark(rgba(9, 9, 11, 0.34), rgba(255, 255, 255, 0.3));
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --radius: 6px; --radius-sm: 4px; --radius-xs: 3px; --control-h: 28px;
+  /* Type: 11 labels, 12 data and controls, 13 body, 15 titles, 26 figures. Space: 4 px steps. */
+  --fs-label: 11px; --fs-data: 12px; --fs-body: 13px; --fs-title: 15px; --fs-value: 26px;
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px;
   --font: "Inter var", Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace;
 }
@@ -35,26 +42,32 @@
 /* --- Base ------------------------------------------------------------------------------ */
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { -webkit-text-size-adjust: 100%; background: var(--bg); }
-body { margin: 0; min-height: 100vh; color: var(--ink); background: var(--bg); font: 13.5px/1.5 var(--font);
+html { -webkit-text-size-adjust: 100%; background: var(--bg); scroll-padding-top: 68px; }
+body { margin: 0; min-height: 100vh; color: var(--ink); background: var(--bg); font: var(--fs-body)/1.5 var(--font);
   -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 .num, td.num, time { font-variant-numeric: tabular-nums; }
-button { font: inherit; color: inherit; }
+button { font: inherit; color: inherit; touch-action: manipulation; }
+.skip-link { position: fixed; left: var(--sp-4); top: var(--sp-2); z-index: 100; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm);
+  background: var(--primary); color: var(--primary-ink); font-weight: 600; text-decoration: none; transform: translateY(-200%); }
+.skip-link:focus { transform: none; }
+main:focus { outline: none; }
+.skip-link { touch-action: manipulation; }
 button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control-h); padding: 0 10px;
-  border-radius: var(--radius-sm); border: 1px solid var(--line-strong); background: var(--panel); color: var(--ink);
-  font-size: 12.5px; font-weight: 500; line-height: 1; cursor: pointer; white-space: nowrap;
+  border-radius: var(--radius-sm); border: 1px solid var(--control); background: var(--panel); color: var(--ink);
+  font-size: var(--fs-data); font-weight: 500; line-height: 1; cursor: pointer; white-space: nowrap;
   transition: background-color 0.2s var(--ease), border-color 0.2s var(--ease), color 0.2s var(--ease);
 }
-button:hover { background: var(--raised); border-color: var(--ink-3); }
-button:focus-visible, [tabindex]:focus-visible { outline: 1px solid var(--ink); outline-offset: 2px; }
+button:hover { background: var(--raised); border-color: var(--ink-2); }
+/* Outlines, not shadows: forced-colors mode keeps an outline and drops a shadow. */
+button:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 button svg { flex: none; width: 14px; height: 14px; }
 
 /* --- Header ---------------------------------------------------------------------------- */
 header.top {
   position: sticky; top: 0; z-index: 40; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
-  min-height: 52px; padding: 10px 24px; border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  min-height: 52px; padding: 10px var(--sp-6); border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
 }
 .brand-wrap { display: flex; align-items: center; gap: 10px; }
 .logo { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: var(--radius-sm); color: var(--primary-ink); background: var(--primary); }
@@ -62,9 +75,9 @@ header.top {
 /* The wordmark anchors the header (#52): larger, bold and tight. */
 .brand { margin: 0; font-size: 19px; font-weight: 700; line-height: 1; letter-spacing: -0.02em; color: var(--ink); white-space: nowrap; }
 .page-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 7px; border-radius: var(--radius-xs); border: 1px solid var(--line-strong);
-  font: 600 10.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
+  font: 600 var(--fs-label)/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
 .header-end { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-left: auto; }
-.updated { display: inline-flex; align-items: center; gap: 7px; font: 11px/1 var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.updated { display: inline-flex; align-items: center; gap: 7px; font: var(--fs-label)/1.3 var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .updated::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--neutral-solid); }
 .updated[data-state="live"]::before { background: var(--good-solid); }
 .updated[data-state="stale"] { color: var(--warning); }
@@ -72,15 +85,15 @@ header.top {
 .updated[data-state="error"] { color: var(--critical); }
 .updated[data-state="error"]::before { background: var(--critical-solid); }
 .header-rule { flex: none; width: 1px; height: 20px; background: var(--line-strong); }
-.theme-toggle { height: 30px; gap: 7px; padding: 0 10px 0 9px; font: 600 11px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase;
+.theme-toggle { gap: 7px; padding: 0 10px 0 9px; font: 600 var(--fs-label)/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase;
   color: var(--ink-2); }
 .theme-toggle[data-current="dark"] .icon-sun, .theme-toggle[data-current="light"] .icon-moon { display: none; }
 
 /* --- Layout ---------------------------------------------------------------------------- */
-main { max-width: 1180px; margin: 0 auto; padding: 24px 24px 40px; display: grid; gap: 16px; }
+main { max-width: 1180px; margin: 0 auto; padding: var(--sp-6) var(--sp-6) 40px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); }
 
 /* --- Overall state --------------------------------------------------------------------- */
-.overall { display: grid; gap: 6px; padding: 18px 20px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel);
+.overall { display: grid; gap: 6px; padding: var(--sp-4) var(--sp-5); border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel);
   --ind: var(--neutral-solid); --title-ink: var(--ink); transition: border-color 0.3s var(--ease); }
 .overall[data-state="operational"] { --ind: var(--good-solid); }
 .overall[data-state="unknown"] { --ind: var(--neutral-solid); }
@@ -90,29 +103,29 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px 24px 40px; display: grid
 .overall h2 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 18px; font-weight: 700; line-height: 1.25; letter-spacing: -0.015em;
   color: var(--title-ink); }
 .overall h2::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--ind); transition: background-color 0.3s var(--ease); }
-.overall p { margin: 0 0 0 16px; font: 12px/1.5 var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.overall p { margin: 0 0 0 16px; font: var(--fs-data)/1.5 var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
 
 /* --- Summary cards --------------------------------------------------------------------- */
-.cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow: hidden; border-radius: var(--radius);
-  border: 1px solid var(--line); background: var(--panel); }
+.cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; overflow: hidden; border-radius: var(--radius);
+  border: 1px solid var(--line); background: var(--line); }
 .card {
-  display: grid; align-content: start; gap: 10px; min-width: 0; padding: 14px 16px 13px; background: var(--panel);
-  box-shadow: 1px 0 0 var(--line), 0 1px 0 var(--line); --ind: var(--neutral-solid); --value-ink: var(--ink);
+  display: grid; align-content: start; gap: var(--sp-2); min-width: 0; padding: var(--sp-3) var(--sp-4); background: var(--panel);
+  --ind: var(--neutral-solid); --value-ink: var(--ink);
 }
 .card[data-tone="good"] { --ind: var(--good-solid); }
 .card[data-tone="critical"] { --ind: var(--critical-solid); --value-ink: var(--critical); }
 .card[data-tone="ink"] { --ind: var(--ink); }
-.card .label { display: flex; align-items: center; gap: 8px; white-space: nowrap; font: 600 10.5px/1 var(--mono); letter-spacing: 0.09em;
+.card .label { display: flex; align-items: center; gap: 8px; white-space: nowrap; font: 600 var(--fs-label)/1 var(--mono); letter-spacing: 0.06em;
   text-transform: uppercase; color: var(--ink-2); }
 .card .label::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--ind); transition: background-color 0.3s var(--ease); }
-.card .value { display: flex; align-items: center; min-height: 30px; font: 600 26px/1 var(--mono); letter-spacing: -0.02em;
+.card .value { display: flex; align-items: center; min-height: 30px; font: 600 var(--fs-value)/1 var(--mono); letter-spacing: -0.02em;
   color: var(--value-ink); font-variant-numeric: tabular-nums; }
-.card .sub { min-height: 16px; font: 11px/1.45 var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .sub { min-height: 16px; font: var(--fs-label)/1.45 var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* --- Badges and skeletons -------------------------------------------------------------- */
 .badge {
   display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 7px; border-radius: var(--radius-xs);
-  font: 600 10.5px/1 var(--mono); letter-spacing: 0.06em; white-space: nowrap; font-variant-numeric: tabular-nums;
+  font: 600 var(--fs-label)/1 var(--mono); letter-spacing: 0.04em; white-space: nowrap; font-variant-numeric: tabular-nums;
   color: var(--tone-ink, var(--ink-2)); background: color-mix(in srgb, var(--tone, var(--neutral-solid)) 9%, transparent);
   border: 1px solid color-mix(in srgb, var(--tone, var(--neutral-solid)) 34%, transparent);
 }
@@ -129,49 +142,56 @@ section.panel { overflow: hidden; border-radius: var(--radius); border: 1px soli
 section.panel[data-health="good"] { --health: var(--good-solid); }
 section.panel[data-health="critical"] { --health: var(--critical-solid); }
 section.panel[data-health="warning"] { --health: var(--warning-solid); }
-section.panel > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 0; min-height: 46px; padding: 8px 16px;
+section.panel > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 0; min-height: 46px; padding: var(--sp-2) var(--sp-4);
   border-bottom: 1px solid var(--line); background: var(--panel-head); }
-section.panel h2 { display: inline-flex; align-items: center; gap: 9px; margin: 0; font: 700 12px/1 var(--mono); letter-spacing: 0.09em;
+section.panel h2 { display: inline-flex; align-items: center; gap: 9px; margin: 0; font: 700 var(--fs-data)/1 var(--mono); letter-spacing: 0.08em;
   text-transform: uppercase; color: var(--ink); }
 section.panel h2::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--health); transition: background-color 0.3s var(--ease); }
-.meta { font: 500 12px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap;
+.meta { font: 500 var(--fs-data)/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap;
   font-variant-numeric: tabular-nums; }
 .meta::before { content: "·"; margin: 0 9px; }
 .meta:empty { display: none; }
-.hint { margin-left: auto; font: 11px/1 var(--mono); color: var(--ink-3); }
-.table-wrap { overflow-x: auto; }
+.hint { margin-left: auto; font: var(--fs-label)/1 var(--mono); color: var(--ink-3); }
+.table-wrap { overflow-x: auto; overscroll-behavior-x: contain; }
 table { width: 100%; border-collapse: collapse; }
-th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th, td { text-align: left; padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--line); vertical-align: middle; }
 th:first-child, td:first-child { padding-left: 16px; }
 th:last-child, td:last-child { padding-right: 16px; }
-th { height: 34px; font: 600 10.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); white-space: nowrap;
-  background: var(--panel); }
+th { height: 34px; font: 600 var(--fs-label)/1 var(--mono); letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink-2); white-space: nowrap; }
 tbody > tr { transition: background-color 0.2s var(--ease); }
 tbody > tr:not(.skeleton-row):hover { background: color-mix(in srgb, var(--raised) 70%, transparent); }
 tr:last-child > td { border-bottom: 0; }
 td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-td.num { font-family: var(--mono); font-size: 12.5px; color: var(--ink); }
-td.nowrap { white-space: nowrap; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+td.num { font-family: var(--mono); font-size: var(--fs-data); color: var(--ink); }
+td.nowrap { white-space: nowrap; font-family: var(--mono); font-size: var(--fs-data); font-variant-numeric: tabular-nums; color: var(--ink-2); }
 td.status { width: 1%; white-space: nowrap; }
 td.monitor { min-width: 160px; }
-.m-name { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); overflow-wrap: anywhere; }
+.m-name { font-size: var(--fs-body); font-weight: 600; letter-spacing: -0.01em; color: var(--ink); overflow-wrap: anywhere; }
 td[data-tone="good"] { color: var(--good); }
 td[data-tone="warning"] { color: var(--warning); }
 td[data-tone="critical"] { color: var(--critical); }
-.empty { padding: 13px 16px; font: 12px/1.4 var(--mono); color: var(--ink-3); text-align: center; white-space: nowrap; overflow: hidden;
+.empty { padding: var(--sp-3) var(--sp-4); font: var(--fs-data)/1.4 var(--mono); color: var(--ink-3); text-align: center; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
 
 /* --- Heartbeat bar: the latest 30 scheduled checks, oldest left ------------------------ */
-.heartbeat { display: flex; align-items: center; gap: 2px; height: 22px; width: max-content; max-width: 100%; }
-.heartbeat[data-stale] { opacity: 0.45; }
-.tick { flex: none; width: 4px; height: 16px; border-radius: 1px; background: var(--track); }
+.heartbeat { display: flex; align-items: center; gap: 2px; height: 22px; width: max-content; max-width: 100%; border-radius: 1px; }
+.heartbeat:focus-visible { outline-offset: 3px; }
+/* Shape before hue: a passed check is a short solid bar, a failed one a tall bar broken in two. */
+.tick { flex: none; width: 4px; height: 14px; border-radius: 1px; background: var(--track); }
 .tick[data-status="up"] { background: var(--good-solid); }
-.tick[data-status="down"] { background: var(--critical-solid); }
-.tick[data-latest] { height: 22px; }
+.tick[data-status="down"] { height: 22px; background: linear-gradient(var(--critical-solid) 0 9px, transparent 9px 13px, var(--critical-solid) 13px); }
+.tick[data-latest][data-status="up"] { height: 18px; }
+/* Not current: old successes lose their green, so no strip looks healthy now. */
+.heartbeat[data-stale] .tick[data-status="up"] { background: var(--neutral-solid); }
+.tick[data-status]:hover, .tick[data-active] { outline: 1px solid var(--ink); outline-offset: 1px; }
+.beat-note { display: flex; align-items: center; height: 22px; font: var(--fs-label)/1 var(--mono); color: var(--ink-3); }
+.tooltip { position: fixed; left: 0; top: 0; z-index: 80; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+  background: var(--panel); box-shadow: var(--shadow-pop); font: var(--fs-data)/1.45 var(--mono); white-space: nowrap; pointer-events: none;
+  font-variant-numeric: tabular-nums; }
 
 /* --- Footer ---------------------------------------------------------------------------- */
 footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; max-width: 1180px; margin: 0 auto;
-  padding: 0 24px 32px; font: 11px/1.5 var(--mono); color: var(--ink-3); }
+  padding: 0 var(--sp-6) 32px; font: var(--fs-label)/1.5 var(--mono); color: var(--ink-3); }
 
 /* --- Motion: skeletons only; indicators never pulse or glow ---------------------------- */
 @keyframes shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
@@ -179,17 +199,23 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important; }
 }
+/* Forced colours replace backgrounds: keep the marks that carry state, in system colours. */
+@media (forced-colors: active) {
+  .tick[data-status], .badge::before, .card .label::before, .updated::before, .overall h2::before, section.panel h2::before {
+    forced-color-adjust: none; background: CanvasText; }
+  .tick[data-status="down"] { background: linear-gradient(CanvasText 0 9px, transparent 9px 13px, CanvasText 13px); }
+}
 
 /* --- Responsive (#52): ≤ 1100px and ≤ 768px (tables stack), ≤ 560px phones ------------- */
 @media (max-width: 1100px) {
   main { padding-top: 20px; }
 }
 @media (max-width: 768px) {
-  header.top, main, footer.foot { padding-left: 16px; padding-right: 16px; }
+  html { scroll-padding-top: var(--sp-4); }
+  header.top, main, footer.foot { padding-left: var(--sp-4); padding-right: var(--sp-4); }
   header.top { position: static; }
   .header-end { margin-left: 0; flex: 1 1 100%; justify-content: space-between; }
   .header-rule, .hint { display: none; }
-  .card { padding: 12px 14px 11px; }
   .overall { padding: 16px; }
   /* Tables become stacked rows: each cell on its own line under its column's label, which
      the script copies from the header into data-label. */
@@ -199,8 +225,8 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   .stack > table > tbody > tr:last-child { border-bottom: 0; }
   .stack > table > tbody > tr > td { position: relative; min-width: 0; min-height: 28px; padding: 5px 0 5px 116px; border: 0; text-align: left;
     white-space: normal; overflow-wrap: anywhere; }
-  .stack > table > tbody > tr > td::before { content: attr(data-label); position: absolute; left: 0; top: 9px; width: 104px; font: 600 10px/1.2 var(--mono);
-    letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stack > table > tbody > tr > td::before { content: attr(data-label); position: absolute; left: 0; top: 9px; width: 104px; font: 600 var(--fs-label)/1.2 var(--mono);
+    letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-3); }
   .stack > table > tbody > tr > td.monitor { order: -1; padding: 2px 0 6px; }
   .stack > table > tbody > tr > td.monitor::before { content: none; }
   .stack > table > tbody > tr.skeleton-row > td { padding-top: 6px; padding-bottom: 6px; }
@@ -212,10 +238,11 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to the status</a>
 <header class="top">
   <div class="brand-wrap">
     <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"><path d="M2 12h4l2.5-6 4.5 12 2.5-6H22"/></svg></span>
-    <h1 class="brand">PulseOps</h1>
+    <h1 class="brand" translate="no">PulseOps</h1>
     <span class="page-tag">Status</span>
   </div>
   <div class="header-end">
@@ -228,17 +255,17 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     </button>
   </div>
 </header>
-<main>
+<main id="main" tabindex="-1">
   <section class="overall" id="overall" data-state="loading" aria-live="polite" aria-labelledby="overall-title">
     <h2 id="overall-title">Checking status…</h2>
     <p id="overall-detail">Loading the latest checks.</p>
   </section>
 
   <section class="cards" aria-label="Summary">
-    <div class="card" id="card-services"><div class="label">Services</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">monitored</div></div>
-    <div class="card" id="card-up"><div class="label">Operational</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-down"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">failing checks</div></div>
-    <div class="card" id="card-incidents"><div class="label">Incidents</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub">open now</div></div>
+    <div class="card" id="card-services"><div class="label">Services</div><div class="value" data-field="value">—</div><div class="sub" data-field="sub">monitored</div></div>
+    <div class="card" id="card-up"><div class="label">Operational</div><div class="value" data-field="value">—</div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-down"><div class="label">Down</div><div class="value" data-field="value">—</div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-incidents"><div class="label">Incidents</div><div class="value" data-field="value">—</div><div class="sub" data-field="sub">open now</div></div>
   </section>
 
   <section class="panel" id="services-panel" aria-labelledby="services-heading">
@@ -249,7 +276,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     </header>
     <div class="table-wrap stack">
       <table id="services-table">
-        <thead><tr><th>Status</th><th>Service</th><th>Last 30 checks</th><th class="num">Uptime 24h</th><th class="num">Uptime 7d</th></tr></thead>
+        <thead><tr><th scope="col">Status</th><th scope="col">Service</th><th scope="col">Last 30 checks</th><th scope="col" class="num">Uptime 24h</th><th scope="col" class="num">Uptime 7d</th></tr></thead>
         <tbody id="services-body"></tbody>
       </table>
     </div>
@@ -263,7 +290,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     </header>
     <div class="table-wrap stack">
       <table id="incidents-table">
-        <thead><tr><th>Status</th><th>Service</th><th>Incident</th><th>Opened</th><th class="num">Duration</th></tr></thead>
+        <thead><tr><th scope="col">Status</th><th scope="col">Service</th><th scope="col">Incident</th><th scope="col">Opened</th><th scope="col" class="num">Duration</th></tr></thead>
         <tbody id="incidents-body"></tbody>
       </table>
     </div>
@@ -272,8 +299,9 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
 </main>
 <footer class="foot">
   <span>Powered by PulseOps · read-only</span>
-  <span>Refreshes every 30 s · paused services are not listed</span>
+  <span>Refreshes every 30s · paused services are not listed</span>
 </footer>
+<div class="tooltip" id="tooltip" aria-hidden="true" hidden></div>
 <script nonce="__CSP_NONCE__">
 (() => {
   "use strict";
@@ -285,15 +313,20 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   // Without an answer for this long, the last good view is dropped.
   const EXPIRE_MS = 90000;
   const CHECKS = 30;
+  // The dashboard's conventions (§10.2): "99.27%", "2h 5m" with non-breaking spaces, and "—".
+  const NBSP = "\u00a0";
+  const EMPTY = "—";
   const THEME_KEY = "pulseops.theme";
   const THEMES = ["dark", "light"];
+  // The header's colour (--panel), for the browser's own chrome.
+  const THEME_COLORS = { dark: "#0f0f12", light: "#ffffff" };
   const prefersLight = window.matchMedia("(prefers-color-scheme: light)");
 
   // A pinned theme is applied first thing, before anything renders, so the page never flashes.
   const pinnedTheme = storedTheme();
   if (pinnedTheme) document.documentElement.dataset.theme = pinnedTheme;
 
-  const state = { loaded: false, inflight: null, lastLoad: 0, generatedAt: null, expiry: null };
+  const state = { loaded: false, inflight: null, lastLoad: 0, generatedAt: null, expiry: null, beat: null };
 
   const $ = (id) => document.getElementById(id);
 
@@ -348,6 +381,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     toggle.dataset.current = theme;
     toggle.title = `Switch to the ${other} theme`;
     $("theme-label").textContent = theme === "dark" ? "Dark" : "Light";
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = THEME_COLORS[theme];
   }
 
   function setTheme(theme) {
@@ -385,21 +419,25 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
   }
 
-  // "100.00 %" means every check succeeded: anything less stops at 99.99, because two decimals
+  // "100.00%" means every check succeeded: anything less stops at 99.99, because two decimals
   // would turn the API's 99.999 back into 100.
   function percent(value) {
-    if (value === null || value === undefined) return "–";
-    return `${(value < 100 ? Math.min(value, 99.99) : 100).toFixed(2)} %`;
+    if (value === null || value === undefined) return EMPTY;
+    return `${(value < 100 ? Math.min(value, 99.99) : 100).toFixed(2)}%`;
   }
 
   // A duration from the server's own clock (generated_at), so a skewed visitor clock is harmless.
   function duration(fromIso, toIso) {
     const seconds = Math.max(0, Math.round((Date.parse(toIso) - Date.parse(fromIso)) / 1000));
-    if (!Number.isFinite(seconds)) return "–";
-    if (seconds < 60) return `${seconds} s`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)} min`;
-    if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
-    return `${Math.floor(seconds / 86400)} d ${Math.floor((seconds % 86400) / 3600)} h`;
+    if (!Number.isFinite(seconds)) return EMPTY;
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+    if (seconds < 86400) return `${Math.floor(seconds / 3600)}h${NBSP}${Math.floor((seconds % 3600) / 60)}m`;
+    return `${Math.floor(seconds / 86400)}d${NBSP}${Math.floor((seconds % 86400) / 3600)}h`;
+  }
+
+  function plural(count, noun) {
+    return `${count.toLocaleString()}${NBSP}${noun}${count === 1 ? "" : "s"}`;
   }
 
   function uptimeTone(value) {
@@ -456,25 +494,89 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   // so "last check ok" needs every up service's latest check to have succeeded.
   function upCaption(up, failed) {
     if (!up.length) return "none up";
-    if (failed) return `${failed} check${failed === 1 ? "" : "s"} failed`;
+    if (failed) return `${plural(failed, "check")} failed`;
     return up.some((monitor) => !monitor.checks.length) ? "last check n/a" : "last check ok";
+  }
+
+  // One tab stop per service: a slider over its checks, so the arrow keys give what hovering does.
+  const tickChecks = new WeakMap();
+
+  function checkSummary(check) {
+    return `${formatTime(check.checked_at)} · ${check.status === "up" ? "Up" : "Down"}`;
   }
 
   function heartbeat(monitor, outdated) {
     const checks = monitor.checks.slice(-CHECKS);
-    const strip = el("div", { class: "heartbeat", role: "img", "data-stale": outdated });
+    if (!checks.length) return el("div", { class: "beat-note", text: "No checks yet" });
+    const down = checks.filter((check) => check.status !== "up").length;
+    const strip = el("div", {
+      class: "heartbeat", tabindex: "0", role: "slider", "data-stale": outdated, "data-service": monitor.name,
+      "aria-valuemin": 1, "aria-valuemax": checks.length, "aria-valuenow": checks.length, "aria-valuetext": checkSummary(checks[checks.length - 1]),
+      "aria-label": `${monitor.name}, last ${plural(checks.length, "check")}, oldest to newest: ${checks.length - down} up, ${down} down. Use the arrow keys to inspect each check.`,
+    });
     for (let index = checks.length; index < CHECKS; index += 1) strip.append(el("span", { class: "tick" }));
     checks.forEach((check, index) => {
-      strip.append(el("span", {
-        class: "tick", "data-status": check.status, "data-latest": index === checks.length - 1,
-        title: `${formatTime(check.checked_at)} · ${check.status === "up" ? "Up" : "Down"}`,
-      }));
+      const tick = el("span", { class: "tick", "data-status": check.status, "data-latest": index === checks.length - 1 });
+      tickChecks.set(tick, check);
+      strip.append(tick);
     });
-    const down = checks.filter((check) => check.status !== "up").length;
-    strip.setAttribute("aria-label", checks.length
-      ? `Last ${checks.length} checks, oldest to newest: ${checks.length - down} up, ${down} down`
-      : "No checks yet");
     return strip;
+  }
+
+  function showTick(tick) {
+    const tip = $("tooltip");
+    tip.textContent = checkSummary(tickChecks.get(tick));
+    tip.hidden = false;
+    const anchor = tick.getBoundingClientRect();
+    const box = tip.getBoundingClientRect();
+    const left = Math.min(Math.max(8, anchor.left + anchor.width / 2 - box.width / 2), document.documentElement.clientWidth - box.width - 8);
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(anchor.top - box.height - 8 < 8 ? anchor.bottom + 8 : anchor.top - box.height - 8)}px`;
+  }
+
+  function hideTip() {
+    $("tooltip").hidden = true;
+  }
+
+  function inspectBeat(strip, index) {
+    const ticks = Array.from(strip.children).filter((tick) => tickChecks.has(tick));
+    const next = Math.min(Math.max(index, 0), ticks.length - 1);
+    const check = tickChecks.get(ticks[next]);
+    state.beat = { service: strip.dataset.service, checkedAt: check.checked_at };
+    ticks.forEach((tick, position) => tick.toggleAttribute("data-active", position === next));
+    strip.setAttribute("aria-valuenow", String(next + 1));
+    strip.setAttribute("aria-valuetext", checkSummary(check));
+    showTick(ticks[next]);
+  }
+
+  function releaseBeat(strip) {
+    state.beat = null;
+    for (const tick of strip.children) tick.removeAttribute("data-active");
+    hideTip();
+  }
+
+  // A refresh rebuilds the rows: give the inspected strip its focus and its check back.
+  function restoreBeat(beat) {
+    if (!beat) return;
+    const strip = Array.from(document.querySelectorAll(".heartbeat")).find((node) => node.dataset.service === beat.service);
+    if (!strip) return hideTip();
+    const checks = Array.from(strip.children).filter((tick) => tickChecks.has(tick)).map((tick) => tickChecks.get(tick).checked_at);
+    const index = checks.indexOf(beat.checkedAt);
+    strip.focus({ preventScroll: true });
+    inspectBeat(strip, index >= 0 ? index : checks.length - 1);
+  }
+
+  function beatKey(event) {
+    const strip = event.target instanceof Element ? event.target.closest(".heartbeat") : null;
+    if (!strip) return;
+    const position = Number(strip.getAttribute("aria-valuenow")) - 1;
+    const moves = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 };
+    if (event.key in moves) inspectBeat(strip, position + moves[event.key]);
+    else if (event.key === "Home") inspectBeat(strip, 0);
+    else if (event.key === "End") inspectBeat(strip, CHECKS);
+    else if (event.key === "Escape") releaseBeat(strip);
+    else return;
+    event.preventDefault();
   }
 
   function renderOverall(data) {
@@ -489,7 +591,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     const [look, title] = overallView(data);
     overall.dataset.state = look;
     $("overall-title").textContent = title;
-    let detail = total ? `${counts.up} of ${total} service${total === 1 ? "" : "s"} up` : "Services appear here once they are being checked";
+    let detail = total ? `${counts.up} of ${plural(total, "service")} up` : "Services appear here once they are being checked";
     if (counts.down) detail += ` · ${counts.down} down`;
     if (counts.outdated) detail += ` · ${counts.outdated} up when last checked`;
     if (counts.unknown) detail += ` · ${counts.unknown} awaiting a check`;
@@ -503,7 +605,8 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     setCard("card-services", total, total ? "ink" : "neutral", counts.unknown ? `${counts.unknown} awaiting a check` : watched);
     setCard("card-up", counts.up, counts.up ? "good" : "neutral",
       counts.outdated ? `${counts.outdated}${counts.up ? " more:" : ""} no recent data` : upCaption(up, failed));
-    setCard("card-down", counts.down, counts.down ? "critical" : "neutral");
+    setCard("card-down", counts.down, counts.down ? "critical" : "neutral",
+      counts.down ? (counts.down === 1 ? "service failing" : "services failing") : data.stale || counts.outdated ? "none known" : "none failing");
     setCard("card-incidents", data.incidents.length, data.incidents.length ? "critical" : data.stale ? "neutral" : "good");
   }
 
@@ -513,14 +616,16 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
       const [label, tone] = outdated ? ["NO RECENT DATA", "neutral"] : MONITOR_STATES[monitor.status] || MONITOR_STATES.unknown;
       return el("tr", {},
         el("td", { class: "status" }, badge(label, tone)),
-        el("td", { class: "monitor" }, el("div", { class: "m-name", text: monitor.name })),
+        el("td", { class: "monitor" }, el("div", { class: "m-name", translate: "no", text: monitor.name })),
         el("td", {}, heartbeat(monitor, outdated || data.stale || monitor.overdue)),
         el("td", { class: "num", "data-tone": uptimeTone(monitor.uptime_24h), text: percent(monitor.uptime_24h) }),
         el("td", { class: "num", "data-tone": uptimeTone(monitor.uptime_7d), text: percent(monitor.uptime_7d) }),
       );
     });
+    const beat = state.beat;
     $("services-body").replaceChildren(...rows);
     labelCells($("services-table"));
+    restoreBeat(beat);
     $("services-empty").hidden = rows.length > 0;
     $("services-empty").textContent = "No services listed";
     $("services-count").textContent = `${rows.length} listed`;
@@ -575,9 +680,11 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     $("overall").dataset.state = "unavailable";
     $("overall-title").textContent = "Status unavailable";
     $("overall-detail").textContent = message;
-    for (const id of ["card-services", "card-up", "card-down", "card-incidents"]) setCard(id, "–", "neutral");
-    // These two captions count services; the other two are fixed labels.
-    for (const id of ["card-services", "card-up"]) setCard(id, "–", "neutral", "");
+    for (const id of ["card-services", "card-up", "card-down", "card-incidents"]) setCard(id, EMPTY, "neutral");
+    // These captions describe the services; the incidents one is a fixed label.
+    for (const id of ["card-services", "card-up", "card-down"]) setCard(id, EMPTY, "neutral", "");
+    state.beat = null;
+    hideTip();
     $("services-body").replaceChildren();
     $("incidents-body").replaceChildren();
     for (const id of ["services-panel", "incidents-panel"]) $(id).dataset.health = "";
@@ -598,8 +705,8 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     const latest = latestCheckAt(data);
     updated.dataset.state = data.stale ? "stale" : "live";
     if (!data.stale) updated.textContent = `Updated ${new Date(data.generated_at).toLocaleTimeString()}`;
-    else updated.textContent = latest ? `Checks stopped · last check ${duration(latest, data.generated_at)} ago` : "Checks not running yet";
-    updated.title = `Generated ${formatTime(data.generated_at)}; refreshes every ${REFRESH_MS / 1000} s`;
+    else updated.textContent = latest ? `Checks stopped · last check ${duration(latest, data.generated_at)}${NBSP}ago` : "Checks not running yet";
+    updated.title = `Generated ${formatTime(data.generated_at)}; refreshes every ${REFRESH_MS / 1000}s`;
   }
 
   // A page that cannot refresh must not keep saying that all is well. The timer restarts on
@@ -614,14 +721,14 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
       showSkeletons();
       return;
     }
-    showUnavailable(`No answer for ${EXPIRE_MS / 1000} s · last status from ${formatTime(state.generatedAt)}`);
-    showFailed(`No answer for ${EXPIRE_MS / 1000} s`);
+    showUnavailable(`No answer for ${EXPIRE_MS / 1000}s · last status from ${formatTime(state.generatedAt)}`);
+    showFailed(`No answer for ${EXPIRE_MS / 1000}s`);
   }
 
   function showFailed(message) {
     const updated = $("last-updated");
     updated.dataset.state = "error";
-    updated.textContent = `Update failed · retrying in ${REFRESH_MS / 1000} s`;
+    updated.textContent = `Update failed · retrying in ${REFRESH_MS / 1000}s`;
     updated.title = message;
   }
 
@@ -654,6 +761,21 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && Date.now() - state.lastLoad >= REFRESH_MS) load();
   });
+
+  $("services-body").addEventListener("keydown", beatKey);
+  $("services-body").addEventListener("focusin", (event) => {
+    if (event.target.matches(".heartbeat:focus-visible")) inspectBeat(event.target, Number(event.target.getAttribute("aria-valuenow")) - 1);
+  });
+  $("services-body").addEventListener("focusout", (event) => {
+    if (event.target.matches(".heartbeat") && event.target.isConnected) releaseBeat(event.target);
+  });
+  $("services-body").addEventListener("pointerover", (event) => {
+    const tick = event.target instanceof Element ? event.target.closest(".tick") : null;
+    if (tick && tickChecks.has(tick)) showTick(tick);
+  });
+  $("services-body").addEventListener("pointerout", hideTip);
+  document.addEventListener("scroll", hideTip, { capture: true, passive: true });
+  window.addEventListener("resize", hideTip);
 
   renderThemeToggle();
   showSkeletons();

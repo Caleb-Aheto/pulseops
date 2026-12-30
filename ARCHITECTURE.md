@@ -1471,42 +1471,69 @@ dependency. The template is read once at import and shipped in the wheel.
   `clip-path: polygon(...)`, tooltip position) is written through the CSSOM
   (`style.setProperty`, `style.clipPath`), which a nonce-only `style-src` allows; never as a
   `style` attribute string.
-- **Look and motion** (#44, #46). A precision console: flat zinc surfaces, 1 px hairline
-  borders, 3–6 px radii (no pill shapes, glows or gradient blobs), uppercase monospace labels
-  and section headers (`MONITORS · 1 TOTAL · 24H`, `INCIDENTS · 0 OPEN`, `ALERTS · 25 RECENT`), and tabular
-  monospace metrics. Primary actions and switches are monochrome (`#f8fafc` with `#09090b`
-  text in dark, `#09090b` with `#ffffff` text in light); emerald, amber and crimson mark
-  telemetry state only, through static 6 px square indicators. Every colour token is a CSS
-  `light-dark()` pair: the page follows `prefers-color-scheme` until the header **Dark /
-  Light** toggle pins a theme on `<html data-theme>` (kept in `localStorage`, above).
-  Transitions use `cubic-bezier(0.16, 1, 0.3, 1)`; tables and cards show shimmer skeletons
-  until the first load, the Refresh icon spins while a fetch is in flight, and notices are
-  bottom-right toasts that dismiss themselves (the 401 prompt stays until the next successful
-  load). An empty table shows one full-width line of text under its header.
-  `prefers-reduced-motion: reduce` stops every animation.
+- **Look and motion** (#44, #46). A precision console: flat zinc surfaces, 1 px hairline borders,
+  3–6 px radii (no pill shapes, glows or gradient blobs), uppercase monospace labels and section
+  headers (`MONITORS · 1 TOTAL · 24H`, `INCIDENTS · 0 OPEN`, `ALERTS · 25 RECENT`), and tabular
+  monospace metrics. Primary actions and switches are monochrome (`#f8fafc` with `#09090b` text in
+  dark, `#09090b` with `#ffffff` text in light); emerald, amber and crimson mark telemetry state
+  only, through static 6 px square indicators. Every colour token is a CSS `light-dark()` pair. In
+  light the canvas (`--bg`) is a grey that sets the white panels (`--panel`) apart; in dark the
+  two are close and the panel's hairline does that. Text tokens (`--ink`, `--ink-2`, `--ink-3` and
+  the four tones) keep at least 4.5:1 and control borders (`--control`) at least 3:1 on every
+  surface, as do the `AUD001`–`AUD007` badges on their own tint; a test computes these ratios from
+  the shipped tokens. `--line` and `--line-strong` are hairlines for structure, never the only
+  edge of a control. The KPI dividers are the strip's background seen through 1 px gaps. The page
+  follows `prefers-color-scheme` until the header **Dark / Light** toggle pins a theme on
+  `<html data-theme>` (kept in `localStorage`, above). Transitions use `cubic-bezier(0.16, 1, 0.3, 1)`;
+  tables and cards show shimmer skeletons until the first load, the Refresh icon spins while a
+  fetch is in flight, and notices are bottom-right toasts that dismiss themselves (the 401 prompt
+  stays until the next successful load). An empty table shows one full-width line of text under
+  its header. `prefers-reduced-motion: reduce` stops every animation. Focus is a 2 px outline,
+  which forced-colors mode keeps; there the state marks fall back to system colours.
+- **Page basics.** A skip link to `#main` comes first, `theme-color` follows the theme in use,
+  every column header has `scope="col"`, and dialogs contain their own scrolling.
+- **Units.** One convention here and on `/status`: `99.27%`, `68d`, `2h 5m`, `1m ago`, `1,093 ms`,
+  the inner spaces non-breaking and the figures tabular; nouns agree with their number
+  (`1 check`, `3 checks`), and an empty value is always an em dash (`—`).
 - **Header and type** (#52). The tab title is `PulseOps`. The header shows the pulse mark and a
   19 px, weight 700, `-0.02em` `PulseOps` wordmark, with no version subtitle, then the token
   bar, a **Status page** link (`href="status"`, new tab, `rel="noopener noreferrer"`) and the
-  theme toggle. Panel headings are 12 px / 700, KPI labels, table headers, window tabs and the
-  toolbar label 600 in the secondary ink (`--ink-2`), filter pills 600 and monitor names
-  13.5 px / 600, in both themes.
-- **Responsive** (#52). Desktop (> 1100 px) is unchanged: seven KPI cells in one row and full
-  tables. At `≤ 1100 px` the KPI strip has 4 columns with **System readiness** spanning two (two
+  theme toggle, every control 28 px high. Type has five sizes: labels 11 px, data 12 px, body
+  13 px, titles 15 px and KPI values 26 px (`--fs-*`); space follows 4 px steps (`--sp-*`). Panel
+  headings are 12 px / 700, KPI labels, table headers, window tabs and the toolbar label 600 in
+  the secondary ink (`--ink-2`), filter pills 600 and monitor names 13 px / 600, in both themes.
+- **Responsive** (#52). Desktop (≥ 1280 px) shows seven KPI cells in one row and full tables, with
+  no sideways scrolling in Monitors. From 769 to 1279 px **Pause / Resume** and **Edit** move into
+  the row menu and the monitor column stays in view while a table scrolls; a table wider than its
+  panel says `Scroll sideways for more columns` and shades the edge that hides some. The Checks
+  drawer is always as wide as the visible panel, so its chart is never cut off. Long names and
+  URLs end in an ellipsis, with the full value in the tooltip and on keyboard focus.
+  At `≤ 1100 px` the KPI strip has 4 columns with **System readiness** spanning two (two
   even rows) and the header and toolbar wrap. At `≤ 768 px` the header stops being sticky, and
   the Monitors, Incidents, Alerts and Live audit reports tables (each in a
   `<div class="table-wrap stack">`) become stacked rows: the header row is visually hidden and
   each cell sits under its column label, which the script copies from the `<th>` text into
   `data-label` after every render (`labelCells`) and CSS shows with `content: attr(data-label)`.
-  The monitor name heads each row, actions wrap as 30 px buttons, and drawers stay full width
+  The monitor name heads each row, actions wrap as 32 px buttons, and drawers stay full width
   (the Checks drawer's own runs table scrolls sideways inside its card). At `≤ 560 px` the KPI
-  strip has 2 columns. No width from 390 px up scrolls the page sideways.
+  strip has 2 columns. No width from 375 px up scrolls the page sideways.
+- **Row menu and confirmation.** **Delete** is never beside the everyday actions: it sits in each
+  row's **⋯** menu (`role="menu"`; arrow keys, Home, End and Esc). It asks first in the page's own
+  `alertdialog`, which names the monitor and says that its checks and incidents go with it.
+  **Cancel** has the focus; Esc and the backdrop also mean no.
 - **Edit** (#54). Each monitor row, and each stacked card on phones, has an **Edit** action
-  between **Pause / Resume** and **Checks**: a plain monochrome button like **Check now**. It
+  between **Pause / Resume** and **Checks** (in the row menu from 769 to 1279 px): a plain
+  monochrome button like **Check now**. It
   opens the **Add monitor** modal in edit mode (`data-mode="edit"`): the title reads **Edit
   monitor**, the presets are hidden, the submit button reads **Save changes**, and the form is
   pre-filled from the row's `MonitorRead`: name, URL, method, interval, timeout, expected codes
   (`200, 204`), keyword and a **Verify TLS certificate** switch (`verify_tls`, also on the add
-  form, checked by default). Saving compares each field with the values the modal opened with
+  form, checked by default). A closed **Redirects and incident rules** section, on both forms,
+  holds `follow_redirects`, `failure_threshold`, `recovery_threshold` and
+  `reopen_cooldown_seconds`. The timeout takes any fraction the API stores (`2.25`). Each problem,
+  found by the form or by the API, shows under its field and is tied to it by `aria-describedby`;
+  focus moves to the first. Esc, the backdrop and **✕** ask before they discard edits; **Cancel**
+  closes at once. Saving compares each field with the values the modal opened with
   and sends only the changed ones to the unchanged row 6, `PATCH /api/v1/monitors/{monitor_id}`
   (`MonitorUpdate`): a cleared keyword is sent as `null`, so a field edited elsewhere in the
   meantime is never overwritten, and an unchanged form closes with a `No changes to <name>.`
@@ -1526,11 +1553,11 @@ dependency. The template is read once at import and shipped in the wheel.
 
 | Panel | Data (rows of §10) | Actions |
 |---|---|---|
-| Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a status tag, the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. The tag reads **Connected** only after a load succeeded (`Token saved · checking…` before that), `API error · HTTP <status>` when the API answered with an error, `Unexpected response` when the answer was not the API's, and `Unreachable` only when there was no HTTP answer. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
+| Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a status tag whose menu holds the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. The tag reads **Connected** only after a load succeeded (`Token saved · checking…` before that), `API error · HTTP <status>` when the API answered with an error, `Unexpected response` when the answer was not the API's, and `Unreachable` only when there was no HTTP answer. An API without a token reads `Connected · no token needed` and has no menu. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
-| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `open incident`, `not scheduled`; **Last audit** shows the report's age, `5 min ago`), and are empty until data loads; the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
-| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, green for success and red for every failed outcome, timeouts included, with a hover tooltip of time, HTTP status and latency); **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Edit** (6, #54: the monitor modal pre-filled, only changed fields sent; errors shown in the modal), **Checks** (expand / collapse the drawer), **Delete** (7, only after a browser `confirm()` naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
-| Incidents | the 25 newest by the row 13 order (open first) | **Acknowledge** (15) on open, unacknowledged incidents |
+| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `monitor failing`, `not scheduled`; **Last audit** shows the report's age, `5m ago`), and are empty until data loads; the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
+| Monitors | all pages of row 3; uptime % and p50/p95/p99 latency per monitor over the chosen window (12, `window=1h\|24h\|7d\|30d`); a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (11, `limit=30`: the latest 30 runs of any trigger, oldest left, a short green bar for success and a tall red bar broken in two for every failed outcome, timeouts included; one `role="slider"` per row, so the arrow keys give the same time, HTTP status and latency as hovering; `Checks not loaded` when its request failed, `No checks yet` when there are none); p95 leads p50 and p99, and a p95 or p99 of 1,000 ms or more is amber; **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from the same page of runs: a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs. When a few checks (a 10 s timeout) run far above the rest, the axis follows the rest and those checks sit in an off-scale band, marked by triangles, counted in the legend and labelled with the slowest real value | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Edit** (6, #54: the monitor modal pre-filled, only changed fields sent; errors shown in the modal), **Checks** (expand / collapse the drawer), **Delete** (7, in the row menu, only after the confirmation dialog naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
+| Incidents | the 25 newest by the row 13 order (open first), each with its **Duration** (so far, by the server's clock, while open). When more are stored a line says `Showing 25 of 31 incidents.` and counts any open one left out | **Acknowledge** (15) on open, unacknowledged incidents |
 | Alerts (#50) | the 25 newest webhook deliveries (20) as `TIME`, `EVENT`, `MONITOR`, `STATUS`, `ATTEMPTS`, `HTTP`, `DETAIL` (title, plus the error summary when it failed), headed `ALERTS · <N> RECENT`; `No alert deliveries recorded` when empty | **Test alert** (21): disabled with a `Sending…` label until the delivery, retries included, ends; the outcome is a toast (delivered with its HTTP status and attempts, failed with its summary, or how to configure `PULSEOPS_ALERT_WEBHOOK_URL` on `webhook_not_configured`), then the panels refresh |
 | Live audit reports | the 20 newest reports (17), from uploads and live-watcher batches alike, headed `LIVE AUDIT REPORTS · <N> TOTAL`, or `· 20 NEWEST OF <N>` with a coverage line when there are more (below); findings on demand (18), grouped critical → warning → info, each with a colour-coded rule badge (`AUD001`–`AUD007`) | Severity filter pills **All / Critical / Warning / Info**; upload form with a drag-and-drop zone (16: `file`, `log_format`, optional `monitor_id`) |
 
@@ -1538,16 +1565,21 @@ Derived values, computed in the browser only:
 
 - **Up / Down** count enabled monitors whose `status` is `up` / `down`. **Paused** counts
   `enabled=false` monitors whatever their last status.
+- The **Down** caption matches its number: `monitor failing`, `monitors failing`, `none failing`,
+  or `none known` while some monitor is not current. Only the **Incidents** card counts incidents.
 - Incidents have no stored severity. The badge is **critical** for an open, unacknowledged
-  incident, **warning** for an open, acknowledged one and **ok** once resolved.
+  incident and **warning** for an open, acknowledged one; a resolved incident shows `—`.
+- **Incidents** is captioned `<n> acked` while some are open, `<n> acked in list` when not every
+  open incident is among the 25 loaded (acknowledgements are known only for those), and
+  `<n> recorded` with none open.
 - The **Up** caption reads `last check ok` only when the latest check of every up monitor
   succeeded. A monitor stays `up` while its failures are below the threshold (§8.3), so the caption
-  is `<n> check(s) failed` when an up monitor has a failing streak or its newest run (any trigger)
+  is `<n> checks failed` when an up monitor has a failing streak or its newest run (any trigger)
   failed, `last check n/a` when a latest check is not known, and `none up` when no monitor is up.
   The **UP** badge of a monitor in a failing streak says in its tooltip how far it is from an
   incident.
-- **Uptime** shows two decimals and reads `100.00 %` only when every probe in the window
-  succeeded, by the probe counts of row 12; anything less shows at most `99.99 %`.
+- **Uptime** shows two decimals and reads `100.00%` only when every probe in the window
+  succeeded, by the probe counts of row 12; anything less shows at most `99.99%`.
 - **Latest audit severity** is the `max_severity` of the newest report when it has a result. A
   `failed` report shows `FAILED` (crimson), an unfinished one `RUNNING`, and a completed one without
   a single parsed line and without findings `NO DATA`. Those three show `UNKNOWN` in the severity
@@ -1574,7 +1606,9 @@ dropped, so an action's result always shows. One refresh costs five list request
 than 20 audit reports are stored), one request per 200 monitors, one uptime request per monitor
 (each at most three SQL statements, §8.5) and one probe-runs request (`limit=30`) per monitor,
 which feeds both its heartbeat bar and its
-drawer. Changing the time window triggers an immediate refresh.
+drawer. Changing the time window triggers an immediate refresh. Until it lands the table keeps the
+old window's figures, still readable in the secondary ink, under a moving line; the headings keep
+naming that window and the panel reads `24h · loading 7d…` (`aria-busy`).
 
 A refresh patches the Monitors, Incidents and Live audit reports rows in place, matched by
 `data-key` (`patchRows`), so keyboard focus, an open **Evidence** block and a busy row action
@@ -1585,8 +1619,9 @@ time, outcome, HTTP status and latency. Its points are spaced in proportion to `
 pause shows as a gap; the pointer inspects the nearest check, and the two axis labels include the
 date when the checks span more than one local day.
 
-A failed refresh keeps the last good data and never looks current: the update line turns crimson
-and reads `Update failed · data from <time>`, its square is green only beside loaded, current data
+A failed refresh keeps the last good data and never looks current: KPI values and figures drop to
+the secondary ink, badges lose their fill, successes in the heartbeats lose their green, and the
+update line turns crimson and reads `Update failed · data from <time>`, its square is green only beside loaded, current data
 with **Auto 10s** on (grey beside `Not loaded yet`), and a time window that could not be loaded falls
 back to the one on screen. Before a first successful load the tables read `Could not load data ·
 press Refresh`; only a `401` or **Disconnect** asks for a token there. **System readiness** reads
@@ -1599,12 +1634,13 @@ browser clock is harmless. Amber means "not being checked", red means "failed":
 | State | Readiness card | Rows | Update line |
 |---|---|---|---|
 | Worker `ok` | `Ready`, green | as stored | `Updated <time>`, green with **Auto 10s** on |
-| Worker `stale` | `Worker stale` · `seen 4 min ago`, amber | up rows become `STALE` | `Checks stopped · worker last seen …`, amber |
+| Worker `stale` | `Worker stale` · `seen 4m ago`, amber | up rows become `STALE` | `Checks stopped · worker last seen …`, amber |
 | Worker `never` | `No worker` · `never seen`, amber | up rows become `STALE` | `Checks not running · no worker seen`, amber |
 | `/readyz` failed | `Unknown` or `Not ready`, red | up rows become `STALE` | `Loaded <time> · worker state unknown`, amber |
 | Monitor `overdue` | unchanged | an up row becomes `STALE`; **Last check** turns amber and adds `overdue` | unchanged |
 
-`DOWN` and `UNKNOWN` rows keep their badge. Heartbeat bars of rows that are not current are dimmed.
+`DOWN` and `UNKNOWN` rows keep their badge. In heartbeat bars of rows that are not current
+(and of paused monitors) successes turn grey; failures stay red.
 `STALE` monitors leave the **Up** count, whose caption then says where they went (`2 more stale`,
 or `3 stale` with none up); **Monitors** reads `N enabled · M unknown`, and its tooltip lists up,
 stale, down and unknown, which always add up to the enabled count. The Monitors panel is green only
@@ -1652,18 +1688,20 @@ third-party asset, read once at import.
   dashboard), an overall banner (`All systems operational`, `Degraded service`, `Major outage`,
   one of the `unknown` titles below, or `Status unavailable` without a current answer, when both
   tables read `Unknown · the status could not be loaded`), four KPI cells (services,
-  operational, down, open incidents; the **Operational** caption follows the §10.2 **Up** rule over
+  operational, down, open incidents; the **Down** caption matches its number, `service failing` or
+  `services failing`; the **Operational** caption follows the §10.2 **Up** rule over
   the listed scheduled checks, and the banner line counts up services whose latest check failed), a **Services** table (status, name, 30-tick heartbeat,
-  uptime 24 h and 7 d, `100.00 %` only for exactly 100) and an **Incidents** table (status, service, title, opened, duration
-  counted from `generated_at`, so a skewed visitor clock is harmless). Same design system as
-  §10.2 and the same `≤ 1100 px` / `≤ 768 px` / `≤ 560 px` responsive rules (2-column KPI and
+  uptime 24 h and 7 d, `100.00%` only for exactly 100) and an **Incidents** table (status, service, title, opened, duration
+  counted from `generated_at`, so a skewed visitor clock is harmless). The heartbeat has the
+  dashboard's shapes and arrow keys, telling each check's time and state. Same design system, units and
+  page basics as §10.2 (each page carries its own copy of the tokens, kept equal by a test) and the same `≤ 1100 px` / `≤ 768 px` / `≤ 560 px` responsive rules (2-column KPI and
   stacked tables on phones).
 - **Unknown status** (§8.7). The banner says why, first match wins: `No services monitored`;
   `Status unknown: checks have stopped` (`stale`, with earlier checks; amber); `Some checks are
   delayed` (an `overdue` monitor; amber); `Waiting for new checks` (earlier checks but no up
   monitor, such as just after a worker restart); `Waiting for the first checks`. A known outage
   keeps its title and its line adds `checks have stopped`. An up service that is not current reads
-  `NO RECENT DATA`, leaves the **Operational** count (`2 no recent data`, or `1 more: no recent data` beside a non-zero count) and has a dimmed
+  `NO RECENT DATA`, leaves the **Operational** count (`2 no recent data`, or `1 more: no recent data` beside a non-zero count) and has a grey
   heartbeat; **Services** reads `N awaiting a check` when some are `unknown`,
   else `not being checked` with `stale`. With `stale` the
   update line is amber and gives the age of the newest check, counted from `generated_at`.
