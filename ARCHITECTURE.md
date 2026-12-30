@@ -157,7 +157,7 @@ against a set of deterministic rules.
 | Telemetry | API/CLI → `UptimeService.summarize(monitor, window)` → SQL over `probe_runs` + `incidents` |
 | Alert | `ProbeService.run_scheduled()` (OPEN / REOPEN / RESOLVE, or a worse TLS alert level) or `LogWatcher.poll_once()` (warning or critical report) → `AlertOutboxService.enqueue()` **in the same transaction** → one `alert_outbox` row → worker job `alert_dispatch` every 5 s → `POST` to `PULSEOPS_ALERT_WEBHOOK_URL`, retried for hours on transient failures → one `alert_deliveries` row (§8.6) |
 | Test alert | API `POST /alerts/test`, CLI `alert test` or the dashboard's **Test alert** → `AlertDeliveryService.send_test()` → up to 3 quick attempts, awaited, never queued → one `alert_deliveries` row, returned (§8.6) |
-| Public status | Browser `GET /status` (static page, no auth) → the page's script calls `GET /api/v1/public/status` anonymously every 30 s → `PublicStatusService.snapshot()` → six read-only statements: the worker's heartbeat; enabled monitors' ids, names, states and schedules; 24 h and 7 d scheduled-run counts; the latest 30 scheduled outcomes; open incidents (§10.3) |
+| Public status | Browser `GET /status` (static page, no auth) → the page's script calls `GET /api/v1/public/status` anonymously every 30 s → `PublicStatusService.snapshot()` → six read-only statements: the worker's heartbeat; enabled monitors' ids, names, states and schedules; 24 h and 7 d scheduled-run counts; the latest 30 scheduled outcomes (one statement per 500 monitors); open incidents (§10.3) |
 | Worker heartbeat | Worker job `heartbeat` every 15 s → `WorkerHeartbeatService.beat()` → the one `worker_heartbeats` row → read by `/readyz`, `GET /api/v1/public/status` and `GET /api/v1/alerts/status`, which judge its age (§8.7) |
 | Web dashboard | Browser `GET /dashboard` (static page, no auth) → the page's script calls `/readyz` and `/api/v1/*` with `Authorization: Bearer <token>` from `sessionStorage` (or `localStorage` when remembered) → the same routers and services as any API client (§10.2) |
 
@@ -255,9 +255,11 @@ fails CI.
 ```text
 pulseops/
 ├── .github/
-│   ├── workflows/ci.yml              # ruff, pytest (SQLite + Postgres), image + Compose smoke test
+│   ├── workflows/ci.yml              # ruff, pytest (SQLite + Postgres), image + Compose and browser smoke tests
 │   ├── workflows/release.yml         # v* tag → GHCR image with provenance + SBOM
 │   ├── scripts/docker-checks.sh      # image and Compose checks run by the CI docker job
+│   ├── scripts/browser_smoke.py      # headless Chromium checks run by the CI browser job (§16),
+│   │                                 #   with its own locked Playwright (browser_smoke.py.lock)
 │   ├── dependabot.yml                # weekly uv, docker, docker-compose, github-actions updates
 │   │                                 #   (no postgres majors: it stays on 17-alpine)
 │   ├── CODEOWNERS
@@ -1588,13 +1590,15 @@ dependency. The template is read once at import and shipped in the wheel.
 - **Header and type** (#52). The tab title is `PulseOps`. The header shows the pulse mark and a
   19 px, weight 700, `-0.02em` `PulseOps` wordmark, with no version subtitle, then the token
   bar, a **Status page** link (`href="status"`, new tab, `rel="noopener noreferrer"`) and the
-  theme toggle, every control 28 px high. Type has five sizes: labels 11 px, data 12 px, body
-  13 px, titles 15 px and KPI values 26 px (`--fs-*`); space follows 4 px steps (`--sp-*`). Panel
+  theme toggle, every control 28 px high. Type has six sizes: labels 11 px, data 12 px, body
+  13 px, titles 15 px, KPI words 18 px (`READY`, `CRITICAL`) and KPI figures 26 px (`--fs-*`);
+  space follows 4 px steps (`--sp-*`). Panel
   headings are 12 px / 700, KPI labels, table headers, window tabs and the toolbar label 600 in
   the secondary ink (`--ink-2`), filter pills 600 and monitor names 13 px / 600, in both themes.
 - **Responsive** (#52). Desktop (≥ 1280 px) shows seven KPI cells in one row and full tables, with
-  no sideways scrolling in Monitors. From 769 to 1279 px **Pause / Resume** and **Edit** move into
-  the row menu and the monitor column stays in view while a table scrolls; a table wider than its
+  no sideways scrolling in Monitors. KPI words never wrap: from 1101 to 1279 px, where the seven
+  cells are narrow, they step down to 15 px. From 769 to 1279 px **Pause / Resume** and **Edit**
+  move into the row menu and the monitor column stays in view while a table scrolls; a table wider than its
   panel says `Scroll sideways for more columns` and shades the edge that hides some. The Checks
   drawer is always as wide as the visible panel, so its chart is never cut off. Long names and
   URLs end in an ellipsis, with the full value in the tooltip and on keyboard focus.
@@ -1645,7 +1649,7 @@ dependency. The template is read once at import and shipped in the wheel.
 |---|---|---|
 | Header | n/a | Connect / Disconnect, **Remember token on this device**. Once a token is saved the bar collapses to a status tag whose menu holds the Remember switch and Disconnect; it expands again on a `401` or after Disconnect. The tag reads **Connected** only after a load succeeded (`Token saved · checking…` before that), `API error · HTTP <status>` when the API answered with an error, `Unexpected response` when the answer was not the API's, and `Unreachable` only when there was no HTTP answer. An API without a token reads `Connected · no token needed` and has no menu. **Status page** link (§10.3, #52). **Dark / Light** theme toggle |
 | Toolbar | n/a | **Time window** `1h` / `24h` / `7d` / `30d` (default `24h`, kept per tab in `sessionStorage`), **Auto 10s** switch, **Refresh** (its icon spins while a fetch is in flight) |
-| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`last check ok`, `monitor failing`, `not scheduled`; **Last audit** shows the report's age, `5m ago`), and are empty until data loads; the full explanation, and the audit's source and exact time, sit in tooltips (#50) | n/a |
+| Summary cards | readiness (2); monitors, up, down and paused (3); open incidents (13, `status=open`); latest audit severity (17). Captions stay short enough to never clip mid-word at 1366 px (`worker active`, `last check ok`, `monitor failing`, `not scheduled`; **Last audit** shows the report's age, `5m ago`), and are empty until data loads; the full explanation, the Alembic revision (on **System readiness**), and the audit's source and exact time, sit in tooltips (#50) | n/a |
 | Monitors | all pages of row 24, which carry each monitor, its uptime % and p50/p95/p99 latency over the chosen window (`window=1h\|24h\|7d\|30d`) and its latest runs; a compact **TLS** column (#48) from `tls_expires_at` / `tls_alert_level`; `last_probe_at`; a **heartbeat bar** per monitor (its `recent_runs`: the latest 30 runs of any trigger, oldest left, a short green bar for success and a tall red bar broken in two for every failed outcome, timeouts included; one `role="slider"` per row, so the arrow keys give the same time, HTTP status and latency as hovering; `No checks yet` when there are none); p95 leads p50 and p99, and a p95 or p99 of 1,000 ms or more is amber; **Checks** drawer on demand, headed by the exact TLS expiry (`TLS CERTIFICATE · EXPIRES 2027-02-22 23:53:08 UTC · 64 DAYS LEFT`, or why there is none), then from its own page of full runs (11, `limit=30`, read only while the drawer is open): a response-time chart of `duration_ms` over those 30 runs with p50/p95/p99 pills and hover / arrow-key inspection, above the ten newest runs. When a few checks (a 10 s timeout) run far above the rest, the axis follows the rest and those checks sit in an off-scale band, marked by triangles, counted in the legend and labelled with the slowest real value | **Check now** (10, `Retry-After` shown on 429), **Pause / Resume** (8, 9), **Edit** (6, #54: the monitor modal pre-filled, only changed fields sent; errors shown in the modal), **Checks** (expand / collapse the drawer), **Delete** (7, in the row menu, only after the confirmation dialog naming the monitor; runs and incidents cascade), **Add monitor** (4, in a modal with **Healthz**, **Web Page** and **REST API** presets that only fill the form; problem+json errors shown in the modal) |
 | Incidents | the 25 newest by the row 13 order (open first), each with its **Duration** (so far, by the server's clock, while open). When more are stored a line says `Showing 25 of 31 incidents.` and counts any open one left out | **Acknowledge** (15) on open, unacknowledged incidents |
 | Alerts (#50) | the 25 newest webhook deliveries (20) as `TIME`, `EVENT`, `MONITOR`, `STATUS`, `ATTEMPTS`, `HTTP`, `DETAIL` (title, plus the error summary when it failed), headed `ALERTS · <N> RECENT`. A line above them (25) says what keeps alerts from going out, first match: `Alerts are not being sent · worker not running` (or `no worker has reported yet`), `Webhook state unknown · update and restart the worker`, `No webhook configured on the worker` (adding `only the API has one: Test alert works, but real alerts are not sent` when so), then `2 alerts waiting · oldest 4m ago · HTTP 503 Service Unavailable`, then that only the worker has a webhook. The first three add the waiting alerts when there are any. Empty reads `Webhook configured · no recent deliveries` when nothing is wrong, else `No recent deliveries`. The panel is green only while alerts can go out | **Test alert** (21): sent by the API, not the worker; disabled with a `Sending…` label until the delivery, retries included, ends; the outcome is a toast (delivered with its HTTP status and attempts, failed with its summary, or how to configure `PULSEOPS_ALERT_WEBHOOK_URL` on `webhook_not_configured`), then the panels refresh |
@@ -1723,7 +1727,7 @@ browser clock is harmless. Amber means "not being checked", red means "failed":
 
 | State | Readiness card | Rows | Update line |
 |---|---|---|---|
-| Worker `ok` | `Ready`, green | as stored | `Updated <time>`, green with **Auto 10s** on |
+| Worker `ok` | `Ready` · `worker active`, green | as stored | `Updated <time>`, green with **Auto 10s** on |
 | Worker `stale` | `Worker stale` · `seen 4m ago`, amber | up rows become `STALE` | `Checks stopped · worker last seen …`, amber |
 | Worker `never` | `No worker` · `never seen`, amber | up rows become `STALE` | `Checks not running · no worker seen`, amber |
 | `/readyz` failed | `Unknown` or `Not ready`, red | up rows become `STALE` | `Loaded <time> · worker state unknown`, amber |
@@ -1763,10 +1767,11 @@ third-party asset, read once at import.
   incidents are left out entirely**, the usual status-page behaviour for a service that is not
   being watched, so an internal monitor can be hidden by pausing it. Monitor **names are
   public** on this page.
-- **Cost.** At most six SQL statements per request, whatever the number of monitors: the
+- **Cost.** At most six SQL statements per request for up to 500 enabled monitors: the
   worker's heartbeat, the enabled monitors (id, name, status and schedule only), one grouped count per window, one `UNION ALL` of
   per-monitor `LIMIT 30` queries on the `(monitor_id, started_at)` index, and the open
-  incidents. With no enabled monitor only the first two run. Responses carry
+  incidents. SQLite allows 500 terms in one compound `SELECT`, so every further 500 monitors add
+  one more `UNION ALL` statement. With no enabled monitor only the first two run. Responses carry
   `Cache-Control: max-age=15` (no `public`, so a shared cache never reuses it for a request with
   credentials).
 - **Auth and switch.** Both routes are unauthenticated even with `PULSEOPS_API_TOKEN` set:
@@ -2153,7 +2158,8 @@ reused by new rows.
   latency, TLS detail, audit, delivery or setting, enforced by reading only those columns and by
   leakage tests. Monitor names are therefore public: name monitors accordingly, pause one to
   hide it, or set `PULSEOPS_PUBLIC_STATUS_ENABLED=false`. The route has no rate limit; each
-  request costs at most six statements, and `max-age=15` lets a reverse proxy absorb bursts.
+  request costs at most six statements (one more per 500 monitors beyond the first 500), and
+  `max-age=15` lets a reverse proxy absorb bursts.
 - **Alert webhook** (§8.6): the URL is a secret (chat webhook URLs carry their token in the
   path): it is a `SecretStr`, never logged and scrubbed from log lines. Redirects are not
   followed, so a webhook cannot bounce alerts to another host. Payloads carry no finding
@@ -2202,9 +2208,10 @@ reused by new rows.
 | Worker | `tests/worker/` | APScheduler with `start(paused=True)` + direct job invocation | Reconcile diffing, error isolation, no real sleeps |
 | API | `tests/api/` | `httpx.AsyncClient(transport=ASGITransport(app))` | Every row of §10, including problem+json shapes and auth |
 | Dashboard | `tests/api/routers/test_dashboard.py` | ASGI client + stdlib `html.parser` | Headers and CSP nonce, open route vs. `/api/v1` auth, no external assets, inline handlers or HTML sinks, every scripted call in the OpenAPI, `localStorage` only for an opted-in token and the theme, `confirm()` before delete, design-system rules (radii, indicators, monochrome actions, empty states), the Alerts panel and **Test alert** states, short KPI captions, the #52 title, favicon, wordmark, Status page link, type weights and responsive breakpoints, the #54 **Edit** action (position, prefill from `MonitorRead`, changed-fields-only `PATCH` against the OpenAPI `MonitorUpdate` body, errors in the modal, reset for the next add). The layout (no sideways scroll at 390, 768, 1366 and 1440 px in both themes) and the edit flow are checked in headless Chromium before a UI PR, outside the suite (no browser dependency, no localhost services in tests) |
-| Public status | `tests/domain/test_public_status.py`, `tests/services/test_public_status.py`, `tests/api/routers/test_public.py`, `test_status_page.py`, `test_favicon.py` | real DB, statement counter, ASGI client + `html.parser` | §10.3: overall-status table, enabled-only listing, uptime windows and triggers, the 30 checks oldest first, name-only incident titles, stale worker and overdue monitors, six statements whatever the monitor count, exact payload fields, leakage of URLs, tokens, errors, codes, latencies, audits, deliveries and paused monitors, anonymous with a token set, the off switch, the page's headers, nonce, sinks, theme-only `localStorage`, one public call site, 30 s refresh, responsive rules, the favicon's headers and inert SVG |
+| Public status | `tests/domain/test_public_status.py`, `tests/services/test_public_status.py`, `tests/api/routers/test_public.py`, `test_status_page.py`, `test_favicon.py` | real DB, statement counter, ASGI client + `html.parser` | §10.3: overall-status table, enabled-only listing, uptime windows and triggers, the 30 checks oldest first, name-only incident titles, stale worker and overdue monitors, six statements up to 500 monitors and a full answer beyond them, exact payload fields, leakage of URLs, tokens, errors, codes, latencies, audits, deliveries and paused monitors, anonymous with a token set, the off switch, the page's headers, nonce, sinks, theme-only `localStorage`, one public call site, 30 s refresh, responsive rules, the favicon's headers and inert SVG |
 | CLI | `tests/cli/` | `typer.testing.CliRunner` (sync tests) | Exit codes in §9.1, `--json` output parses |
 | Architecture | `tests/test_architecture.py` | `ast` | §4 import rules |
+| Browser smoke | `.github/scripts/browser_smoke.py`, the CI `browser` job; outside the suite | Playwright (locked beside the script, not in `pyproject.toml`), headless Chromium | A real server with its embedded worker on a throwaway SQLite file, one monitor and one audited fixture log. `/dashboard` and `/status`, light and dark, at 1280 and 375 px: expected headlines, no console or page error (CSP violations included), no sideways scroll, no clipped KPI card |
 
 The coverage gate is 85 % line+branch in CI (`--cov`). `filterwarnings = error` is on: a
 deprecation warning is a failing test.

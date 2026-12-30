@@ -46,7 +46,7 @@
       "title": "Slow p95 latency"
     },
     {
-      "detail": "5 request(s) targeted sensitive paths.",
+      "detail": "5 requests targeted sensitive paths.",
       "evidence": {
         "clients": [
           {

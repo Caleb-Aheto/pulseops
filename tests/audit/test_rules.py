@@ -151,6 +151,28 @@ def test_error_burst_reports_the_worst_minutes_first_and_at_most_ten():
     assert listed[1]["minute"] == "2026-12-01T10:09:00+00:00"
 
 
+@pytest.mark.parametrize(
+    ("bursts", "expected"),
+    [
+        (
+            1,
+            "1 minute had at least 20 5xx responses making up at least 50.00% of its requests.",
+        ),
+        (
+            2,
+            "2 minutes had at least 20 5xx responses making up at least 50.00% of their requests.",
+        ),
+    ],
+)
+def test_error_burst_detail_agrees_with_the_number_of_minutes(bursts: int, expected: str):
+    minutes = {T0 + timedelta(minutes=i): MinuteBucket(20, 20) for i in range(bursts)}
+
+    finding = error_burst(_ctx(_summary(minutes=minutes)))
+
+    assert finding is not None
+    assert finding.detail == expected
+
+
 def test_error_burst_does_not_fire_without_minutes():
     assert error_burst(_ctx()) is None
 
@@ -207,6 +229,22 @@ def test_sensitive_path_scan_fires_on_a_single_request():
     }
 
 
+@pytest.mark.parametrize(
+    ("requests", "expected"),
+    [
+        (1, "1 request targeted a sensitive path."),
+        (2, "2 requests targeted sensitive paths."),
+    ],
+)
+def test_sensitive_path_scan_detail_agrees_with_the_number_of_requests(
+    requests: int, expected: str
+):
+    finding = sensitive_path_scan(_ctx(_summary(sensitive_paths={"/.env": requests})))
+
+    assert finding is not None
+    assert finding.detail == expected
+
+
 def test_sensitive_path_scan_evidence_is_capped_at_ten_items():
     summary = _summary(
         sensitive_paths={f"/.env{i}": 1 for i in range(15)},
@@ -246,6 +284,22 @@ def test_noisy_client_thresholds(
     finding = noisy_client(_ctx(summary))
 
     assert (finding.severity if finding else None) == expected
+
+
+@pytest.mark.parametrize(
+    ("clients", "expected"),
+    [
+        ({"a": 400}, "1 client sent at least 25.00% of 1000 requests."),
+        ({"a": 400, "b": 300}, "2 clients each sent at least 25.00% of 1000 requests."),
+    ],
+)
+def test_noisy_client_detail_agrees_with_the_number_of_clients(
+    clients: dict[str, int], expected: str
+):
+    finding = noisy_client(_ctx(_summary(status_codes=_codes(1000), clients=clients)))
+
+    assert finding is not None
+    assert finding.detail == expected
 
 
 def test_noisy_client_ignores_the_overflow_bucket():

@@ -187,11 +187,70 @@ jobs:
         if: always()
         run: docker compose down --volumes --remove-orphans
 
+  # /dashboard and /status in headless Chromium, both themes, at 1280 and 375 px (ARCHITECTURE §16).
+  # The checks live in .github/scripts/browser_smoke.py, which brings its own locked Playwright:
+  # nothing here touches the test suite, pyproject.toml or uv.lock.
+  browser:
+    name: Browser smoke test (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SMOKE_SCRIPT: .github/scripts/browser_smoke.py
+      BASE_URL: http://127.0.0.1:8000
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install PulseOps (locked, runtime dependencies only)
+        run: uv sync --locked --no-dev
+
+      - name: Install Playwright and its Chromium
+        # The headless shell only: a smaller download than the full browser.
+        run: |
+          uv sync --locked --script "$SMOKE_SCRIPT"
+          "$(uv python find --script "$SMOKE_SCRIPT")" -m playwright install --with-deps --only-shell chromium
+
+      - name: Start PulseOps on a throwaway SQLite database
+        # The monitor probes this server's own /healthz, so the job needs no outside service.
+        # Its first check runs within 10 s; until then /status is not "operational".
+        env:
+          PULSEOPS_DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/smoke.db
+          UV_NO_SYNC: "1" # keep the dev group out
+        run: |
+          uv run pulseops db upgrade
+          uv run pulseops audit run tests/fixtures/logs/app.jsonl --format jsonl
+          uv run pulseops monitor add self "$BASE_URL/healthz" --interval 10 --timeout 5
+          nohup uv run pulseops serve --embedded-worker > "$RUNNER_TEMP/pulseops.log" 2>&1 &
+          for _ in {1..45}; do
+            status="$(curl -fsS "$BASE_URL/api/v1/public/status" 2>/dev/null || true)"
+            if [[ "$status" == *'"status":"operational"'* ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::PulseOps did not become operational within 45 s"
+          exit 1
+
+      - name: Check both pages
+        run: uv run --locked --script "$SMOKE_SCRIPT" "$BASE_URL"
+
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/pulseops.log"
+
   # Single stable check name for branch protection ("CI / ci-ok").
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [lint, test, test-postgres, docker]
+    needs: [lint, test, test-postgres, docker, browser]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

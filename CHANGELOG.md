@@ -69,9 +69,16 @@ and those two tables; the alert delivery history stays. Deleted audit reports do
   operational`, until a first check succeeds.
 - Timeouts are red on the dashboard's heartbeat bars, charts and badges, as on the status page;
   amber now means stale, overdue or expiring.
+- **System readiness** reads `Ready` · `worker active`; the Alembic revision moved to the card's
+  tooltip. The words on it and on **Last audit** are larger.
+- The `detail` of new `AUD002`, `AUD004` and `AUD005` findings agrees with its number (`1 request
+  targeted a sensitive path.`, `5 requests targeted sensitive paths.`) instead of `request(s)`,
+  `minute(s)` and `client(s)`. Stored reports keep their text.
 
 ### Fixed
 
+- `/status` and `GET /api/v1/public/status` no longer fail on SQLite with more than 500 enabled
+  monitors.
 - Uptime is capped at `99.999` after any failed check, so it never rounds up to 100 % (#64).
 - The dashboard no longer shows a failed refresh, an unverified token or an unknown last check as
   current, connected or ok (#64).

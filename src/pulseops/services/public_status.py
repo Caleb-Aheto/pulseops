@@ -4,7 +4,7 @@ Read-only and anonymous: it reads only monitor ids, names, states and schedules,
 outcomes and times, open-incident times and the worker's heartbeat, so nothing else (URLs,
 keywords, error text, latencies, audits, alerts, settings) can reach the response. Of the schedules
 and the heartbeat only two booleans are shown: ``overdue`` and ``stale`` (§8.7). One unit of work
-and at most six SQL statements per call, whatever the number of monitors.
+and at most six SQL statements per call for up to 500 monitors, plus one per further 500.
 """
 
 from datetime import datetime

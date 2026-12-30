@@ -59,8 +59,8 @@ Always run tools through `uv run …`. Do not use `pip`, an activated venv or a 
 6. **Open a PR** against `main`. The body must contain `Closes #<n>`, the issue's acceptance
    criteria with each box ticked, and the tail of the gate output under `## Verification`.
 7. **CI must be green.** Branch protection requires the `ci-ok` check (lint, tests on Python
-   3.12/3.13/3.14, PostgreSQL tests). PRs are squash-merged, so the PR title becomes the commit
-   message and must itself be a Conventional Commit.
+   3.12/3.13/3.14, PostgreSQL tests, the Docker and browser smoke tests). PRs are squash-merged,
+   so the PR title becomes the commit message and must itself be a Conventional Commit.
 
 ## Standards at a glance
 
@@ -106,6 +106,16 @@ docker build -t pulseops:local .
 docker compose up -d --wait
 set -a; . ./.env; set +a; .github/scripts/docker-checks.sh stack
 docker compose down -v
+```
+
+## Browser smoke test
+
+CI's `browser` job opens `/dashboard` and `/status` in headless Chromium. To run it locally, start a
+server on a throwaway database the way the job in `.github/workflows/ci.yml` does, then use an
+installed Chrome or Edge:
+
+```bash
+uv run --script .github/scripts/browser_smoke.py http://127.0.0.1:8000 --channel chrome
 ```
 
 ## Reporting bugs and requesting features

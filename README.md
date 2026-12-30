@@ -351,7 +351,7 @@ uv run pytest --cov
 
 ```text
 pulseops/
-├── .github/               CI (ruff, pytest on SQLite + PostgreSQL, Docker smoke test), image release, Dependabot, CODEOWNERS, issue forms
+├── .github/               CI (ruff, pytest on SQLite + PostgreSQL, Docker and browser smoke tests), image release, Dependabot, CODEOWNERS, issue forms
 ├── src/pulseops/
 │   ├── core/              settings, error hierarchy, clock, logging
 │   ├── domain/            pure: enums, incident_policy state machine, tls_policy, public_status, stats

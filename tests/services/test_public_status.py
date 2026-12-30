@@ -1,6 +1,7 @@
 """``PublicStatusService``: the anonymous status snapshot (ARCHITECTURE §10.3, ADR-14)."""
 
 import json
+import uuid
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
@@ -18,6 +19,7 @@ from pulseops.domain.enums import (
     ProbeTrigger,
     SystemStatus,
 )
+from pulseops.repositories.probe_runs import UNION_BRANCHES
 from pulseops.services.public_status import (
     PUBLIC_CHECKS,
     PublicStatusService,
@@ -402,6 +404,63 @@ async def test_a_snapshot_runs_six_statements_whatever_the_number_of_monitors(
             "status_code",
         ):
             assert f".{column}" not in sql, (column, sql)
+
+
+@pytest.mark.usefixtures("live_worker")
+async def test_more_than_500_monitors_are_answered_in_full(
+    service: PublicStatusService, session_factory: SessionFactory, statements: list[str]
+):
+    # SQLite refuses a compound SELECT of more than 500 terms ("too many terms").
+    assert UNION_BRANCHES == 500
+    monitors = [
+        Monitor(
+            id=uuid.uuid4(),
+            name=f"service-{index:03}",
+            url="https://example.test/health",
+            status=MonitorStatus.UP,
+            created_at=NOW - timedelta(days=30),
+            updated_at=NOW,
+        )
+        for index in range(UNION_BRANCHES + 1)
+    ]
+    # The listing is by name, so the last monitor is alone in the second chunk.
+    first, last = monitors[0], monitors[-1]
+    last.status = MonitorStatus.DOWN
+    async with session_factory() as session, session.begin():
+        session.add_all(monitors)
+        await session.flush()
+        session.add_all(run(monitor, timedelta(minutes=1)) for monitor in monitors[1:-1])
+        # More runs than a heartbeat shows, on both sides of the chunk boundary.
+        session.add_all(run(first, timedelta(minutes=n)) for n in range(1, PUBLIC_CHECKS + 6))
+        session.add_all(
+            run(last, timedelta(minutes=n), ProbeOutcome.FAILURE)
+            for n in range(1, PUBLIC_CHECKS + 6)
+        )
+        session.add(incident(last, timedelta(minutes=35)))
+    statements.clear()
+
+    snapshot = await service.snapshot()
+
+    assert snapshot.status is SystemStatus.DEGRADED
+    assert [(item.name, item.status) for item in snapshot.monitors] == [
+        (monitor.name, monitor.status) for monitor in monitors
+    ]
+    assert [item.monitor_name for item in snapshot.incidents] == [last.name]
+    newest_first = [NOW - timedelta(minutes=n) for n in range(1, PUBLIC_CHECKS + 1)]
+    for item, status, uptime in (
+        (snapshot.monitors[0], "up", 100.0),
+        (snapshot.monitors[-1], "down", 0.0),
+    ):
+        assert [check.checked_at for check in item.checks] == newest_first[::-1]
+        assert {check.status for check in item.checks} == {status}
+        assert (item.uptime_24h, item.uptime_7d) == (uptime, uptime)
+    for item in snapshot.monitors[1:-1]:
+        assert [(check.status, check.checked_at) for check in item.checks] == [
+            ("up", NOW - timedelta(minutes=1))
+        ]
+        assert item.uptime_24h == 100.0
+    # The six statements of any snapshot, and one more for the second chunk.
+    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 7
 
 
 async def test_with_no_enabled_monitor_only_the_worker_and_monitor_queries_run(
