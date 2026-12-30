@@ -7,17 +7,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 **Upgrading from 0.3.0:** three new Alembic revisions (`62d7c614ebdd`, table `worker_heartbeats`;
 `d8420885423b`, four indexes; `19b00d2d55d5`, table `alert_outbox` and a column on
 `worker_heartbeats`); run `pulseops db upgrade` before starting the new API and worker.
-**On PostgreSQL, stop the worker while upgrading:** building an index blocks writes to its table, and
-`probe_runs` can be large. Reads continue.
-**The first worker start deletes audit reports older than 30 days**; set
-`PULSEOPS_AUDIT_RETENTION_DAYS` (up to 3650) first to keep them longer. **Rolling back:** an older image does
-not start on the newer schema and `pulseops db` has no downgrade command, so run
-`uv run alembic downgrade e53e3a965238` from a checkout of this version, with
-`PULSEOPS_DATABASE_URL` set, **before** going back to the older image. It drops only the four indexes
-and those two tables; the alert delivery history stays. Deleted audit reports do not come back.
+
+- **On PostgreSQL, stop the worker while upgrading:** building an index blocks writes to its
+  table, and `probe_runs` can be large. Reads continue.
+- **The first worker start deletes audit reports older than 30 days**; set
+  `PULSEOPS_AUDIT_RETENTION_DAYS` (up to 3650) first to keep them longer.
+
+**Rolling back:** an older image does not start on the newer schema and `pulseops db` has no
+downgrade command, so run `uv run alembic downgrade e53e3a965238` from a checkout of this version,
+with `PULSEOPS_DATABASE_URL` set, **before** going back to the older image. It drops only the four
+indexes and those two tables; the alert delivery history stays. Deleted audit reports do not come back.
 **Alerts still waiting in `alert_outbox` are lost by the downgrade.** In this order: wait until
 `pending` in `GET /api/v1/alerts/status` is 0, stop the worker (and any `audit watch`), then downgrade.
 
@@ -311,7 +315,8 @@ an HTTP API, a CLI and a background worker.
   Dependabot updates for base and service images, and a release workflow that publishes
   `ghcr.io/caleb-aheto/pulseops` with provenance and SBOM attestations.
 
-[Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Caleb-Aheto/pulseops/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Caleb-Aheto/pulseops/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Caleb-Aheto/pulseops/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Caleb-Aheto/pulseops/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Caleb-Aheto/pulseops/releases/tag/v0.1.0

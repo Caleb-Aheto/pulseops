@@ -943,7 +943,7 @@ thresholds, redirects or the cooldown from the dashboard, and the v0.3.0 version
 
 ---
 
-## Unreleased
+## v0.4.0
 
 ### Worker heartbeat and freshness (no GitHub issue)
 

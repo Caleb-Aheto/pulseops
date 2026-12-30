@@ -4,7 +4,7 @@
 > webhook alerts (§8.6), and the v0.3 TLS certificate expiry tracking (§7.3), reliable
 > alerts (§8.6: retries, delivery history and a test alert), the public status page with a
 > responsive dashboard (§10.2, §10.3), editing monitors from the dashboard (§10.2) and
-> restart-safe live log watcher offsets (§12.5, ADR-15). After v0.3: the worker heartbeat and
+> restart-safe live log watcher offsets (§12.5, ADR-15). v0.4 adds the worker heartbeat and
 > freshness rules (§8.7, ADR-16), the batched prunes, interrupted audits and the overview (ADR-17),
 > and the durable alert outbox (§8.6, ADR-18).
 > This is the source of truth
@@ -78,7 +78,7 @@ against a set of deterministic rules.
 - **v0.3:** crash-safe live log watching (§12.5, ADR-15): the worker saves each watched file's
   position in `log_watch_offsets` after every handled batch and resumes from it after a
   restart, so lines written while it was down are audited instead of skipped.
-- **After v0.3:** a durable alert outbox (§8.6, ADR-18): alerts are saved with what they announce and
+- **v0.4:** a durable alert outbox (§8.6, ADR-18): alerts are saved with what they announce and
   survive restarts and webhook outages of a few hours, and the dashboard says when they cannot go
   out.
 - SQLite for development and tests, PostgreSQL for production, Alembic for migrations.
@@ -1294,7 +1294,7 @@ POST /alerts/test · alert test ─► AlertDeliveryService.send_test() ─► �
   {
     "id": "…",
     "source": "pulseops",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "event": "incident.opened",
     "title": "payments-api is down: status_mismatch",
     "severity": "critical",
