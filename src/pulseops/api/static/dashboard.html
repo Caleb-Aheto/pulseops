@@ -162,6 +162,8 @@ main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 64px; display: grid
 .updated { display: inline-flex; align-items: center; gap: 7px; font: 11px/1 var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .updated::before { content: ""; width: 6px; height: 6px; background: var(--neutral-solid); }
 .updated[data-live="true"][data-state="ok"]::before { background: var(--good-solid); }
+.updated[data-state="stale"] { color: var(--warning); }
+.updated[data-state="stale"]::before { background: var(--warning-solid); }
 .updated[data-state="error"] { color: var(--critical); }
 .updated[data-state="error"]::before { background: var(--critical-solid); }
 #refresh-button { padding: 0 10px 0 9px; }
@@ -265,6 +267,8 @@ td.status .badge + .badge { margin: 4px 0 0; }
 td[data-tone="good"] { color: var(--good); }
 td[data-tone="warning"] { color: var(--warning); }
 td[data-tone="critical"] { color: var(--critical); }
+/* A second line, so an overdue check never widens the table. */
+td .overdue { font-weight: 600; }
 table[data-stale="true"] td.num { opacity: 0.45; transition: opacity 0.3s var(--ease); }
 /* TLS certificate expiry (#48): whole days left, with a 6px square marker from 14 days down. */
 td.tls { width: 1%; color: var(--ink-3); }
@@ -281,12 +285,12 @@ td.tls { width: 1%; color: var(--ink-3); }
 
 /* --- Heartbeat bar --------------------------------------------------------------------- */
 .heartbeat { display: flex; align-items: center; gap: 2px; height: 22px; width: max-content; }
-.heartbeat[data-paused] { opacity: 0.45; }
+.heartbeat[data-paused], .heartbeat[data-stale] { opacity: 0.45; }
 .tick { flex: none; width: 4px; height: 16px; border-radius: 1px; background: var(--track);
   transition: transform 0.25s var(--ease), opacity 0.2s var(--ease); }
 .tick[data-outcome="success"] { background: var(--good-solid); }
-.tick[data-outcome="timeout"] { background: var(--warning-solid); }
-.tick[data-outcome="failure"], .tick[data-outcome="error"] { background: var(--critical-solid); }
+/* Red for every failed check, timeouts included, as on /status; amber means stale or overdue. */
+.tick[data-outcome="failure"], .tick[data-outcome="timeout"], .tick[data-outcome="error"] { background: var(--critical-solid); }
 .tick[data-latest] { height: 22px; }
 .tick:not([data-outcome="none"]) { cursor: crosshair; }
 .tick:not([data-outcome="none"]):hover { transform: scaleY(1.15); opacity: 0.8; }
@@ -346,14 +350,12 @@ svg.line .stroke { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-lin
 svg.line .ref { stroke: var(--warning-solid); stroke-width: 1; stroke-dasharray: 4 4; opacity: 0.8; vector-effect: non-scaling-stroke; }
 .marker { position: absolute; left: var(--x); top: var(--y); width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
   background: var(--critical-solid); box-shadow: 0 0 0 2px var(--panel); pointer-events: none; }
-.marker[data-outcome="timeout"] { background: var(--warning-solid); }
 .guide { position: absolute; top: 0; bottom: 0; left: var(--x, 0); width: 1px; background: var(--line-strong); opacity: 0; pointer-events: none;
   transition: opacity 0.2s var(--ease), left 0.2s var(--ease); }
 .focus-dot { position: absolute; left: var(--x, 0); top: var(--y, 0); width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%;
   background: var(--ink); box-shadow: 0 0 0 2px var(--panel); opacity: 0; pointer-events: none;
   transition: opacity 0.2s var(--ease), left 0.2s var(--ease), top 0.2s var(--ease); }
-.focus-dot[data-outcome="failure"], .focus-dot[data-outcome="error"] { background: var(--critical-solid); }
-.focus-dot[data-outcome="timeout"] { background: var(--warning-solid); }
+.focus-dot[data-outcome="failure"], .focus-dot[data-outcome="timeout"], .focus-dot[data-outcome="error"] { background: var(--critical-solid); }
 .chart[data-active="true"] .guide, .chart[data-active="true"] .focus-dot { opacity: 1; }
 .chart-axis { display: flex; justify-content: space-between; gap: 12px; margin: 8px 4px 0 56px; font: 10.5px/1.4 var(--mono); color: var(--ink-3);
   font-variant-numeric: tabular-nums; }
@@ -605,7 +607,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   <section class="cards" aria-label="Summary">
     <div class="card" id="card-readiness" data-kind="status"><div class="label">System readiness</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-total" data-kind="count"><div class="label">Monitors</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
-    <div class="card" id="card-up" data-kind="count" title="Enabled monitors that are up. A failed check below the failure threshold opens no incident and leaves a monitor up."><div class="label">Up</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
+    <div class="card" id="card-up" data-kind="count" title="Enabled monitors that are up and still being checked on time. A stale monitor was up when last checked and is not counted. A failed check below the failure threshold opens no incident and leaves a monitor up."><div class="label">Up</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-down" data-kind="count" title="Enabled monitors with an open incident"><div class="label">Down</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-paused" data-kind="count" title="Paused monitors: not probed on schedule"><div class="label">Paused</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
     <div class="card" id="card-incidents" data-kind="count" title="Open incidents"><div class="label">Incidents</div><div class="value" data-field="value">–</div><div class="sub" data-field="sub"></div></div>
@@ -793,6 +795,11 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     loadedAt: null,
     severity: "all",
     connection: "idle",
+    // The last /readyz answer (worker state and server time); null when there was none.
+    readiness: null,
+    readinessLoad: null,
+    // Server clock minus browser clock, from that answer: ages never trust the browser's clock.
+    clockOffset: 0,
     loaded: false,
     timer: null,
     inflight: null,
@@ -927,7 +934,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   const MONITOR_TONES = { up: "good", down: "critical", unknown: "neutral" };
   const SEVERITY_TONES = { critical: "critical", warning: "warning", info: "info", none: "neutral" };
   const AUDIT_STATUS_TONES = { completed: "good", failed: "critical", running: "info" };
-  const OUTCOME_TONES = { success: "good", failure: "critical", timeout: "warning", error: "critical" };
+  const OUTCOME_TONES = { success: "good", failure: "critical", timeout: "critical", error: "critical" };
   const DELIVERY_TONES = { delivered: "good", failed: "critical" };
 
   // --- API access -----------------------------------------------------------------------
@@ -1077,7 +1084,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
 
   function ago(iso) {
     if (!iso) return "never";
-    const seconds = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
+    const seconds = Math.round((Date.now() + state.clockOffset - new Date(iso).getTime()) / 1000);
     if (!Number.isFinite(seconds)) return String(iso);
     if (seconds < 5) return "just now";
     if (seconds < 60) return `${seconds} s ago`;
@@ -1235,13 +1242,39 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     try {
       const ready = await api("GET", "readyz");
       if (session !== state.session) return;
-      setCard("card-readiness", "Ready", ready.revision ? `revision ${ready.revision}` : "", "good");
+      state.readiness = ready;
+      state.clockOffset = Date.parse(ready.generated_at) - Date.now();
+      const revision = ready.revision ? `revision ${ready.revision}` : "";
+      $("card-readiness").title = `The API and its database are ready${revision && ` (${revision})`}. ${workerNote()}`;
+      if (workerRunning()) setCard("card-readiness", "Ready", revision, "good");
+      else if (ready.worker === "never") setCard("card-readiness", "No worker", "never seen", "warning");
+      else setCard("card-readiness", "Worker stale", `seen ${ago(ready.worker_last_seen_at)}`, "warning");
     } catch (error) {
       if (session !== state.session) return;
+      state.readiness = null;
+      $("card-readiness").removeAttribute("title");
       // No answer says nothing about the database: only an answer can be "not ready".
       if (error instanceof NetworkError) setCard("card-readiness", "Unknown", "API unreachable", "critical");
       else setCard("card-readiness", "Not ready", error.code || error.message, "critical");
     }
+  }
+
+  // --- Freshness (ARCHITECTURE §8.7): the server decides; the page only reads its answers ----
+
+  function workerRunning() {
+    return state.readiness !== null && state.readiness.worker === "ok";
+  }
+
+  function workerNote() {
+    if (!state.readiness) return "The worker's state could not be read.";
+    if (workerRunning()) return "The worker is running checks.";
+    if (state.readiness.worker === "never") return "No worker has reported yet, so no check runs.";
+    return `The worker stopped reporting (last seen ${formatTime(state.readiness.worker_last_seen_at)}), so checks are not running.`;
+  }
+
+  // Whether a monitor's status describes now: its worker is alive and its check is not late.
+  function isCurrent(monitor) {
+    return workerRunning() && !monitor.overdue;
   }
 
   async function loadUptime(monitor) {
@@ -1297,6 +1330,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       Promise.all(monitors.map(loadUptime)),
       Promise.all(monitors.map((monitor) => loadProbeRuns(monitor.id))),
       reports.total > reports.items.length ? loadAuditTotals() : null,
+      state.readinessLoad, // what the rows and cards may claim depends on the worker
     ]);
     // Per-monitor errors are data here, so an aborted read ends up on this line, not in a throw.
     if (session !== state.session) return;
@@ -1347,6 +1381,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       setCard(id, "–", "", "neutral");
     }
     $("card-audit").querySelector('[data-field="sub"]').removeAttribute("title");
+    $("card-total").removeAttribute("title");
     for (const id of ["monitors-panel", "incidents-panel", "alerts-panel", "audits-panel"]) $(id).dataset.health = "";
     if ($("card-readiness").querySelector(".skeleton")) setCard("card-readiness", "–", "", "neutral");
     for (const id of ["monitors-count", "incidents-count", "alerts-count", "audits-count", "monitors-window"]) $(id).textContent = "";
@@ -1372,13 +1407,19 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     hideTip();
   }
 
-  // The toolbar's update line: the time of the data on screen, never of a failed attempt.
+  // The toolbar's update line: the time of the data on screen, never of a failed attempt. Without
+  // a live worker the data is old however recently it was loaded, so the line says that instead.
   function showUpdated(failed) {
     const at = state.loadedAt ? state.loadedAt.toLocaleTimeString() : "";
     const node = $("last-updated");
-    node.dataset.state = failed ? "error" : at ? "ok" : "idle";
+    const stale = Boolean(at) && !workerRunning();
+    node.dataset.state = stale && !failed ? "stale" : failed ? "error" : at ? "ok" : "idle";
+    node.title = stale ? `Loaded ${at}. ${workerNote()}` : "";
     if (failed) node.textContent = at ? `Update failed · data from ${at}` : "Update failed · no data";
-    else node.textContent = at ? `Updated ${at}` : "Not loaded yet";
+    else if (!stale) node.textContent = at ? `Updated ${at}` : "Not loaded yet";
+    else if (!state.readiness) node.textContent = `Loaded ${at} · worker state unknown`;
+    else if (state.readiness.worker === "never") node.textContent = "Checks not running · no worker seen";
+    else node.textContent = `Checks stopped · worker last seen ${ago(state.readiness.worker_last_seen_at)}`;
   }
 
   // Connect and Disconnect end the current session: its reads are aborted, whatever still
@@ -1445,6 +1486,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   async function refreshOnce() {
     const session = state.session;
     const readiness = loadReadiness();
+    state.readinessLoad = readiness;
     try {
       await loadData();
       if (session !== state.session) return;
@@ -1552,7 +1594,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   function heartbeat(monitor) {
     const data = state.probeRuns.get(monitor.id);
     const runs = data && Array.isArray(data.items) ? data.items.slice(0, HEARTBEAT_TICKS).reverse() : [];
-    const strip = el("div", { class: "heartbeat", role: "img", "data-paused": !monitor.enabled });
+    const strip = el("div", { class: "heartbeat", role: "img", "data-paused": !monitor.enabled,
+      "data-stale": monitor.enabled && !isCurrent(monitor) });
     for (let index = runs.length; index < HEARTBEAT_TICKS; index += 1) {
       strip.append(el("span", { class: "tick", "data-outcome": "none" }));
     }
@@ -1789,17 +1832,35 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     return `Last scheduled check failed: ${monitor.consecutive_failures} of the ${monitor.failure_threshold} consecutive failures that open an incident`;
   }
 
+  // The status badge. "UP" needs a live worker and a check that is not late; otherwise the last
+  // known state is STALE. DOWN stays DOWN: stale data never hides an outage.
+  function statusBadge(monitor) {
+    if (monitor.enabled && monitor.status === "up" && !isCurrent(monitor)) {
+      return badge("STALE", "warning", `Up when last checked. ${workerRunning() ? "Its scheduled check is overdue." : workerNote()}`);
+    }
+    return badge(monitor.status.toUpperCase(), MONITOR_TONES[monitor.status] || "neutral", statusTitle(monitor));
+  }
+
+  function lastCheckCell(monitor) {
+    const cell = timeCell(monitor.last_probe_at, true);
+    if (!monitor.overdue) return cell;
+    cell.dataset.tone = "warning";
+    cell.title = `${monitor.last_probe_at ? `Last checked ${formatTime(monitor.last_probe_at)}` : "Never checked"}; due every ${monitor.interval_seconds} s`;
+    cell.append(el("div", { class: "overdue", text: "overdue" }));
+    return cell;
+  }
+
   function renderMonitors(monitors, uptimes) {
-    const counts = { up: 0, down: 0, paused: 0 };
+    // Every monitor lands in exactly one of these or in "unknown", so the cards add up.
+    const counts = { up: 0, stale: 0, down: 0, paused: 0 };
     const rows = [];
     monitors.forEach((monitor, index) => {
       if (!monitor.enabled) counts.paused += 1;
-      else if (monitor.status === "up") counts.up += 1;
+      else if (monitor.status === "up") counts[isCurrent(monitor) ? "up" : "stale"] += 1;
       else if (monitor.status === "down") counts.down += 1;
       const uptime = uptimes[index] || {};
       const latency = uptime.latency_ms || null;
-      const statusCell = el("td", { class: "status" },
-        badge(monitor.status.toUpperCase(), MONITOR_TONES[monitor.status] || "neutral", statusTitle(monitor)));
+      const statusCell = el("td", { class: "status" }, statusBadge(monitor));
       if (!monitor.enabled) statusCell.append(badge("PAUSED", "paused", "Paused: not probed on schedule"));
       const checksOpen = state.checksOpen.has(monitor.id);
       const checksToggle = actionButton(checksOpen ? "Checks ▾" : "Checks ▸", () => toggleChecks(monitor.id));
@@ -1819,7 +1880,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p95) }),
         el("td", { class: "num", title: latencyTitle, text: millis(latency && latency.p99) }),
         tlsCell(monitor),
-        timeCell(monitor.last_probe_at, true),
+        lastCheckCell(monitor),
         el("td", { class: "actions" },
           actionButton("Check now", () => checkNow(monitor)),
           actionButton(monitor.enabled ? "Pause" : "Resume", () => togglePause(monitor)),
@@ -1836,13 +1897,17 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     $("monitors-empty").textContent = "No monitors configured · use Add monitor";
     $("monitors-count").textContent = `${monitors.length} total`;
     $("monitors-window").textContent = state.window;
-    $("monitors-panel").dataset.health = counts.down ? "critical" : monitors.length ? "good" : "";
+    const late = monitors.some((monitor) => monitor.enabled && !isCurrent(monitor));
+    $("monitors-panel").dataset.health = counts.down ? "critical" : late ? "warning" : counts.up ? "good" : "";
     const total = monitors.length;
-    const unknown = total - counts.up - counts.down - counts.paused;
+    const unknown = total - counts.up - counts.stale - counts.down - counts.paused;
     const enabled = `${total - counts.paused} enabled`;
     setCard("card-total", total, unknown ? `${enabled} · ${unknown} unknown` : enabled, total ? "ink" : "neutral");
-    const up = monitors.filter((monitor) => monitor.enabled && monitor.status === "up");
-    setCard("card-up", counts.up, upCaption(up), counts.up ? "good" : "neutral");
+    $("card-total").title = `${enabled}: ${counts.up} up, ${counts.stale} stale, ${counts.down} down, ${unknown} unknown`;
+    const up = monitors.filter((monitor) => monitor.enabled && monitor.status === "up" && isCurrent(monitor));
+    // Stale monitors left the count above, so the caption says where they went.
+    const upNote = counts.stale ? `${counts.stale} ${counts.up ? "more " : ""}stale` : upCaption(up);
+    setCard("card-up", counts.up, upNote, counts.up ? "good" : "neutral");
     setCard("card-down", counts.down, "open incident", counts.down ? "critical" : "neutral");
     setCard("card-paused", counts.paused, "not scheduled", counts.paused ? "paused" : "neutral");
   }
@@ -1955,11 +2020,13 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     $("incidents-empty").hidden = rows.length > 0;
     $("incidents-empty").textContent = "No incidents recorded";
     $("incidents-count").textContent = `${openTotal} open`;
-    $("incidents-panel").dataset.health = openTotal ? "critical" : "good";
+    // "None open" is only good news while checks run.
+    const quiet = workerRunning() ? "good" : "neutral";
+    $("incidents-panel").dataset.health = openTotal ? "critical" : quiet;
     const openShown = page.items.filter((incident) => incident.status === "open");
     const acked = openShown.filter((incident) => incident.acknowledged_at).length;
     setCard("card-incidents", openTotal, openTotal ? `${acked} acked · ${page.total} recorded` : `${page.total} recorded`,
-      openTotal ? "critical" : "good");
+      openTotal ? "critical" : quiet);
   }
 
   // The webhook delivery log (#50): ALERTS · <N> RECENT, one row per finished delivery.

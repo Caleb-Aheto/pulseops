@@ -192,9 +192,10 @@ curl -s -H "$AUTH" "$API/alerts/deliveries?status=failed&limit=25"
 
 `pulseops serve` also serves an operator dashboard at <http://127.0.0.1:8000/dashboard>. It needs no Node, npm or extra package: the API serves one HTML file with inline CSS and vanilla JavaScript.
 
-- **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**; the bar then collapses to a **Connected** status tag. The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. Tick **Remember token on this device** to keep it in `localStorage` instead, so reloads, new tabs and browser restarts stay connected (leave it unticked on shared machines). **Disconnect** forgets it everywhere and clears the panels. Without a configured token the API is open and the page loads straight away.
+- **Token bar.** Paste `PULSEOPS_API_TOKEN` and press **Connect**; the bar then collapses to a status tag that reads **Token saved · checking…** and turns to **Connected** only once data has loaded with that token (**Unreachable** or **API error** otherwise). The token stays in this tab's `sessionStorage` and is sent as `Authorization: Bearer …` on every `/api/v1` call. Tick **Remember token on this device** to keep it in `localStorage` instead, so reloads, new tabs and browser restarts stay connected (leave it unticked on shared machines). **Disconnect** forgets it everywhere and clears the panels. Without a configured token the API is open and the page loads straight away.
 - **Time window.** `1h`, `24h` (default), `7d` or `30d`: the uptime and latency columns follow it. **Refresh** reloads now (its icon spins while loading).
-- **Summary cards.** Readiness (`/readyz`), monitors, up, down, paused, open incidents and the latest audit severity, in one flat strip.
+- **Summary cards.** Readiness (`/readyz`, including whether the worker is alive), monitors, up, down, paused, open incidents and the latest audit severity, in one flat strip.
+- **Stale data is never shown as healthy.** When the worker stops reporting for 60 s, or a monitor's check is overdue, its `UP` turns into an amber `STALE`, it leaves the **Up** count (the caption says how many), and the update line says that checks have stopped. **Last check** marks each overdue monitor.
 - **Monitors.** Status, URL, a 30-check heartbeat bar (hover a tick for its time, HTTP status and latency), uptime %, p50/p95/p99 latency over the chosen window, **TLS** days left (`64d`; amber from 14 days, crimson from 7 days and `exp` once expired; `—` for HTTP or not yet known) and last check, with **Check now** (manual probe; the cooldown's `Retry-After` is shown), **Pause / Resume**, **Checks** (headed by the exact TLS certificate expiry in UTC, then a response-time chart of the last 30 checks with p50/p95/p99, then the latest 10 probe runs: time, trigger, outcome, HTTP status, duration, attempts and error), **Edit** (the monitor modal pre-filled with its name, URL, method, interval, timeout, expected codes, keyword and **Verify TLS**; **Save changes** sends only what you changed, keeps its checks, incidents and alert deliveries, and shows validation or name conflicts in the modal), **Delete** (after a confirmation dialog; its probe history and incidents go too) and **Add monitor** (the same modal with Healthz, Web Page and REST API presets).
 - **Incidents.** Open first, then the most recent, with status badges, a derived severity (critical while open and unacknowledged) and **Acknowledge**.
 - **Alerts.** The 25 latest webhook deliveries (time, event, monitor, status, attempts, HTTP status and the title or error), and a **Test alert** button that sends a harmless `alert.test` and reports the result in a toast, including how to set `PULSEOPS_ALERT_WEBHOOK_URL` when none is configured.
@@ -209,9 +210,11 @@ The page itself is unauthenticated, like `/healthz` and `/docs`, but holds no da
 
 <http://127.0.0.1:8000/status> is a read-only status page you can share with people who should not hold the API token. It needs no login, even when `PULSEOPS_API_TOKEN` is set, and refreshes itself every 30 s:
 
-- an overall banner: **All systems operational**, **Degraded service** (some services down) or **Major outage** (services down and none up);
-- every **enabled** monitor by name, with its status, a 30-check heartbeat bar and its uptime over 24 h and 7 d (scheduled checks only);
+- an overall banner: **All systems operational**, **Degraded service** (some services down), **Major outage** (services down and none up), or why the status is not known: no services yet, waiting for the first checks, some checks delayed, or checks stopped;
+- every **enabled** monitor by name, with its status (**NO RECENT DATA** when it was up but is no longer being checked), a 30-check heartbeat bar and its uptime over 24 h and 7 d (scheduled checks only);
 - the open incidents, with the service, when it started and how long it has lasted.
+
+If the page gets no answer for 90 s it stops showing the last status and reads **Status unavailable**.
 
 Its data comes from `GET /api/v1/public/status`, which you can also poll yourself:
 
@@ -259,7 +262,7 @@ uv run pulseops monitor show payments-api --json | jq '{tls_expires_at, tls_aler
 
 ## Docker Compose
 
-One image runs every role. Startup order: `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then serves; healthy when `/readyz` returns 200) → `worker`.
+One image runs every role. Startup order: `postgres` (healthy) → `api` (runs `pulseops db upgrade`, then serves; healthy when `/readyz` returns 200) → `worker`. `/readyz` stays 200 when the worker is missing or dead, so to be told about that, watch its `worker` field (`ok`, `stale` or `never`), not its status code.
 
 ```bash
 # 1. Secrets (.env is git-ignored; Compose refuses to start without both)

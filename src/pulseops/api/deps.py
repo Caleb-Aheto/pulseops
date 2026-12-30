@@ -23,6 +23,7 @@ from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import ProbeService, open_probe_service
 from pulseops.services.public_status import PublicStatusService
 from pulseops.services.uptime import UptimeService
+from pulseops.services.worker_heartbeat import WorkerHeartbeatService
 
 
 def get_settings(request: Request) -> Settings:
@@ -97,6 +98,13 @@ def get_public_status_service(session_factory: SessionDep, clock: ClockDep) -> P
     return PublicStatusService(session_factory, clock)
 
 
+def get_worker_heartbeat_service(
+    session_factory: SessionDep, clock: ClockDep
+) -> WorkerHeartbeatService:
+    """A ``WorkerHeartbeatService`` on the app's session factory and clock."""
+    return WorkerHeartbeatService(session_factory, clock)
+
+
 type MonitorServiceDep = Annotated[MonitorService, Depends(get_monitor_service)]
 type ProbeServiceDep = Annotated[ProbeService, Depends(get_probe_service)]
 type UptimeServiceDep = Annotated[UptimeService, Depends(get_uptime_service)]
@@ -104,6 +112,9 @@ type IncidentServiceDep = Annotated[IncidentService, Depends(get_incident_servic
 type AuditServiceDep = Annotated[AuditService, Depends(get_audit_service)]
 type AlertDeliveryServiceDep = Annotated[AlertDeliveryService, Depends(get_alert_delivery_service)]
 type PublicStatusServiceDep = Annotated[PublicStatusService, Depends(get_public_status_service)]
+type WorkerHeartbeatServiceDep = Annotated[
+    WorkerHeartbeatService, Depends(get_worker_heartbeat_service)
+]
 
 # `auto_error=False`: a missing or malformed header reaches `require_token`, which raises the
 # §9.1 `AuthenticationError` (401 problem+json) instead of FastAPI's own error body.

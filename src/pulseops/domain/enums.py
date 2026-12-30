@@ -104,9 +104,18 @@ class AlertDeliveryStatus(enum.StrEnum):
 class SystemStatus(enum.StrEnum):
     """Overall state on the public status page (ARCHITECTURE §10.3); never persisted."""
 
-    OPERATIONAL = "operational"  # no listed monitor is down
+    OPERATIONAL = "operational"  # at least one is up, none is down, and the checks are current
     DEGRADED = "degraded"  # some listed monitors are down, at least one is up
     MAJOR_OUTAGE = "major_outage"  # at least one listed monitor is down and none is up
+    UNKNOWN = "unknown"  # none is down, but nothing current shows that all is well (§8.7)
+
+
+class WorkerState(enum.StrEnum):
+    """What the worker's heartbeat says about it (ARCHITECTURE §8.7); never persisted."""
+
+    OK = "ok"  # a heartbeat within the last 60 s
+    STALE = "stale"  # the latest heartbeat is older than that
+    NEVER = "never"  # no worker has reported to this database yet
 
 
 class WatchStartMode(enum.StrEnum):

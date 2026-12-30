@@ -310,3 +310,66 @@ def test_public_uptime_below_one_hundred_percent_never_reads_as_one_hundred(page
         assert pct is not None
         assert pct < 100
         assert f"{min(pct, float(limit)):.2f}" == "99.99"
+
+
+# --- Freshness: a dead worker or a late check never looks healthy (§8.7) -----------------------
+
+
+def _body(script: str, signature: str) -> str:
+    return script.split(signature, 1)[1].split("\n  }\n", 1)[0]
+
+
+def test_the_banner_explains_an_unknown_status_and_is_never_green_for_it(page: PageInspector):
+    css = stylesheet()
+    view = _body(page.script, "function overallView(data) {")
+
+    for title in (
+        "No services monitored",
+        "Status unknown: checks have stopped",
+        "Some checks are delayed",
+        "Waiting for the first checks",
+    ):
+        assert f'"{title}"' in view
+    assert "unknown" not in _body(page.script, "const OVERALL = {").split("};")[0]
+    assert '.overall[data-state="unknown"] { --ind: var(--neutral-solid); }' in css
+    assert '.overall[data-state="stale"]' in css
+
+
+def test_outdated_services_leave_the_operational_count_and_the_captions_say_so(
+    page: PageInspector,
+):
+    script = page.script
+    outdated = _body(script, "function isOutdated(monitor, data) {")
+
+    # The server's booleans decide; the visitor's clock does not.
+    assert 'return monitor.status === "up" && (data.stale || monitor.overdue);' in outdated
+    assert (
+        '`${counts.outdated}${counts.up ? " more:" : ""} no recent data` : upCaption(up, failed)'
+    ) in script
+    assert "`${counts.unknown} awaiting a check`" in script
+    assert 'const watched = data.stale ? "not being checked" : "monitored";' in script
+    assert '["NO RECENT DATA", "neutral"]' in script
+    assert "Date.now()" not in _body(script, "function showUpdated(data) {")
+
+
+def test_a_known_outage_keeps_its_title_and_adds_that_checks_have_stopped(page: PageInspector):
+    script = page.script
+
+    assert "if (data.status in OVERALL) return [data.status, OVERALL[data.status]];" in script
+    assert 'if (data.stale && counts.down) detail += " · checks have stopped";' in script
+
+
+def test_the_page_drops_its_last_view_after_90_s_without_an_answer(page: PageInspector):
+    script = page.script
+    expire = _body(script, "function expire() {")
+    load = _body(script, "async function loadOnce() {")
+
+    assert "const EXPIRE_MS = 90000;" in script
+    # Re-armed only by an answer, so a hanging or failing request cannot keep the view alive.
+    success, failure = load.split("} catch (error) {", 1)
+    assert success.index("clearTimeout(state.expiry);") < success.index(
+        "state.expiry = setTimeout(expire, EXPIRE_MS);"
+    )
+    assert "expiry" not in failure
+    assert "state.loaded = false;" in expire
+    assert "showUnavailable(" in expire

@@ -139,11 +139,13 @@ async def test_the_public_status_returns_exactly_the_documented_fields(
     body = response.json()
     assert body == {
         "status": "major_outage",
+        "stale": True,
         "generated_at": "2026-01-01T12:00:00Z",
         "monitors": [
             {
                 "name": "db-admin",
                 "status": "down",
+                "overdue": True,
                 "uptime_24h": 0.0,
                 "uptime_7d": 0.0,
                 "checks": [
@@ -211,6 +213,7 @@ async def test_the_public_status_is_in_the_openapi_without_a_security_scheme(app
     components = app.openapi()["components"]["schemas"]
     assert set(components["PublicStatusRead"]["properties"]) == {
         "status",
+        "stale",
         "generated_at",
         "monitors",
         "incidents",
@@ -218,6 +221,7 @@ async def test_the_public_status_is_in_the_openapi_without_a_security_scheme(app
     assert set(components["PublicMonitor"]["properties"]) == {
         "name",
         "status",
+        "overdue",
         "uptime_24h",
         "uptime_7d",
         "checks",

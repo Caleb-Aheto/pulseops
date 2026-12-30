@@ -1,9 +1,10 @@
 """The public status snapshot behind ``/status`` (ARCHITECTURE §10 row 23, §10.3, ADR-14).
 
-Read-only and anonymous: it reads only monitor ids, names and states, scheduled-run outcomes and
-times, and open-incident times, so nothing else (URLs, keywords, error text, latencies, audits,
-alerts, settings) can reach the response. One unit of work and at most five SQL statements per
-call, whatever the number of monitors.
+Read-only and anonymous: it reads only monitor ids, names, states and schedules, scheduled-run
+outcomes and times, open-incident times and the worker's heartbeat, so nothing else (URLs,
+keywords, error text, latencies, audits, alerts, settings) can reach the response. Of the schedules
+and the heartbeat only two booleans are shown: ``overdue`` and ``stale`` (§8.7). One unit of work
+and at most six SQL statements per call, whatever the number of monitors.
 """
 
 from datetime import datetime
@@ -12,12 +13,20 @@ from typing import Final
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pulseops.core.clock import Clock
-from pulseops.domain.enums import IncidentStatus, ProbeOutcome, ProbeTrigger, UptimeWindow
+from pulseops.domain.enums import (
+    IncidentStatus,
+    ProbeOutcome,
+    ProbeTrigger,
+    UptimeWindow,
+    WorkerState,
+)
+from pulseops.domain.freshness import is_overdue, worker_state
 from pulseops.domain.public_status import check_status, overall_status
 from pulseops.domain.stats import WINDOW_DURATIONS, uptime_pct
 from pulseops.repositories.incidents import IncidentRepository
 from pulseops.repositories.monitors import MonitorRepository
 from pulseops.repositories.probe_runs import ProbeRunRepository
+from pulseops.repositories.worker_heartbeats import WorkerHeartbeatRepository
 from pulseops.schemas.public_status import (
     PublicCheck,
     PublicIncident,
@@ -47,34 +56,52 @@ class PublicStatusService:
 
         Paused monitors and their incidents are left out (ADR-14). Uptime follows §8.5:
         scheduled runs only, half-open windows ending now, ``None`` without runs. ``checks``
-        are the latest 30 scheduled runs, oldest first.
+        are the latest 30 scheduled runs, oldest first. The overall state is never
+        ``operational`` while the worker is not reporting or a check is overdue (§8.7).
         """
         now = self._clock.now()
         day = now - WINDOW_DURATIONS[UptimeWindow.ONE_DAY]
         week = now - WINDOW_DURATIONS[UptimeWindow.SEVEN_DAYS]
         scheduled = ProbeTrigger.SCHEDULED
         async with unit_of_work(self._session_factory) as session:
+            last_seen_at = await WorkerHeartbeatRepository(session).last_seen_at()
             monitors = await MonitorRepository(session).enabled_statuses()
-            ids = [monitor_id for monitor_id, _, _ in monitors]
+            ids = [monitor.monitor_id for monitor in monitors]
             runs = ProbeRunRepository(session)
             daily = await runs.window_counts(ids, day, now, scheduled)
             weekly = await runs.window_counts(ids, week, now, scheduled)
             latest = await runs.latest_outcomes(ids, PUBLIC_CHECKS, scheduled)
             open_incidents = await IncidentRepository(session).open_since(ids)
 
-        names = {monitor_id: name for monitor_id, name, _ in monitors}
+        names = {monitor.monitor_id: monitor.name for monitor in monitors}
+        stale = worker_state(last_seen_at, now) is not WorkerState.OK
+        overdue = {
+            monitor.monitor_id
+            for monitor in monitors
+            if is_overdue(
+                enabled=True,
+                updated_at=monitor.updated_at,
+                interval_seconds=monitor.interval_seconds,
+                timeout_seconds=monitor.timeout_seconds,
+                now=now,
+            )
+        }
         return PublicStatusRead(
-            status=overall_status(status for _, _, status in monitors),
+            status=overall_status(
+                (monitor.status for monitor in monitors), current=not stale and not overdue
+            ),
+            stale=stale,
             generated_at=now,
             monitors=[
                 PublicMonitor(
-                    name=name,
-                    status=status,
-                    uptime_24h=_uptime(daily.get(monitor_id)),
-                    uptime_7d=_uptime(weekly.get(monitor_id)),
-                    checks=_checks(latest.get(monitor_id, [])),
+                    name=monitor.name,
+                    status=monitor.status,
+                    overdue=monitor.monitor_id in overdue,
+                    uptime_24h=_uptime(daily.get(monitor.monitor_id)),
+                    uptime_7d=_uptime(weekly.get(monitor.monitor_id)),
+                    checks=_checks(latest.get(monitor.monitor_id, [])),
                 )
-                for monitor_id, name, status in monitors
+                for monitor in monitors
             ],
             incidents=[
                 PublicIncident(

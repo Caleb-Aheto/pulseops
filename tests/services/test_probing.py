@@ -9,7 +9,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Self
 
 import httpx
@@ -1138,3 +1138,32 @@ async def _scheduled_run(
     route.mock(return_value=httpx.Response(200))
     clock.advance(INTERVAL)
     return await service.run_scheduled(monitor_id)
+
+
+# --- updated_at, from which overdue is measured (§8.7) ---------------------------------------
+
+
+async def test_scheduled_probes_and_reschedules_move_updated_at_and_manual_probes_do_not(
+    service: ProbeService,
+    route: respx.Route,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    monitor: MonitorRead,
+):
+    async def updated_at() -> datetime:
+        return (await _snapshot(session_factory, monitor.id)).monitor.updated_at
+
+    # The worker (re)schedules it; nothing else about a new monitor changes.
+    scheduled = frozen_clock.advance(500)
+    await service.reset_streaks(monitor.id)
+    assert await updated_at() == scheduled
+
+    frozen_clock.advance(500)
+    await service.run_manual(monitor.id)
+    assert await updated_at() == scheduled
+
+    for status_code in (200, 500):  # a failed check is still a check
+        route.mock(return_value=httpx.Response(status_code))
+        probed = frozen_clock.advance(INTERVAL)
+        await service.run_scheduled(monitor.id)
+        assert await updated_at() == probed

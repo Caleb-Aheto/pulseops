@@ -2,6 +2,8 @@
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +21,18 @@ NAME_CONSTRAINT = "uq_monitors_name"
 def name_taken(name: str) -> ConflictError:
     """The ``monitor_name_taken`` conflict for ``name``."""
     return ConflictError("monitor_name_taken", f"A monitor named {name!r} already exists.")
+
+
+@dataclass(frozen=True, slots=True)
+class EnabledStatus:
+    """What the public status page reads of one enabled monitor (§10.3)."""
+
+    monitor_id: uuid.UUID
+    name: str
+    status: MonitorStatus
+    updated_at: datetime
+    interval_seconds: int
+    timeout_seconds: float
 
 
 class MonitorRepository:
@@ -54,17 +68,24 @@ class MonitorRepository:
         )
         return [(monitor_id, interval) for monitor_id, interval in result]
 
-    async def enabled_statuses(self) -> list[tuple[uuid.UUID, str, MonitorStatus]]:
-        """Return ``(id, name, status)`` for every enabled monitor, ordered by name.
+    async def enabled_statuses(self) -> list[EnabledStatus]:
+        """Return the name, state and schedule of every enabled monitor, ordered by name.
 
-        Only these three columns are read: the public status page (§10.3) never loads a URL.
+        Only these columns are read: the public status page (§10.3) never loads a URL.
         """
         result = await self._session.execute(
-            select(Monitor.id, Monitor.name, Monitor.status)
+            select(
+                Monitor.id,
+                Monitor.name,
+                Monitor.status,
+                Monitor.updated_at,
+                Monitor.interval_seconds,
+                Monitor.timeout_seconds,
+            )
             .where(Monitor.enabled.is_(True))
             .order_by(Monitor.name)
         )
-        return [(monitor_id, name, status) for monitor_id, name, status in result]
+        return [EnabledStatus(*row) for row in result]
 
     async def get_by_name(self, name: str) -> Monitor | None:
         """Return the monitor called ``name``, or ``None``."""

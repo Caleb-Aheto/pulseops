@@ -2,7 +2,8 @@
 
 ``run_worker`` is the ``pulseops worker`` process: it owns the engine, the two probe HTTP clients
 and the scheduler, and stops on SIGINT/SIGTERM. Besides probing, the scheduler polls each log
-file listed in ``PULSEOPS_WATCH_PATHS`` (§12.5). ``start_embedded``/``stop_embedded`` run the
+file listed in ``PULSEOPS_WATCH_PATHS`` (§12.5) and records a heartbeat every 15 s, which tells the
+API that the worker is alive (§8.7). ``start_embedded``/``stop_embedded`` run the
 same worker inside the API process on the API's session factory (``serve --embedded-worker``).
 
 Shutdown stops scheduling new runs, waits at most ``SHUTDOWN_GRACE_SECONDS`` for running jobs,
@@ -44,12 +45,14 @@ from pulseops.services.log_watch_offsets import LogWatchOffsetService
 from pulseops.services.monitors import MonitorService
 from pulseops.services.probing import ProbeService, open_probe_service
 from pulseops.services.retention import RetentionService
+from pulseops.services.worker_heartbeat import HEARTBEAT_INTERVAL, WorkerHeartbeatService
 from pulseops.worker.reconciler import Reconciler
 from pulseops.worker.scheduler import JobGuard, add_interval_job, build_scheduler, watch_job_id
 
 logger = logging.getLogger(__name__)
 
 SHUTDOWN_GRACE_SECONDS: Final = 10.0
+HEARTBEAT_JOB_ID: Final = "heartbeat"
 RECONCILE_JOB_ID: Final = "reconcile"
 RETENTION_JOB_ID: Final = "retention"
 RETENTION_INTERVAL: Final = timedelta(days=1)
@@ -59,7 +62,7 @@ EMBEDDED_WORKER_ATTR: Final = "embedded_worker"
 
 
 class Worker:
-    """The scheduler with the probe, log-watch, reconcile and retention jobs of one process."""
+    """The scheduler of one process: heartbeat, probe, log-watch, reconcile and retention jobs."""
 
     def __init__(
         self,
@@ -83,13 +86,15 @@ class Worker:
         self.guard = JobGuard()
         self.reconciler = Reconciler(self.scheduler, self._monitors, probes, self.guard, clock, rng)
         self.retention = RetentionService(session_factory, clock, settings)
+        self.heartbeat = WorkerHeartbeatService(session_factory, clock)
         self.watchers: list[LogWatcher] = []
 
     async def start(self, *, paused: bool = False) -> None:
-        """Reconcile once, add the reconcile, retention and log-watch jobs, then start scheduling.
+        """Reconcile once, add the other jobs, then start scheduling.
 
-        The reconcile job repeats every ``reconcile_interval_seconds``. Retention runs at
-        startup and then daily. Each watched log file resumes from its saved offset when it is
+        The heartbeat job runs at startup and then every 15 s (§8.7); like any other job, a
+        failed beat is logged and never stops the probes. The reconcile job repeats every
+        ``reconcile_interval_seconds``. Retention runs at startup and then daily. Each watched log file resumes from its saved offset when it is
         still the same file and not shorter, restarts at byte 0 after a rotation or truncation,
         and starts at its current end when no offset was saved yet (§12.5, ADR-15); it is
         polled every ``watch_interval_seconds``. An unknown monitor in ``PULSEOPS_WATCH_PATHS``
@@ -102,6 +107,13 @@ class Worker:
         self.scheduler.start(paused=True)
         await self.reconciler.sync()
         now = self._clock.now()
+        add_interval_job(
+            self.scheduler,
+            HEARTBEAT_JOB_ID,
+            self.guard.wrap("heartbeat", self.heartbeat.beat),
+            interval=HEARTBEAT_INTERVAL,
+            first_run=now,
+        )
         reconcile_every = timedelta(seconds=self._settings.reconcile_interval_seconds)
         add_interval_job(
             self.scheduler,

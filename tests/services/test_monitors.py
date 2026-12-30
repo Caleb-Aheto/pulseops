@@ -413,3 +413,41 @@ async def test_enabled_schedules_returns_id_and_interval_of_enabled_monitors_onl
             key=lambda schedule: schedule.monitor_id,
         )
     )
+
+
+# --- overdue (§8.7) ----------------------------------------------------------------------
+
+
+async def test_every_read_reports_an_overdue_monitor_until_it_is_paused(
+    service: MonitorService, frozen_clock: FrozenClock
+):
+    created = await service.create(_create(interval_seconds=60, timeout_seconds=10))
+    assert created.overdue is False  # brand new: a full allowance before its first check is late
+
+    frozen_clock.advance(160)
+    assert (await service.get(created.id)).overdue is False
+    frozen_clock.advance(1)
+    assert (await service.get(created.id)).overdue is True
+    assert (await service.get_by_name(created.name)).overdue is True
+    assert [monitor.overdue for monitor in (await service.list()).items] == [True]
+
+    assert (await service.pause(created.id)).overdue is False
+    frozen_clock.advance(86_400)
+    assert (await service.get(created.id)).overdue is False
+    # Resuming starts a new allowance.
+    assert (await service.resume(created.id)).overdue is False
+
+
+async def test_editing_a_stuck_monitor_restarts_its_overdue_allowance(
+    service: MonitorService, frozen_clock: FrozenClock
+):
+    """The accepted tradeoff of measuring from ``updated_at`` (ADR-16)."""
+    created = await service.create(_create(interval_seconds=60, timeout_seconds=10))
+    frozen_clock.advance(161)
+    assert (await service.get(created.id)).overdue is True
+
+    renamed = await service.update(created.id, MonitorUpdate(name="renamed-api"))
+
+    assert renamed.overdue is False
+    frozen_clock.advance(161)
+    assert (await service.get(created.id)).overdue is True

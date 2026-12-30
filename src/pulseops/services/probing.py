@@ -104,13 +104,17 @@ def _probe_run(monitor_id: uuid.UUID, result: ProbeResult, trigger: ProbeTrigger
 
 
 def _write_runtime_state(monitor: Monitor, decision: Decision, now: datetime) -> None:
-    """Write the decision's status and streaks; ``last_probe_at`` always moves (§8.3)."""
+    """Write the decision's status and streaks; ``last_probe_at`` always moves (§8.3).
+
+    ``updated_at`` moves with it: the overdue rule measures from there (§8.7).
+    """
     if decision.status != monitor.status:
         monitor.last_status_change_at = now
     monitor.status = decision.status
     monitor.consecutive_failures = decision.consecutive_failures
     monitor.consecutive_successes = decision.consecutive_successes
     monitor.last_probe_at = now
+    monitor.updated_at = now
 
 
 async def _incident_alert(
@@ -302,7 +306,8 @@ class ProbeService:
     async def reset_streaks(self, monitor_id: uuid.UUID) -> MonitorRead:
         """Zero both streaks; status becomes ``DOWN`` if an incident is open, else ``UNKNOWN``.
 
-        The scheduler calls this when it re-adds a resumed monitor's job (§8.4).
+        The scheduler calls this when it (re-)adds a monitor's job (§8.4). ``updated_at`` always
+        moves, so a monitor just scheduled gets a full allowance before it is overdue (§8.7).
         """
         async with unit_of_work(self._session_factory) as session:
             monitor = _require(
@@ -310,11 +315,13 @@ class ProbeService:
             )
             has_open_incident = await IncidentRepository(session).get_open(monitor_id) is not None
             status = MonitorStatus.DOWN if has_open_incident else MonitorStatus.UNKNOWN
+            now = self._clock.now()
             if status != monitor.status:
-                monitor.last_status_change_at = self._clock.now()
+                monitor.last_status_change_at = now
             monitor.status = status
             monitor.consecutive_failures = 0
             monitor.consecutive_successes = 0
+            monitor.updated_at = now
             return MonitorRead.model_validate(monitor)
 
 

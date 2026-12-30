@@ -19,6 +19,7 @@ from pulseops.core.errors import DatabaseUnavailableError, DomainValidationError
 from pulseops.core.logging import log_event
 from pulseops.db.models import Monitor
 from pulseops.domain.enums import MonitorStatus
+from pulseops.domain.freshness import is_overdue
 from pulseops.repositories.monitors import MonitorRepository, name_taken
 from pulseops.schemas.common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page
 from pulseops.schemas.monitors import (
@@ -69,6 +70,17 @@ class MonitorService:
             raise _not_found(monitor_id)
         return monitor
 
+    def _read(self, monitor: Monitor) -> MonitorRead:
+        """``monitor`` as a response, with ``overdue`` decided by the server's clock (§8.7)."""
+        overdue = is_overdue(
+            enabled=monitor.enabled,
+            updated_at=monitor.updated_at,
+            interval_seconds=monitor.interval_seconds,
+            timeout_seconds=monitor.timeout_seconds,
+            now=self._clock.now(),
+        )
+        return MonitorRead.model_validate(monitor).model_copy(update={"overdue": overdue})
+
     async def create(self, data: MonitorCreate) -> MonitorRead:
         """Create a monitor; a taken name raises ``ConflictError(monitor_name_taken)``."""
         async with self._unit_of_work() as repository:
@@ -78,14 +90,14 @@ class MonitorService:
             monitor = await repository.add(
                 Monitor(**data.model_dump(), created_at=now, updated_at=now)
             )
-            result = MonitorRead.model_validate(monitor)
+            result = self._read(monitor)
         log_event(logger, "monitor.created", monitor_id=str(result.id), name=result.name)
         return result
 
     async def get(self, monitor_id: uuid.UUID) -> MonitorRead:
         """Return the monitor with ``monitor_id`` or raise ``NotFoundError``."""
         async with self._unit_of_work() as repository:
-            return MonitorRead.model_validate(await self._require(repository, monitor_id))
+            return self._read(await self._require(repository, monitor_id))
 
     async def get_by_name(self, name: str) -> MonitorRead:
         """Return the monitor called ``name`` or raise ``NotFoundError``."""
@@ -93,7 +105,7 @@ class MonitorService:
             monitor = await repository.get_by_name(name)
             if monitor is None:
                 raise _not_found(name)
-            return MonitorRead.model_validate(monitor)
+            return self._read(monitor)
 
     async def list(
         self,
@@ -112,7 +124,7 @@ class MonitorService:
             monitors, total = await repository.list(
                 enabled=enabled, status=status, limit=limit, offset=offset
             )
-            items = [MonitorRead.model_validate(monitor) for monitor in monitors]
+            items = [self._read(monitor) for monitor in monitors]
         return Page[MonitorRead](items=items, total=total, limit=limit, offset=offset)
 
     async def enabled_schedules(self) -> tuple[MonitorSchedule, ...]:
@@ -143,7 +155,7 @@ class MonitorService:
                 setattr(monitor, field, value)
             monitor.updated_at = self._clock.now()
             await repository.flush(new_name)
-            result = MonitorRead.model_validate(monitor)
+            result = self._read(monitor)
         log_event(logger, "monitor.updated", monitor_id=str(monitor_id), fields=sorted(changes))
         return result
 
@@ -168,7 +180,7 @@ class MonitorService:
             if changed:
                 monitor.enabled = enabled
                 monitor.updated_at = self._clock.now()
-            result = MonitorRead.model_validate(monitor)
+            result = self._read(monitor)
         if changed:
             event = "monitor.resumed" if enabled else "monitor.paused"
             log_event(logger, event, monitor_id=str(monitor_id))
