@@ -91,6 +91,8 @@ class ProbeRun(Base):
     __tablename__ = "probe_runs"
     __table_args__ = (
         Index(None, "monitor_id", "started_at"),
+        # Covers the overview's window statistics (§8.5), so they never read the table rows.
+        Index(None, "monitor_id", "trigger", "started_at", "outcome", "duration_ms"),
         CheckConstraint("duration_ms >= 0", name="duration_nonneg"),
         CheckConstraint("attempts >= 1", name="attempts_positive"),
     )
@@ -149,11 +151,12 @@ class Incident(Base):
     reopen_count: Mapped[int] = mapped_column(default=0)
     failed_probe_count: Mapped[int] = mapped_column(default=0)
     last_error: Mapped[str | None] = mapped_column(String(1024))
+    # Indexed: without them, pruning a probe run scans every incident for its SET NULL (§13).
     opening_probe_run_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("probe_runs.id", ondelete="SET NULL")
+        ForeignKey("probe_runs.id", ondelete="SET NULL"), index=True
     )
     resolving_probe_run_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("probe_runs.id", ondelete="SET NULL")
+        ForeignKey("probe_runs.id", ondelete="SET NULL"), index=True
     )
 
     monitor: Mapped[Monitor] = relationship(back_populates="incidents", lazy="raise")
@@ -165,6 +168,7 @@ class AuditReport(Base):
     __tablename__ = "audit_reports"
     __table_args__ = (
         Index(None, "created_at"),
+        Index(None, "status", "created_at"),
         CheckConstraint(
             "lines_parsed + lines_rejected <= lines_total", name="line_counts_consistent"
         ),

@@ -245,7 +245,7 @@ Each alert carries `event`, `title`, `severity`, `summary`, `timestamp`, the `mo
 
 Delivery runs in the background, after the probe or audit has been saved, so it never delays or rolls back probes, incidents or audits. Each attempt has a 5 s deadline and redirects are not followed. A network error, a timeout, HTTP `429` or a `5xx` answer is retried twice, after 1 s and then 2 s; any other answer fails at once. Stopping the worker cuts a pending retry short instead of waiting for it.
 
-Every delivery that ends, delivered or failed, is recorded (#50) with its attempts, the final HTTP status and a short error summary such as `HTTP 503 Service Unavailable`. Read the history with `pulseops alert deliveries [--status failed] [--json]`, `GET /api/v1/alerts/deliveries` or the dashboard's **Alerts** panel. It is pruned with the probe history after `PULSEOPS_RETENTION_DAYS`. To check the webhook end to end, send a harmless `alert.test` with `pulseops alert test`, `POST /api/v1/alerts/test` or the dashboard's **Test alert** button. Without a webhook configured, these return a `409 webhook_not_configured` (CLI exit 4).
+Every delivery that ends, delivered or failed, is recorded (#50) with its attempts, the final HTTP status and a short error summary such as `HTTP 503 Service Unavailable`. Read the history with `pulseops alert deliveries [--status failed] [--json]`, `GET /api/v1/alerts/deliveries` or the dashboard's **Alerts** panel. It is pruned, like the probe history, after `PULSEOPS_RETENTION_DAYS`. To check the webhook end to end, send a harmless `alert.test` with `pulseops alert test`, `POST /api/v1/alerts/test` or the dashboard's **Test alert** button. Without a webhook configured, these return a `409 webhook_not_configured` (CLI exit 4).
 
 The URL is treated as a secret: it is never logged or stored, and error summaries are built without it. After upgrading, run `pulseops db upgrade` (#50 adds the `alert_deliveries` table). Full contract: [ARCHITECTURE §8.6](ARCHITECTURE.md#86-outbound-alerts-servicesalertspy-servicesalert_deliveriespy-v02-v03).
 
@@ -310,7 +310,8 @@ Environment variables prefixed `PULSEOPS_` (a `.env` file is also read). Full ta
 | `PULSEOPS_DATABASE_URL` | `sqlite+aiosqlite:///./pulseops.db` | `postgresql://…` is normalised to `asyncpg` |
 | `PULSEOPS_API_TOKEN` | *unset* | Bearer token for `/api/v1/*`. Required for a non-loopback bind. |
 | `PULSEOPS_MAX_CONCURRENT_PROBES` | `20` | Global probe concurrency |
-| `PULSEOPS_RETENTION_DAYS` | `30` | Probe and alert delivery history retained |
+| `PULSEOPS_RETENTION_DAYS` | `30` | Days of probe and alert delivery history kept |
+| `PULSEOPS_AUDIT_RETENTION_DAYS` | `30` | Days of audit reports kept (1–3650) |
 | `PULSEOPS_AUDIT_MAX_UPLOAD_BYTES` | `52428800` | Log upload cap (50 MiB); also the largest batch one watch poll reads |
 | `PULSEOPS_WATCH_PATHS` | *empty* | Comma-separated `path:format[:monitor_name]` files the worker tails and audits |
 | `PULSEOPS_WATCH_INTERVAL_SECONDS` | `5` | Poll interval of the worker's log-watch jobs (1–3600) |
@@ -346,7 +347,7 @@ pulseops/
 │   ├── db/                models, async engine, SQLite pragmas, Alembic migrations
 │   ├── repositories/      monitors, probe_runs, incidents, audit_reports, alert_deliveries, log_watch_offsets
 │   ├── schemas/           Pydantic v2 I/O models shared by API and CLI --json
-│   ├── services/          monitors, probing, incidents, uptime, audits, log_watch (+ offsets), retention, alerts, public_status
+│   ├── services/          monitors, probing, incidents, uptime, overview, audits, log_watch (+ offsets), retention, alerts, public_status
 │   ├── probes/            HttpProber, TlsInspector, ProbeSpec / ProbeResult
 │   ├── audit/             parsers (jsonl, nginx) → aggregator → rules AUD001–AUD007
 │   ├── worker/            scheduler, reconciler, runner (SIGINT/SIGTERM shutdown)

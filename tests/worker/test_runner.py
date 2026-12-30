@@ -40,13 +40,16 @@ from pulseops.domain.enums import (
     WorkerState,
 )
 from pulseops.probes.http import ProbeHttpClients
-from pulseops.services import probing
+from pulseops.services import probing, retention as retention_module
 from pulseops.services.alert_deliveries import AlertDeliveryService
-from pulseops.services.audits import AuditService
+from pulseops.services.audits import INTERRUPTED_MESSAGE, AuditService
 from pulseops.services.log_watch import WatchTarget, watch_path_key
 from pulseops.services.monitors import MonitorService
+from pulseops.services.retention import RetentionService
 from pulseops.services.worker_heartbeat import WorkerHeartbeatService
 from pulseops.worker.runner import (
+    AUDIT_RECOVERY_JOB_ID,
+    AUDIT_RETENTION_JOB_ID,
     EMBEDDED_WORKER_ATTR,
     HEARTBEAT_JOB_ID,
     RECONCILE_JOB_ID,
@@ -123,7 +126,7 @@ async def _runs_per_monitor(session_factory: SessionFactory) -> dict[uuid.UUID, 
 # --- start ---------------------------------------------------------------------------------
 
 
-async def test_start_reconciles_and_adds_the_reconcile_and_retention_jobs(
+async def test_start_reconciles_and_adds_the_reconcile_and_upkeep_jobs(
     settings: Settings,
     session_factory: SessionFactory,
     monitors: MonitorService,
@@ -141,6 +144,8 @@ async def test_start_reconciles_and_adds_the_reconcile_and_retention_jobs(
             HEARTBEAT_JOB_ID,
             RECONCILE_JOB_ID,
             RETENTION_JOB_ID,
+            AUDIT_RETENTION_JOB_ID,
+            AUDIT_RECOVERY_JOB_ID,
         }
         reconcile, retention = jobs[RECONCILE_JOB_ID], jobs[RETENTION_JOB_ID]
         every = timedelta(seconds=settings.reconcile_interval_seconds)
@@ -148,10 +153,18 @@ async def test_start_reconciles_and_adds_the_reconcile_and_retention_jobs(
         assert reconcile.next_run_time == FROZEN_START + every
         assert retention.trigger.interval == timedelta(days=1)
         assert retention.next_run_time == FROZEN_START  # prunes at startup, then daily
+        audit_retention, recovery = jobs[AUDIT_RETENTION_JOB_ID], jobs[AUDIT_RECOVERY_JOB_ID]
+        assert audit_retention.trigger.interval == timedelta(days=1)
+        assert audit_retention.next_run_time == FROZEN_START
+        assert recovery.trigger.interval == timedelta(minutes=5)
+        assert recovery.next_run_time == FROZEN_START  # sweeps at startup, then every 5 min
+        for job in (audit_retention, recovery):
+            assert job.coalesce is True
+            assert job.max_instances == 1
         assert worker.scheduler.running
 
     [started] = log_records(caplog, "worker.started")
-    assert started["jobs"] == 4
+    assert started["jobs"] == 6
     assert isinstance(started["host"], str)
     assert isinstance(started["pid"], int)
     assert log_records(caplog, "worker.stopped") == [{"cancelled": 0}]
@@ -240,6 +253,8 @@ async def test_two_reconcile_cycles_and_fired_jobs_produce_probe_runs(
             HEARTBEAT_JOB_ID,
             RECONCILE_JOB_ID,
             RETENTION_JOB_ID,
+            AUDIT_RETENTION_JOB_ID,
+            AUDIT_RECOVERY_JOB_ID,
         }
 
         await monitors.pause(bravo.id)
@@ -252,6 +267,8 @@ async def test_two_reconcile_cycles_and_fired_jobs_produce_probe_runs(
             HEARTBEAT_JOB_ID,
             RECONCILE_JOB_ID,
             RETENTION_JOB_ID,
+            AUDIT_RETENTION_JOB_ID,
+            AUDIT_RECOVERY_JOB_ID,
         }
 
         second = await fire_due(worker.scheduler, frozen_clock.advance(65))
@@ -366,7 +383,111 @@ async def test_a_failed_heartbeat_is_logged_and_the_probes_go_on(
     assert await _runs_per_monitor(session_factory) == {monitor.id: 1}
 
 
+# --- upkeep: audit retention and recovery (§12.1, §13) ----------------------------------------
+
+
+async def _add_report(
+    session_factory: SessionFactory, age: timedelta, status: AuditStatus = AuditStatus.COMPLETED
+) -> uuid.UUID:
+    report = AuditReport(
+        source_name="access.log",
+        source_sha256="",
+        source_bytes=0,
+        log_format=LogFormat.JSONL,
+        status=status,
+        created_at=FROZEN_START - age,
+    )
+    async with session_factory() as session, session.begin():
+        session.add(report)
+    return report.id
+
+
+async def test_worker_startup_prunes_old_audits_and_ends_interrupted_ones(
+    settings: Settings, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    await _add_report(session_factory, timedelta(days=31))
+    crashed = await _add_report(session_factory, timedelta(hours=2), AuditStatus.RUNNING)
+    live = await _add_report(session_factory, timedelta(minutes=1), AuditStatus.RUNNING)
+
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        fired = await fire_due(worker.scheduler, frozen_clock.now())
+
+    assert {AUDIT_RETENTION_JOB_ID, AUDIT_RECOVERY_JOB_ID} <= set(fired)
+    reports = {report.id: report for report in await _audit_reports(session_factory)}
+    assert set(reports) == {crashed, live}
+    assert reports[crashed].status is AuditStatus.FAILED
+    assert reports[crashed].error_message == INTERRUPTED_MESSAGE
+    # Another process may still be running it: only its age counts, at startup too.
+    assert reports[live].status is AuditStatus.RUNNING
+
+
+@pytest.mark.parametrize(
+    ("service", "method", "failed", "others"),
+    [
+        (RetentionService, "prune", "retention", {"audit_retention", "audit_recovery"}),
+        (RetentionService, "prune_audit_reports", "audit_retention", {"retention"}),
+        (AuditService, "fail_interrupted", "audit_recovery", {"retention", "audit_retention"}),
+    ],
+)
+async def test_one_failing_upkeep_job_never_stops_the_others(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    service: type,
+    method: str,
+    failed: str,
+    others: set[str],
+):
+    async def locked(self: object) -> int:
+        raise DatabaseUnavailableError("database is locked")
+
+    monkeypatch.setattr(service, method, locked)
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        fired = await fire_due(worker.scheduler, frozen_clock.now())
+
+    assert others | {failed, HEARTBEAT_JOB_ID} <= set(fired)
+    assert [record["job"] for record in log_records(caplog, "worker.job_error")] == [failed]
+
+
 # --- shutdown ------------------------------------------------------------------------------
+
+
+async def test_stop_ends_a_running_prune_after_its_current_batch(
+    settings: Settings,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    caplog.set_level(logging.INFO, logger=RUNNER_LOGGER)
+    monkeypatch.setattr(retention_module, "PRUNE_BATCH_ROWS", 2)
+    for days in range(6):
+        await _add_report(session_factory, timedelta(days=40 + days))
+    between_batches, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(seconds: float) -> None:
+        between_batches.set()
+        await release.wait()
+
+    async with worker_scope(settings, session_factory, frozen_clock, paused=True) as worker:
+        monkeypatch.setattr(worker.retention, "_sleep", pause)
+        prune = worker.scheduler.get_job(AUDIT_RETENTION_JOB_ID).func
+        job = asyncio.create_task(prune())
+        await between_batches.wait()
+        stopping = asyncio.create_task(worker.stop())
+        await asyncio.sleep(0)  # a yield, not a delay: stop() is now draining
+        release.set()
+        await stopping
+
+        assert job.done()
+        assert not job.cancelled()
+
+    # The committed batch stays deleted, the rest waits for the next run, nothing was cut off.
+    assert len(await _audit_reports(session_factory)) == 4
+    assert log_records(caplog, "worker.stopped") == [{"cancelled": 0}]
+    assert log_records(caplog, "worker.job_error") == []
 
 
 async def test_run_worker_returns_cleanly_when_its_stop_event_is_set_and_closes_both_clients(
@@ -549,6 +670,8 @@ async def test_watch_paths_add_one_guarded_watch_job_per_file_alongside_probe_jo
             HEARTBEAT_JOB_ID,
             RECONCILE_JOB_ID,
             RETENTION_JOB_ID,
+            AUDIT_RETENTION_JOB_ID,
+            AUDIT_RECOVERY_JOB_ID,
             watch_job_id(0),
             watch_job_id(1),
         }

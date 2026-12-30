@@ -10,6 +10,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -36,6 +37,18 @@ def _not_found(reference: uuid.UUID | str) -> NotFoundError:
     """The ``monitor_not_found`` error for an id or a name."""
     label = f"{reference!r}" if isinstance(reference, str) else str(reference)
     return NotFoundError("monitor", f"Monitor {label} not found.")
+
+
+def monitor_read(monitor: Monitor, now: datetime) -> MonitorRead:
+    """``monitor`` as a response, with ``overdue`` decided at ``now``, the server's time (§8.7)."""
+    overdue = is_overdue(
+        enabled=monitor.enabled,
+        updated_at=monitor.updated_at,
+        interval_seconds=monitor.interval_seconds,
+        timeout_seconds=monitor.timeout_seconds,
+        now=now,
+    )
+    return MonitorRead.model_validate(monitor).model_copy(update={"overdue": overdue})
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,15 +84,8 @@ class MonitorService:
         return monitor
 
     def _read(self, monitor: Monitor) -> MonitorRead:
-        """``monitor`` as a response, with ``overdue`` decided by the server's clock (§8.7)."""
-        overdue = is_overdue(
-            enabled=monitor.enabled,
-            updated_at=monitor.updated_at,
-            interval_seconds=monitor.interval_seconds,
-            timeout_seconds=monitor.timeout_seconds,
-            now=self._clock.now(),
-        )
-        return MonitorRead.model_validate(monitor).model_copy(update={"overdue": overdue})
+        """``monitor`` as a response, judged by the service's clock."""
+        return monitor_read(monitor, self._clock.now())
 
     async def create(self, data: MonitorCreate) -> MonitorRead:
         """Create a monitor; a taken name raises ``ConflictError(monitor_name_taken)``."""

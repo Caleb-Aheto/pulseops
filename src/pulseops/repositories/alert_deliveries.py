@@ -3,13 +3,13 @@
 import uuid
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, func, select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pulseops.db.models import AlertDelivery, Monitor
 from pulseops.domain.enums import AlertDeliveryStatus
+from pulseops.repositories.batches import delete_batch
 
 
 class AlertDeliveryRepository:
@@ -48,12 +48,13 @@ class AlertDeliveryRepository:
         )
         return page.scalars().all(), count.scalar_one()
 
-    async def delete_created_before(self, cutoff: datetime) -> int:
-        """Delete every delivery created before ``cutoff`` and return how many there were."""
-        result = await self._session.execute(
-            delete(AlertDelivery)
-            .where(AlertDelivery.created_at < cutoff)
-            .execution_options(synchronize_session=False)
+    async def delete_created_before(self, cutoff: datetime, *, limit: int) -> int:
+        """Delete the ``limit`` oldest deliveries created before ``cutoff``; return how many."""
+        return await delete_batch(
+            self._session,
+            AlertDelivery,
+            AlertDelivery.id,
+            AlertDelivery.created_at < cutoff,
+            order_by=AlertDelivery.created_at,
+            limit=limit,
         )
-        # A bulk DELETE always returns a cursor result, which carries the row count.
-        return cast(CursorResult[Any], result).rowcount

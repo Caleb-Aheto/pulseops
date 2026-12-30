@@ -968,6 +968,45 @@ heartbeat, a `pulseops db downgrade` command and configurable thresholds.
 - [x] The heartbeat runs while every probe slot is busy.
 - [x] The migration downgrades cleanly; `alembic check` is clean.
 
+### Bounded audit data, interrupted audits and the overview endpoint (no GitHub issue)
+
+**Goal:** no table grows without limit, no audit stays `running` forever, and a dashboard refresh costs
+the same few requests however many monitors there are.
+
+**Branch:** `feat/bounded-data-overview`
+
+**Scope** (ARCHITECTURE §8.5, §10 row 24, §10.2, §12.1, §13, ADR-17)
+- Alembic revision `d8420885423b`: four indexes, no table or column.
+- `PULSEOPS_AUDIT_RETENTION_DAYS` and an `audit_retention` job; every prune in batches of 500.
+- An `audit_recovery` job: audits still `running` after 15 min become `failed`; a late result wins.
+- `GET /api/v1/overview`, used by the dashboard instead of two requests per monitor.
+
+**Out of scope:** the `alert_deliveries` schema, a durable alert queue and dead-worker alerts (the
+next change, which must amend ADR-13 and keep the prune away from pending rows); `webhook_configured`
+in the API, which belongs with that change; the `request(s)` wording of AUD002, AUD004 and AUD005; a
+browser smoke test in CI.
+
+**Acceptance criteria**
+- [x] Audit reports past their retention are pruned; a failed or stopped prune keeps its finished
+      batches and the next run continues.
+- [x] Every batch finds its rows through an index (SQLite query plan).
+- [x] An interrupted audit reads `failed` with its reason; a late result clears it.
+- [x] The overview equals `UptimeService` in all four windows, in four statements per page.
+- [x] The dashboard makes no per-monitor request except for open **Checks** drawers.
+- [x] The migration's downgrade drops only the four indexes; `alembic check` is clean.
+- [ ] `EXPLAIN (ANALYZE, BUFFERS)` of the `30d` overview on a PostgreSQL with production-sized
+      history (measured on SQLite only so far).
+
+### Bug: `/status` fails with more than 500 enabled monitors (no GitHub issue)
+
+`ProbeRunRepository.latest_outcomes` builds one `UNION ALL` branch per enabled monitor, and SQLite
+refuses more than 500 (`too many terms in compound SELECT`), so `GET /api/v1/public/status` fails. The
+overview is safe: it reads at most 200 monitors per page. Not fixed yet; found while planning the
+overview.
+
+- [ ] The public status answers with 501 enabled monitors on SQLite, for example by splitting the
+      monitors into chunks, with a regression test.
+
 ---
 
 ## Icebox (post-v0.1; not scheduled)

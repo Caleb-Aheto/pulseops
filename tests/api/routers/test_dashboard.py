@@ -27,6 +27,7 @@ from pulseops.domain.enums import AuditStatus, Severity, UptimeWindow
 from pulseops.domain.stats import uptime_pct
 from pulseops.domain.tls_policy import CRITICAL_WITHIN, WARNING_WITHIN
 from pulseops.schemas.monitors import MonitorCreate, MonitorRead, MonitorUpdate
+from pulseops.schemas.overview import OverviewRun, OverviewUptime
 
 HTTP_METHODS: Final = frozenset({"get", "put", "post", "patch", "delete", "head", "options"})
 # One `api("METHOD", "path/template", ...)` call site in the dashboard script.
@@ -347,20 +348,29 @@ def test_delete_asks_for_confirmation_before_calling_the_api(page: PageInspector
     assert 'accept: "Delete monitor"' in body
 
 
-def test_heartbeat_and_checks_share_the_thirty_latest_probe_runs(page: PageInspector):
+def test_the_heartbeat_reads_the_overview_and_only_open_drawers_read_probe_runs(
+    page: PageInspector,
+):
     script = page.script
+    load = function_body(script, "async function loadData() {")
 
     assert "const HEARTBEAT_TICKS = 30;" in script
     assert "const RECENT_CHECKS = 10;" in script
-    # One probe-runs page per monitor per refresh feeds both the heartbeat bar and the drawer.
+    # One overview feeds every row; a refresh asks for full runs only where a drawer is open.
+    assert "state.recentRuns.get(monitor.id)" in function_body(
+        script, "function heartbeat(monitor) {"
+    )
+    assert "[...state.checksOpen].map(async (id) => [id, await loadProbeRuns(id)])" in load
+    assert "monitors.map((monitor) => loadProbeRuns" not in script
+    assert "/uptime" not in script
+    assert re.findall(r"\bloadProbeRuns\((\w+)\)", script) == ["monitorId", "id", "monitorId"]
     assert (
         'api("GET", "api/v1/monitors/{monitor_id}/probe-runs", {\n'
         "        params: { monitor_id: monitorId }, query: { limit: HEARTBEAT_TICKS },"
     ) in script
-    assert "monitors.map((monitor) => loadProbeRuns(monitor.id))" in script
     assert script.count('"api/v1/monitors/{monitor_id}/probe-runs"') == 1
     # The drawer charts the 30 and lists the newest ten.
-    assert "data.items.slice(0, HEARTBEAT_TICKS).reverse()" in script
+    assert "data.items.slice(0, HEARTBEAT_TICKS)" in script
     assert "const recent = data.items.slice(0, RECENT_CHECKS);" in script
     assert 'checksToggle.setAttribute("aria-expanded", String(checksOpen));' in script
 
@@ -431,11 +441,13 @@ def test_every_route_the_dashboard_calls_is_in_the_openapi_contract(
     called = api_calls(page.script)
 
     assert called - served == set(), "the dashboard calls routes the API does not serve"
+    # The overview replaced the monitor list and one uptime request per monitor (ADR-17).
+    assert ("GET", "/api/v1/monitors") not in called
+    assert ("GET", "/api/v1/monitors/{monitor_id}/uptime") not in called
     assert called >= {
         ("GET", "/readyz"),
-        ("GET", "/api/v1/monitors"),
+        ("GET", "/api/v1/overview"),
         ("POST", "/api/v1/monitors"),
-        ("GET", "/api/v1/monitors/{monitor_id}/uptime"),
         ("GET", "/api/v1/monitors/{monitor_id}/probe-runs"),
         ("DELETE", "/api/v1/monitors/{monitor_id}"),
         ("PATCH", "/api/v1/monitors/{monitor_id}"),
@@ -511,7 +523,7 @@ def test_the_window_switcher_offers_every_uptime_window_and_defaults_to_24h(page
     assert [window for window, pressed in buttons if pressed == "true"] == ["24h"]
     assert 'const WINDOWS = ["1h", "24h", "7d", "30d"];' in script
     assert 'const DEFAULT_WINDOW = "24h";' in script
-    assert "query: { window: state.window }" in script
+    assert "query: { window: windowName, limit: PAGE_LIMIT, offset }" in script
     # The choice is kept per tab, never in localStorage.
     assert "sessionStorage.setItem(WINDOW_KEY, windowName);" in script
     # The heading names the window of the figures shown, not one that is still loading.
@@ -1296,10 +1308,10 @@ def test_a_window_that_fails_to_load_falls_back_to_the_one_on_screen(page: PageI
     load = function_body(script, "async function loadData() {")
     failure = function_body(script, "async function refreshOnce() {").split("} catch", 1)[1]
 
-    # Captured when the uptimes are requested, recorded once their data is rendered.
+    # Captured when the overview is requested, for all its pages, recorded once their data is rendered.
     assert (
         load.index("const loadedWindow = state.window;")
-        < load.index("monitors.map(loadUptime)")
+        < load.index("fetchOverview(loadedWindow)")
         < load.index("state.loadedWindow = loadedWindow;")
     )
     assert "state.loaded && !state.again && state.loadedWindow !== failedWindow" in failure
@@ -1862,8 +1874,67 @@ def test_the_heartbeat_shows_failures_by_shape_and_works_from_the_keyboard(page:
 def test_checks_that_failed_to_load_never_read_as_no_checks(page: PageInspector):
     strip = function_body(page.script, "function heartbeat(monitor) {")
 
-    assert strip.index("if (data.error)") < strip.index('"No checks yet"')
-    assert '"Checks not loaded"' in strip.split("if (data.error)", 1)[1].split("\n", 1)[0]
+    assert strip.index("if (!recent)") < strip.index('"No checks yet"')
+    assert '"Checks not loaded"' in strip.split("if (!recent)", 1)[1].split("\n", 1)[0]
+    drawer = page.script.split("function checksRow(", 1)[1].split("\n  }\n", 1)[0]
+    assert drawer.index("if (data.error)") < drawer.index('"No checks yet:')
+    assert "Could not load recent checks: ${data.error}" in drawer
+
+
+def test_every_overview_page_belongs_to_the_session_and_window_that_asked(page: PageInspector):
+    fetch = function_body(page.script, "async function fetchOverview(windowName) {")
+    loop = fetch.split("for (let offset = 0; ; offset += PAGE_LIMIT) {", 1)[1]
+
+    # Each request is signed with the current session, so page 2 of an ended one never starts.
+    assert fetch.index("const session = state.session;") < fetch.index("for (")
+    assert (
+        loop.index('await api("GET", "api/v1/overview"')
+        < loop.index("if (session !== state.session) return [];")
+        < loop.index("items.set(item.monitor.id, item)")
+        < loop.index("offset + page.items.length >= page.total")
+    )
+    assert "state.window" not in fetch
+    assert "page.items.length === 0 ||" in loop  # monitors deleted meanwhile cannot loop it
+
+
+def test_the_rows_read_only_what_the_overview_sends(page: PageInspector):
+    script = page.script
+    readers = [
+        "function heartbeat(monitor) {",
+        "function showRunTip(run, x, y) {",
+        "function runSummary(run) {",
+        "function latestCheck(monitor) {",
+        "function statusBadge(monitor) {",
+        "function statusTitle(monitor) {",
+        "function lastCheckCell(monitor) {",
+        "function renderMonitors(monitors, uptimes) {",
+    ]
+    bodies = "".join(function_body(script, signature) for signature in readers)
+
+    # A run's error text exists only in the drawer, which reads the full probe runs.
+    assert "error_message" not in bodies
+    assert "run.error_message" in script.split("function checksRow(", 1)[1].split("\n  }\n", 1)[0]
+    assert script.count("run.error_message") == 1
+    read = set(re.findall(r"\brun\.(\w+)", bodies))
+    assert {"outcome", "started_at", "status_code", "error_type"} <= read
+    assert read <= set(OverviewRun.model_fields)
+    assert set(re.findall(r"\buptime\.(\w+)", bodies)) <= set(OverviewUptime.model_fields)
+
+
+def test_an_interrupted_audit_shows_its_message_in_full_and_a_late_result_replaces_it(
+    page: PageInspector,
+):
+    view = function_body(page.script, "function findingsView(report) {")
+    render = page.script.split("function renderReports(", 1)[1].split("\n  }\n", 1)[0]
+    css = stylesheet()
+
+    # The message comes first in the opened report, as wrapping text, not only as a tooltip.
+    assert view.index("text: `Error: ${report.error_message}`") < view.index("findings-meta")
+    [note] = re.findall(r"^\.drawer-note \{([^}]*)\}", css, re.MULTILINE)
+    for clipping in ("nowrap", "ellipsis", "overflow", "line-clamp"):
+        assert clipping not in note
+    # Findings kept from before the audit changed status are read again (§12.1).
+    assert "if (kept && kept.status !== report.status) state.reports.delete(report.id);" in render
 
 
 def test_a_timeout_spike_never_flattens_normal_latency(page: PageInspector):

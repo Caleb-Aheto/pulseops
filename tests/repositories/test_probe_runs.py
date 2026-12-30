@@ -79,9 +79,9 @@ async def test_delete_started_before_deletes_only_runs_older_than_the_cutoff(
     old_id, other_old_id = old.id, other_old.id
     session.expunge_all()
 
-    deleted = await repository.delete_started_before(NOW)
+    assert await repository.delete_started_before(monitor.id, NOW, limit=10) == 1
+    assert await repository.delete_started_before(other.id, NOW, limit=10) == 1
 
-    assert deleted == 2
     remaining = (await session.execute(select(ProbeRun.id))).scalars().all()
     assert set(remaining) == {at_cutoff.id, newer.id}
     assert old_id not in remaining
@@ -93,7 +93,7 @@ async def test_delete_started_before_with_nothing_to_delete_returns_zero(session
     repository = ProbeRunRepository(session)
     await repository.add(_run(monitor, ProbeTrigger.SCHEDULED, NOW))
 
-    assert await repository.delete_started_before(NOW) == 0
+    assert await repository.delete_started_before(monitor.id, NOW, limit=10) == 0
 
 
 async def test_latest_returns_the_monitors_runs_newest_first_up_to_the_limit(

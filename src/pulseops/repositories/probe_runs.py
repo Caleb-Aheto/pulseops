@@ -2,14 +2,44 @@
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
 
-from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, union_all
+from sqlalchemy import ColumnElement, Row, case, func, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from pulseops.db.models import ProbeRun
 from pulseops.domain.enums import ProbeOutcome, ProbeTrigger
+from pulseops.repositories.batches import delete_batch
+
+
+@dataclass(frozen=True, slots=True)
+class WindowStats:
+    """One monitor's run counts and nearest-rank latency percentiles over a window (§8.5).
+
+    The percentiles are ``None`` when no run succeeded.
+    """
+
+    total: int
+    successful: int
+    p50: int | None
+    p95: int | None
+    p99: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecentRun:
+    """What a heartbeat bar shows of one run: never its error text (§10 row 24)."""
+
+    id: uuid.UUID
+    trigger: ProbeTrigger
+    outcome: ProbeOutcome
+    started_at: datetime
+    duration_ms: int
+    status_code: int | None
+    error_type: str | None
 
 
 class ProbeRunRepository:
@@ -85,46 +115,159 @@ class ProbeRunRepository:
         )
         return {monitor_id: (total, int(ok)) for monitor_id, total, ok in result}
 
-    async def latest_outcomes(
-        self, monitor_ids: Sequence[uuid.UUID], limit: int, trigger: ProbeTrigger
-    ) -> dict[uuid.UUID, list[tuple[datetime, ProbeOutcome]]]:
-        """Return each monitor's ``limit`` latest ``(started_at, outcome)`` with ``trigger``.
+    async def window_stats(
+        self,
+        monitor_ids: Sequence[uuid.UUID],
+        start: datetime,
+        end: datetime,
+        trigger: ProbeTrigger,
+    ) -> dict[uuid.UUID, WindowStats]:
+        """Return each monitor's statistics of runs with ``start < started_at ≤ end``.
 
-        Newest first. One ``UNION ALL`` statement of per-monitor ``LIMIT`` queries, so each
-        branch walks the ``(monitor_id, started_at)`` index instead of the whole history. A
-        monitor without such runs is absent.
+        One statement for all ``monitor_ids``; a monitor without such runs is absent. The
+        percentiles follow :func:`pulseops.domain.stats.percentile`: the smallest duration whose
+        cumulative count of successful runs reaches ``p %`` of them. Runs are first counted per
+        distinct duration, so only that short histogram is ever sorted, and the arithmetic stays
+        in integers on SQLite and PostgreSQL alike.
+        """
+        if not monitor_ids:
+            return {}
+        runs = (
+            select(
+                ProbeRun.monitor_id.label("monitor_id"),
+                # NULL for a failed run: it counts in the total, never in the latency.
+                case((ProbeRun.outcome == ProbeOutcome.SUCCESS, ProbeRun.duration_ms)).label("ms"),
+            )
+            .where(
+                ProbeRun.monitor_id.in_(monitor_ids),
+                ProbeRun.trigger == trigger,
+                ProbeRun.started_at > start,
+                ProbeRun.started_at <= end,
+            )
+            .subquery("window_runs")
+        )
+        histogram = (
+            select(runs.c.monitor_id, runs.c.ms, func.count().label("runs"))
+            .group_by(runs.c.monitor_id, runs.c.ms)
+            .subquery("histogram")
+        )
+        successes = case((histogram.c.ms.is_(None), 0), else_=histogram.c.runs)
+        ranked = select(
+            histogram,
+            func.sum(successes)
+            .over(partition_by=histogram.c.monitor_id, order_by=histogram.c.ms, rows=(None, 0))
+            .label("reached"),
+            func.sum(successes).over(partition_by=histogram.c.monitor_id).label("successful"),
+        ).subquery("ranked")
+
+        def nearest_rank(p: int) -> ColumnElement[int | None]:
+            reached = ranked.c.reached * 100 >= ranked.c.successful * p
+            # MIN ignores the NULL bucket of failed runs, wherever the database sorts it.
+            return func.min(case((reached, ranked.c.ms)))
+
+        result = await self._session.execute(
+            select(
+                ranked.c.monitor_id,
+                func.sum(ranked.c.runs),
+                func.max(ranked.c.successful),
+                nearest_rank(50),
+                nearest_rank(95),
+                nearest_rank(99),
+            ).group_by(ranked.c.monitor_id)
+        )
+        return {
+            monitor_id: WindowStats(int(total), int(successful), p50, p95, p99)
+            for monitor_id, total, successful, p50, p95, p99 in result
+        }
+
+    async def _latest_per_monitor(
+        self,
+        monitor_ids: Sequence[uuid.UUID],
+        limit: int,
+        columns: Sequence[InstrumentedAttribute[Any]],
+        *criteria: ColumnElement[bool],
+    ) -> dict[uuid.UUID, list[Row[Any]]]:
+        """Each monitor's ``limit`` latest runs as ``(monitor_id, *columns)`` rows, newest first.
+
+        One ``UNION ALL`` statement of per-monitor ``LIMIT`` queries, so each branch walks the
+        ``(monitor_id, started_at)`` index instead of the whole history. SQLite accepts at most
+        500 branches. ``columns`` must include ``started_at``.
         """
         if not monitor_ids:
             return {}
         branches = [
-            select(ProbeRun.monitor_id, ProbeRun.started_at, ProbeRun.outcome)
-            .where(ProbeRun.monitor_id == monitor_id, ProbeRun.trigger == trigger)
+            select(ProbeRun.monitor_id, *columns)
+            .where(ProbeRun.monitor_id == monitor_id, *criteria)
             .order_by(ProbeRun.started_at.desc(), ProbeRun.id)
             .limit(limit)
             .subquery()
             for monitor_id in monitor_ids
         ]
         result = await self._session.execute(union_all(*(select(branch) for branch in branches)))
-        latest: dict[uuid.UUID, list[tuple[datetime, ProbeOutcome]]] = {}
-        for monitor_id, started_at, outcome in result:
-            latest.setdefault(monitor_id, []).append((started_at, outcome))
+        latest: dict[uuid.UUID, list[Row[Any]]] = {}
+        for row in result:
+            latest.setdefault(row.monitor_id, []).append(row)
         for runs in latest.values():
-            runs.sort(key=lambda run: run[0], reverse=True)
+            runs.sort(key=lambda run: run.started_at, reverse=True)
         return latest
 
-    async def delete_started_before(self, cutoff: datetime) -> int:
-        """Delete every run that started before ``cutoff`` and return how many there were.
+    async def latest_runs(
+        self, monitor_ids: Sequence[uuid.UUID], limit: int
+    ) -> dict[uuid.UUID, list[RecentRun]]:
+        """Return each monitor's ``limit`` latest runs of any trigger, newest first.
 
-        The database sets incidents' ``opening_probe_run_id`` and ``resolving_probe_run_id``
-        to ``NULL`` for the deleted runs (``ON DELETE SET NULL``).
+        One statement; a monitor without runs is absent.
         """
-        result = await self._session.execute(
-            delete(ProbeRun)
-            .where(ProbeRun.started_at < cutoff)
-            .execution_options(synchronize_session=False)
+        columns = (
+            ProbeRun.id,
+            ProbeRun.trigger,
+            ProbeRun.outcome,
+            ProbeRun.started_at,
+            ProbeRun.duration_ms,
+            ProbeRun.status_code,
+            ProbeRun.error_type,
         )
-        # A bulk DELETE always returns a cursor result, which carries the row count.
-        return cast(CursorResult[Any], result).rowcount
+        latest = await self._latest_per_monitor(monitor_ids, limit, columns)
+        return {
+            monitor_id: [RecentRun(*row[1:]) for row in rows] for monitor_id, rows in latest.items()
+        }
+
+    async def latest_outcomes(
+        self, monitor_ids: Sequence[uuid.UUID], limit: int, trigger: ProbeTrigger
+    ) -> dict[uuid.UUID, list[tuple[datetime, ProbeOutcome]]]:
+        """Return each monitor's ``limit`` latest ``(started_at, outcome)`` with ``trigger``.
+
+        Newest first. One statement; a monitor without such runs is absent.
+        """
+        latest = await self._latest_per_monitor(
+            monitor_ids,
+            limit,
+            (ProbeRun.started_at, ProbeRun.outcome),
+            ProbeRun.trigger == trigger,
+        )
+        return {
+            monitor_id: [(row.started_at, row.outcome) for row in rows]
+            for monitor_id, rows in latest.items()
+        }
+
+    async def delete_started_before(
+        self, monitor_id: uuid.UUID, cutoff: datetime, *, limit: int
+    ) -> int:
+        """Delete the monitor's ``limit`` oldest runs started before ``cutoff``; return how many.
+
+        Per monitor, because the index is ``(monitor_id, started_at)``: no index starts with
+        ``started_at``. The database sets incidents' ``opening_probe_run_id`` and
+        ``resolving_probe_run_id`` to ``NULL`` for the deleted runs (``ON DELETE SET NULL``).
+        """
+        return await delete_batch(
+            self._session,
+            ProbeRun,
+            ProbeRun.id,
+            ProbeRun.monitor_id == monitor_id,
+            ProbeRun.started_at < cutoff,
+            order_by=ProbeRun.started_at,
+            limit=limit,
+        )
 
     async def list(
         self,

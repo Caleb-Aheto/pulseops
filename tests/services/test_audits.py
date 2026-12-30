@@ -5,11 +5,13 @@ import io
 import json
 import threading
 import uuid
+from collections.abc import Iterator
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from tests.conftest import FROZEN_START, FrozenClock
 
 from pulseops.audit import engine
@@ -25,6 +27,8 @@ from pulseops.domain.enums import AuditStatus, LogFormat, Severity
 from pulseops.schemas.audits import AuditReportRead
 from pulseops.services.audits import (
     CHUNK_BYTES,
+    INTERRUPTED_AFTER,
+    INTERRUPTED_MESSAGE,
     AuditService,
     severities_at_least,
     source_basename,
@@ -358,6 +362,139 @@ async def test_report_is_running_while_the_engine_works(service: AuditService):
 
     assert result.id == running.id
     assert result.status is AuditStatus.COMPLETED
+
+
+# --- interrupted runs (§12.1) ----------------------------------------------------------------
+
+
+async def _add_report(
+    session_factory: SessionFactory, created_at: datetime, status: AuditStatus
+) -> uuid.UUID:
+    report = AuditReport(
+        source_name="app.jsonl",
+        source_sha256="",
+        source_bytes=0,
+        log_format=LogFormat.JSONL,
+        status=status,
+        created_at=created_at,
+    )
+    async with session_factory() as session, session.begin():
+        session.add(report)
+    return report.id
+
+
+@pytest.fixture
+def statements(engine: AsyncEngine) -> Iterator[list[str]]:
+    """Every SQL statement the engine runs."""
+    seen: list[str] = []
+
+    def record(*args: object) -> None:
+        seen.append(str(args[2]))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    yield seen
+    event.remove(engine.sync_engine, "before_cursor_execute", record)
+
+
+async def test_only_reports_running_for_over_fifteen_minutes_are_marked_interrupted(
+    service: AuditService,
+    session_factory: SessionFactory,
+    caplog: pytest.LogCaptureFixture,
+    statements: list[str],
+):
+    cutoff = FROZEN_START - INTERRUPTED_AFTER
+    stale = await _add_report(session_factory, cutoff - timedelta(seconds=1), AuditStatus.RUNNING)
+    at_cutoff = await _add_report(session_factory, cutoff, AuditStatus.RUNNING)
+    old = cutoff - timedelta(days=1)
+    completed = await _add_report(session_factory, old, AuditStatus.COMPLETED)
+    failed = await _add_report(session_factory, old, AuditStatus.FAILED)
+    statements.clear()
+
+    assert await service.fail_interrupted() == 1
+
+    assert len(statements) == 1  # one conditional UPDATE, nothing read first
+    reports = {report.id: report for report in await _reports(session_factory)}
+    assert reports[stale].status is AuditStatus.FAILED
+    assert reports[stale].completed_at == FROZEN_START
+    assert reports[stale].error_message == INTERRUPTED_MESSAGE
+    assert INTERRUPTED_MESSAGE == (
+        "Interrupted: no result was recorded within 15 minutes of the start, so the audit was "
+        "marked as failed. The process running it stopped, or could not save the result."
+    )
+    assert reports[at_cutoff].status is AuditStatus.RUNNING
+    assert reports[completed].status is AuditStatus.COMPLETED
+    assert (reports[failed].error_message, reports[failed].completed_at) == (None, None)
+    [record] = [r for r in caplog.records if getattr(r, "event", None) == "audit.interrupted"]
+    assert record.levelname == "WARNING"
+    assert record.pulseops_fields == {"reports": 1, "after_seconds": 900}
+
+
+async def test_a_sweep_without_interrupted_audits_logs_nothing(
+    service: AuditService, caplog: pytest.LogCaptureFixture
+):
+    assert await service.fail_interrupted() == 0
+    assert "audit.interrupted" not in _events(caplog)
+
+
+async def _swept_mid_run(
+    service: AuditService,
+    session_factory: SessionFactory,
+    frozen_clock: FrozenClock,
+    data: bytes,
+) -> tuple[asyncio.Task[AuditReportRead], threading.Event]:
+    """A run whose report was marked interrupted while its engine still works."""
+    gate = threading.Event()
+    source = GatedReader(data, gate)
+    task = asyncio.create_task(
+        service.run_audit(source, "app.jsonl", LogFormat.JSONL, max_bytes=MAX_BYTES)
+    )
+    assert await asyncio.to_thread(source.started.wait, 5)
+    frozen_clock.advance(INTERRUPTED_AFTER.total_seconds() + 1)
+    assert await service.fail_interrupted() == 1
+    [swept] = await _reports(session_factory)
+    assert (swept.status, swept.error_message) == (AuditStatus.FAILED, INTERRUPTED_MESSAGE)
+    frozen_clock.advance(60)
+    return task, gate
+
+
+async def test_a_late_result_replaces_the_interrupted_mark(
+    service: AuditService, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    task, gate = await _swept_mid_run(service, session_factory, frozen_clock, _jsonl(5))
+    gate.set()
+    result = await task
+
+    assert (result.status, result.error_message) == (AuditStatus.COMPLETED, None)
+    [stored] = await _reports(session_factory)
+    assert stored.status is AuditStatus.COMPLETED
+    assert stored.error_message is None
+    assert stored.completed_at == frozen_clock.now()
+    assert stored.lines_parsed == 5
+
+
+async def test_a_late_rejection_replaces_the_interrupted_mark_with_its_own_reason(
+    service: AuditService, session_factory: SessionFactory, frozen_clock: FrozenClock
+):
+    task, gate = await _swept_mid_run(service, session_factory, frozen_clock, b"not json\n" * 5)
+    gate.set()
+    with pytest.raises(AuditRejectedError):
+        await task
+
+    [stored] = await _reports(session_factory)
+    assert stored.status is AuditStatus.FAILED
+    assert stored.error_message
+    assert "Interrupted" not in stored.error_message
+    assert stored.completed_at == frozen_clock.now()
+
+
+async def test_a_completed_run_always_writes_the_error_message(
+    service: AuditService, statements: list[str]
+):
+    """It must clear a mark committed after the row was read, which the ORM cannot know of."""
+    await _run(service, _jsonl(3))
+
+    [update] = [statement for statement in statements if statement.startswith("UPDATE")]
+    assert "error_message=" in update.replace(" = ", "=")
 
 
 # --- list and get ----------------------------------------------------------------------------

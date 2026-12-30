@@ -22,6 +22,7 @@ from pulseops.api.routers import (
     health,
     incidents,
     monitors,
+    overview,
     public,
     status_page,
 )
@@ -39,6 +40,10 @@ OPENAPI_TAGS: Final = [
     {
         "name": "monitors",
         "description": "Monitor configuration, pause and resume, manual probes and telemetry.",
+    },
+    {
+        "name": "overview",
+        "description": "Every monitor with its uptime, latency and latest checks, in one request.",
     },
     {"name": "incidents", "description": "Incidents opened by failing monitors."},
     {"name": "audits", "description": "Log audits: upload a log file and read its report."},
@@ -99,7 +104,13 @@ def create_app(settings: Settings, *, clock: Clock | None = None) -> FastAPI:
     public_only = [Depends(require_public_status)]
     app.include_router(status_page.router, dependencies=public_only)
     app.include_router(public.router, prefix=API_PREFIX, dependencies=public_only)
-    for router in (monitors.router, incidents.router, audits.router, alerts.router):
+    for router in (
+        monitors.router,
+        overview.router,
+        incidents.router,
+        audits.router,
+        alerts.router,
+    ):
         app.include_router(router, prefix=API_PREFIX, dependencies=[Depends(require_token)])
     return app
 

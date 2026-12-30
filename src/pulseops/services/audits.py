@@ -2,7 +2,8 @@
 
 ``run_audit`` commits a ``running`` report first, runs the pure engine through
 ``asyncio.to_thread`` (ADR-8) and then records the result in a second unit of work, so a
-report is visible while it runs and a failed run still leaves a ``failed`` row behind.
+report is visible while it runs and a failed run still leaves a ``failed`` row behind. A run
+whose process dies in between leaves ``running`` behind; the worker's ``fail_interrupted`` ends it.
 """
 
 import asyncio
@@ -10,9 +11,11 @@ import logging
 import re
 import uuid
 from collections.abc import Iterator
+from datetime import timedelta
 from typing import BinaryIO, Final
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 
 from pulseops.audit import engine
 from pulseops.audit.engine import AuditOutcome
@@ -38,6 +41,14 @@ logger = logging.getLogger(__name__)
 
 # The engine reads the source in chunks of this size (§12.1).
 CHUNK_BYTES: Final = 64 * 1024
+# A report still `running` this long after its start was interrupted (§12.1). The engine reads the
+# default 50 MiB cap in seconds, and a slower audit that does finish still records its result.
+INTERRUPTED_AFTER: Final = timedelta(minutes=15)
+INTERRUPTED_MESSAGE: Final = (
+    f"Interrupted: no result was recorded within {INTERRUPTED_AFTER // timedelta(minutes=1)} "
+    "minutes of the start, so the audit was marked as failed. The process running it stopped, or "
+    "could not save the result."
+)
 # Column widths of `audit_reports.source_name` and `audit_reports.error_message` (§6.3).
 _SOURCE_NAME_MAX: Final = 255
 _ERROR_MESSAGE_MAX: Final = 1024
@@ -197,7 +208,32 @@ class AuditService:
             report.findings = outcome.findings
             report.max_severity = outcome.max_severity
             report.completed_at = self._clock.now()
+            # The real result wins over `fail_interrupted`, even one that commits between this
+            # read and the write: flagged, so the UPDATE clears the message it did not see.
+            report.error_message = None
+            flag_modified(report, "error_message")
             return AuditReportRead.model_validate(report)
+
+    async def fail_interrupted(self) -> int:
+        """Mark reports still ``running`` after ``INTERRUPTED_AFTER`` ``failed``; return how many.
+
+        Any process may run audits (API, CLI, worker), so only a report's age tells a dead run
+        from a live one, at worker startup too. A run that finishes later overwrites the mark.
+        """
+        now = self._clock.now()
+        async with unit_of_work(self._session_factory) as session:
+            failed = await AuditReportRepository(session).fail_running_created_before(
+                now - INTERRUPTED_AFTER, error_message=INTERRUPTED_MESSAGE, completed_at=now
+            )
+        if failed:
+            log_event(
+                logger,
+                "audit.interrupted",
+                level=logging.WARNING,
+                reports=failed,
+                after_seconds=int(INTERRUPTED_AFTER.total_seconds()),
+            )
+        return failed
 
     async def _record_rejection(
         self, report_id: uuid.UUID, outcome: AuditOutcome, detail: str

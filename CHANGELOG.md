@@ -7,15 +7,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Upgrading from 0.3.0:** one new Alembic revision (`62d7c614ebdd`, table `worker_heartbeats`); run
-`pulseops db upgrade` before starting the new API and worker. **Rolling back:** an older image does
+**Upgrading from 0.3.0:** two new Alembic revisions (`62d7c614ebdd`, table `worker_heartbeats`;
+`d8420885423b`, four indexes); run `pulseops db upgrade` before starting the new API and worker.
+**On PostgreSQL, stop the worker while upgrading:** building an index blocks writes to its table, and
+`probe_runs` can be large. Reads continue.
+**The first worker start deletes audit reports older than 30 days**; set
+`PULSEOPS_AUDIT_RETENTION_DAYS` (up to 3650) first to keep them longer. **Rolling back:** an older image does
 not start on the newer schema and `pulseops db` has no downgrade command, so run
 `uv run alembic downgrade e53e3a965238` from a checkout of this version, with
-`PULSEOPS_DATABASE_URL` set, **before** going back to the older image. It drops only that table, whose
-one row is a timestamp.
+`PULSEOPS_DATABASE_URL` set, **before** going back to the older image. It drops only the four indexes
+and that table, whose one row is a timestamp. Deleted audit reports do not come back.
 
 ### Added
 
+- **`GET /api/v1/overview`**: every monitor with its uptime, p50/p95/p99 latency over
+  `1h`/`24h`/`7d`/`30d` and its latest 30 checks, up to 200 monitors per request in four SQL
+  statements. `GET /api/v1/monitors`, `/uptime`, `/probe-runs` and the CLI are unchanged.
+- **Audit report retention**: `PULSEOPS_AUDIT_RETENTION_DAYS` (1–3650, default 30). Audit reports
+  were never deleted before.
+- **Interrupted audits end**: the worker marks an audit still `running` 15 minutes after its start as
+  `failed`, with a message that starts with `Interrupted:`. An audit that finishes later still records its
+  real result.
 - **Worker heartbeat and freshness**: the worker records a heartbeat every 15 s, and is reported
   stale after 60 s without one. A monitor is **overdue** when its scheduled check is late by its
   own interval and timeout. `/readyz` gains `worker` (`ok`, `stale`, `never`),
@@ -26,6 +38,11 @@ one row is a timestamp.
 
 ### Changed
 
+- The dashboard loads all monitors with one request per 200 instead of two per monitor, plus one per
+  open **Checks** drawer.
+- Old probe runs, alert deliveries and audit reports are deleted in batches of 500 with a pause in
+  between, so the daily prune no longer blocks probes on SQLite, and it stops between two batches when
+  the worker shuts down.
 - **`GET /api/v1/public/status` can answer `status: "unknown"`**: with no monitors, none checked
   yet, a stale or missing worker, or an overdue check. These used to read `operational`.
 - The dashboard and the status page no longer look healthy when nothing is being checked: up

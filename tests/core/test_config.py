@@ -33,6 +33,7 @@ def test_defaults_match_the_architecture_table():
     assert settings.reconcile_interval_seconds == 15
     assert settings.manual_probe_cooldown_seconds == 30
     assert settings.retention_days == 30
+    assert settings.audit_retention_days == 30
     assert settings.audit_max_upload_bytes == 52_428_800
     assert settings.audit_max_reject_ratio == 0.2
     assert settings.audit_top_n == 10
@@ -142,6 +143,8 @@ def test_get_settings_raises_configuration_error_for_mysql_url(monkeypatch: pyte
         ("manual_probe_cooldown_seconds", 3601),
         ("retention_days", 0),
         ("retention_days", 3651),
+        ("audit_retention_days", 0),
+        ("audit_retention_days", 3651),
         ("audit_max_upload_bytes", 0),
         ("audit_max_reject_ratio", -0.01),
         ("audit_max_reject_ratio", 1.01),
@@ -172,6 +175,8 @@ def test_out_of_range_values_are_rejected(field: str, value: object):
         ("manual_probe_cooldown_seconds", 3600),
         ("retention_days", 1),
         ("retention_days", 3650),
+        ("audit_retention_days", 1),
+        ("audit_retention_days", 3650),
         ("audit_max_reject_ratio", 0.0),
         ("audit_max_reject_ratio", 1.0),
         ("audit_top_n", 1),
