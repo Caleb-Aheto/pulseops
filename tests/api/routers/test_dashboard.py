@@ -1227,3 +1227,102 @@ def test_the_verify_tls_toggle_is_a_monochrome_switch_checked_by_default(page: P
     assert toggle["type"] == "checkbox"
     assert "checked" in toggle
     assert '<label class="switch span-2"' in rendered
+
+
+# --- Refreshes: honest failure states, and rows that keep focus and busy state ----------------
+
+
+def test_a_failed_refresh_never_stamps_the_data_as_updated(page: PageInspector):
+    script = page.script
+    refresh = function_body(script, "async function refreshOnce() {")
+    success, failure = refresh.split("} catch (error) {", 1)
+    updated = function_body(script, "function showUpdated(failed) {")
+
+    # Only a successful load moves the time; a failure marks the line and keeps the old time.
+    assert script.count("state.loadedAt = new Date();") == 1
+    assert "state.loadedAt = new Date();" in success
+    assert "showUpdated(false);" in success
+    assert "showUpdated(true);" in failure
+    assert "Update failed · data from ${at}" in updated
+    # The failed state outranks the green auto-refresh marker.
+    css = stylesheet()
+    assert css.index('.updated[data-live="true"]::before') < css.index(
+        '.updated[data-state="error"]::before { background: var(--critical-solid); }'
+    )
+
+
+def test_a_window_that_fails_to_load_falls_back_to_the_one_on_screen(page: PageInspector):
+    script = page.script
+    load = function_body(script, "async function loadData() {")
+    failure = function_body(script, "async function refreshOnce() {").split("} catch", 1)[1]
+
+    # Captured when the uptimes are requested, recorded once their data is rendered.
+    assert (
+        load.index("const loadedWindow = state.window;")
+        < load.index("monitors.map(loadUptime)")
+        < load.index("state.loadedWindow = loadedWindow;")
+    )
+    assert "state.loaded && !state.again && state.loadedWindow !== failedWindow" in failure
+    assert "if (reverted) applyWindow(state.loadedWindow);" in failure
+
+
+def test_an_unreachable_api_does_not_ask_for_a_token(page: PageInspector):
+    refresh = function_body(page.script, "async function refreshOnce() {")
+    unauthorized, other = refresh.split("if (error.status === 401) {", 1)[1].split("} else {", 1)
+
+    assert "clearData();" in unauthorized
+    assert 'clearData("Could not load data · press Refresh");' in other
+    assert 'function clearData(reason = "Not loaded · connect with an API token") {' in page.script
+
+
+def test_a_refresh_patches_keyed_rows_instead_of_rebuilding_them(page: PageInspector):
+    script = page.script
+
+    for body in ("monitors-body", "incidents-body", "audits-body"):
+        assert f'patchRows("{body}", rows);' in script
+        assert f'$("{body}").replaceChildren(...rows)' not in script
+    for key in (
+        "`monitor:${monitor.id}`",
+        "`checks:${monitor.id}`",
+        "`incident:${incident.id}`",
+        "`report:${report.id}`",
+        "`findings:${summary.id}:${state.severity}`",
+    ):
+        assert f'"data-key": {key}' in script
+    # An open Evidence block and a busy button are page state that a new row never carries.
+    assert 'const KEPT_ATTRIBUTES = new Set(["open", "aria-disabled", "data-label"]);' in script
+    # A control that is gone hands focus to its panel's heading, not to <body>.
+    patch = function_body(script, "function patchRows(bodyId, rows) {")
+    assert 'body.closest("section").querySelector("h2")' in patch
+    assert "target.focus({ preventScroll: true });" in patch
+
+
+def test_a_row_action_runs_one_request_at_a_time_and_keeps_focus(page: PageInspector):
+    action = function_body(page.script, "function actionButton(label, handler, tone) {")
+
+    guard = 'if (button.getAttribute("aria-disabled") === "true") return;'
+    assert action.index(guard) < action.index('button.setAttribute("aria-disabled", "true");')
+    # The handler is looked up on press, so a patched button acts on the newest row data.
+    assert "await buttonHandlers.get(button)();" in action
+    assert 'button.removeAttribute("aria-disabled");' in action.split("} finally {", 1)[1]
+    assert "button.disabled" not in action
+    assert 'button:disabled, button[aria-disabled="true"] {' in stylesheet()
+
+
+def test_the_window_switcher_draws_its_focus_ring_inside_the_clipped_group():
+    css = stylesheet()
+
+    assert "overflow: hidden;" in css.split(".segmented {", 1)[1].split("}", 1)[0]
+    assert ".segmented button:focus-visible { outline-offset: -3px; }" in css
+
+
+def test_the_latency_chart_speaks_each_inspected_check(page: PageInspector):
+    script = page.script
+    chart = function_body(script, "function latencyChart(runs, p95) {")
+    summary = function_body(script, "function runSummary(run) {")
+
+    assert 'role: "slider"' in chart
+    assert '"aria-valuemin": 1, "aria-valuemax": count' in chart
+    assert 'chart.setAttribute("aria-valuetext", runSummary(point.run));' in chart
+    for part in ("formatTime(run.started_at)", "run.outcome", "millis(run.duration_ms)"):
+        assert part in summary

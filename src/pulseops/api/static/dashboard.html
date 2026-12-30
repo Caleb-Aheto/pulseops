@@ -72,9 +72,9 @@ button {
   font-size: 12.5px; font-weight: 500; line-height: 1; cursor: pointer; white-space: nowrap;
   transition: background-color 0.2s var(--ease), border-color 0.2s var(--ease), color 0.2s var(--ease), opacity 0.2s var(--ease);
 }
-button:hover:not(:disabled) { background: var(--raised); border-color: var(--ink-3); }
-button:active:not(:disabled) { background: var(--raised-2); }
-button:disabled { opacity: 0.5; cursor: progress; }
+button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--raised); border-color: var(--ink-3); }
+button:active:not(:disabled, [aria-disabled="true"]) { background: var(--raised-2); }
+button:disabled, button[aria-disabled="true"] { opacity: 0.5; cursor: progress; }
 button:focus-visible, a:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
   outline: 1px solid var(--ink); outline-offset: 2px; }
 button svg { flex: none; width: 14px; height: 14px; }
@@ -83,7 +83,7 @@ button.primary:hover:not(:disabled) { background: var(--primary-hover); border-c
 button.ghost { background: transparent; border-color: transparent; color: var(--ink-2); }
 button.ghost:hover:not(:disabled) { background: var(--raised); border-color: var(--line-strong); color: var(--ink); }
 button.danger { color: var(--critical); }
-button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--critical-solid) 10%, transparent);
+button.danger:hover:not(:disabled, [aria-disabled="true"]) { background: color-mix(in srgb, var(--critical-solid) 10%, transparent);
   border-color: color-mix(in srgb, var(--critical-solid) 45%, transparent); }
 .switch { display: inline-flex; align-items: center; gap: 8px; height: var(--control-h); font-size: 12px; font-weight: 500; color: var(--ink-2); cursor: pointer;
   white-space: nowrap; user-select: none; }
@@ -157,9 +157,13 @@ main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 64px; display: grid
 .segmented button + button { border-left: 1px solid var(--line-strong); }
 .segmented button:hover:not(:disabled) { background: var(--raised); border-color: var(--line-strong); color: var(--ink); }
 .segmented button[aria-pressed="true"] { background: var(--raised-2); color: var(--ink); }
+/* Inside the button: the group clips its overflow, which would hide an outer ring. */
+.segmented button:focus-visible { outline-offset: -3px; }
 .updated { display: inline-flex; align-items: center; gap: 7px; font: 11px/1 var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .updated::before { content: ""; width: 6px; height: 6px; background: var(--neutral-solid); }
 .updated[data-live="true"]::before { background: var(--good-solid); }
+.updated[data-state="error"] { color: var(--critical); }
+.updated[data-state="error"]::before { background: var(--critical-solid); }
 #refresh-button { padding: 0 10px 0 9px; }
 #refresh-button[aria-busy="true"] { opacity: 1; color: var(--ink-2); cursor: progress; }
 .refresh-icon { display: block; width: 13px; height: 13px; transform-origin: 50% 50%; }
@@ -497,6 +501,13 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     transition-duration: 0.001ms !important; }
 }
 /* --- Responsive (#52): ≤ 1100px and ≤ 768px (tables stack), ≤ 560px phones; desktop unchanged */
+/* Small desktops: tighter Monitors columns, so the row actions fit without a scrollbar from 1280px. */
+@media (min-width: 769px) and (max-width: 1439px) {
+  #monitors-table > * > tr > :not(:first-child) { padding-left: 6px; }
+  #monitors-table > * > tr > :not(:last-child) { padding-right: 6px; }
+  #monitors-table td.monitor { min-width: 150px; }
+  #monitors-table td.actions button { padding: 0 6px; }
+}
 @media (max-width: 1100px) {
   /* 4 + 4 cells: readiness spans two, so the seven cards fill two even rows. */
   .cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -768,6 +779,9 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     probeRuns: new Map(),
     lastReports: null,
     window: DEFAULT_WINDOW,
+    // The window and time of the figures on screen: a failed refresh leaves both alone.
+    loadedWindow: null,
+    loadedAt: null,
     severity: "all",
     connection: "idle",
     loaded: false,
@@ -820,6 +834,82 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
 
   function badge(text, tone, title) {
     return el("span", { class: "badge", "data-tone": tone, title, text });
+  }
+
+  // --- Rows that survive a refresh --------------------------------------------------------
+
+  // A refresh patches the rows on screen instead of rebuilding them, so keyboard focus, an open
+  // Evidence block and a button's busy state survive it. Rows match by data-key.
+  const buttonHandlers = new WeakMap();
+  const tickRuns = new WeakMap();
+  // Attributes the page sets after rendering; a freshly built row never carries them.
+  const KEPT_ATTRIBUTES = new Set(["open", "aria-disabled", "data-label"]);
+
+  function patchNode(old, next) {
+    if (old.nodeName !== next.nodeName) {
+      old.replaceWith(next);
+      return next;
+    }
+    if (old.nodeType !== Node.ELEMENT_NODE) {
+      if (old.data !== next.data) old.data = next.data;
+      return old;
+    }
+    // A chart's listeners belong to its runs: keep it while they are the same, else swap it.
+    if (old.dataset.chart !== next.dataset.chart) return swapChart(old, next);
+    if (next.dataset.chart) return old;
+    for (const name of old.getAttributeNames()) {
+      if (!next.hasAttribute(name) && !KEPT_ATTRIBUTES.has(name)) old.removeAttribute(name);
+    }
+    for (const { name, value } of next.attributes) {
+      if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+    }
+    for (const store of [buttonHandlers, tickRuns]) {
+      if (store.has(next)) store.set(old, store.get(next));
+      else store.delete(old);
+    }
+    const before = Array.from(old.childNodes);
+    const after = Array.from(next.childNodes);
+    after.forEach((child, index) => {
+      if (index < before.length) patchNode(before[index], child);
+      else old.append(child);
+    });
+    for (const extra of before.slice(after.length)) extra.remove();
+    return old;
+  }
+
+  // A focused chart hands its focus and the inspected check to its replacement.
+  function swapChart(old, next) {
+    const focused = old === document.activeElement;
+    const run = old.dataset.run;
+    old.replaceWith(next);
+    if (focused && next.dataset.chart) {
+      if (run) next.dataset.run = run;
+      next.focus({ preventScroll: true });
+    }
+    return next;
+  }
+
+  function patchRows(bodyId, rows) {
+    const body = $(bodyId);
+    const focused = body.contains(document.activeElement) ? document.activeElement : null;
+    const current = new Map(Array.from(body.children, (row) => [row.dataset.key, row]));
+    const wanted = rows.map((row) => {
+      const old = current.get(row.dataset.key);
+      return old ? patchNode(old, row) : row;
+    });
+    const keep = new Set(wanted);
+    for (const row of Array.from(body.children)) if (!keep.has(row)) row.remove();
+    wanted.forEach((row, index) => {
+      if (body.children[index] !== row) body.insertBefore(row, body.children[index] || null);
+    });
+    if (!focused || body.contains(document.activeElement)) return;
+    // The row moved, or its control is gone (deleted, acknowledged): stay in the panel.
+    let target = focused;
+    if (!focused.isConnected) {
+      target = body.closest("section").querySelector("h2");
+      target.tabIndex = -1;
+    }
+    target.focus({ preventScroll: true });
   }
 
   const MONITOR_TONES = { up: "good", down: "critical", unknown: "neutral" };
@@ -1145,12 +1235,14 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     ]);
     const ids = new Set(monitors.map((monitor) => monitor.id));
     for (const id of state.checksOpen) if (!ids.has(id)) state.checksOpen.delete(id);
+    const loadedWindow = state.window;
     const [uptimes, runs] = await Promise.all([
       Promise.all(monitors.map(loadUptime)),
       Promise.all(monitors.map((monitor) => loadProbeRuns(monitor.id))),
     ]);
     state.monitors = monitors;
     state.uptimes = uptimes;
+    state.loadedWindow = loadedWindow;
     state.probeRuns = new Map(monitors.map((monitor, index) => [monitor.id, runs[index]]));
     state.monitorNames = new Map(monitors.map((monitor) => [monitor.id, monitor.name]));
     // Rows rise in once, on the first load after the skeletons.
@@ -1184,11 +1276,11 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     $("monitors-table").setAttribute("aria-busy", "true");
   }
 
-  function clearData() {
-    for (const id of ["monitors-body", "incidents-body", "alerts-body", "audits-body"]) $(id).replaceChildren();
+  function clearData(reason = "Not loaded · connect with an API token") {
+    for (const id of ["monitors-body", "incidents-body", "alerts-body", "audits-body"]) patchRows(id, []);
     for (const id of ["monitors-empty", "incidents-empty", "alerts-empty", "audits-empty"]) {
       $(id).hidden = false;
-      $(id).textContent = "Not loaded · connect with an API token";
+      $(id).textContent = reason;
     }
     for (const id of ["card-total", "card-up", "card-down", "card-paused", "card-incidents", "card-audit"]) {
       setCard(id, "–", undefined, "neutral");
@@ -1205,7 +1297,19 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     state.checksOpen.clear();
     state.probeRuns.clear();
     state.loaded = false;
+    state.loadedWindow = null;
+    state.loadedAt = null;
+    showUpdated(false);
     hideTip();
+  }
+
+  // The toolbar's update line: the time of the data on screen, never of a failed attempt.
+  function showUpdated(failed) {
+    const at = state.loadedAt ? state.loadedAt.toLocaleTimeString() : "";
+    const node = $("last-updated");
+    node.dataset.state = failed ? "error" : "ok";
+    if (failed) node.textContent = at ? `Update failed · data from ${at}` : "Update failed · no data";
+    else node.textContent = at ? `Updated ${at}` : "Not loaded yet";
   }
 
   // A refresh requested while one runs is queued, never dropped, so an action's result shows.
@@ -1254,6 +1358,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     try {
       await loadData();
       state.loaded = true;
+      state.loadedAt = new Date();
+      showUpdated(false);
       $("monitors-table").removeAttribute("aria-busy");
       setConnection(storedToken() ? "connected" : "open",
         storedToken() ? "Connected" : "Connected (API has no token)");
@@ -1265,13 +1371,20 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         notify("The API requires a bearer token: paste PULSEOPS_API_TOKEN above and press Connect.", "warn",
           { key: "auth", sticky: true });
       } else {
-        if (!state.loaded) clearData();
+        if (!state.loaded) clearData("Could not load data · press Refresh");
+        showUpdated(true);
         setConnection("error", "Unreachable");
-        notify(`Could not load data: ${error.message}`, "error", { key: "load" });
+        // The figures on screen still cover the last loaded window, so select that one again
+        // (unless a queued refresh is about to retry).
+        const failedWindow = state.window;
+        const reverted = state.loaded && !state.again && state.loadedWindow !== failedWindow;
+        if (reverted) applyWindow(state.loadedWindow);
+        notify(reverted
+          ? `Could not load the ${failedWindow} window, still showing ${state.window}: ${error.message}`
+          : `Could not load data: ${error.message}`, "error", { key: "load" });
       }
     }
     await readiness;
-    $("last-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   }
 
   // --- Time window ----------------------------------------------------------------------
@@ -1287,11 +1400,15 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     if (state.loaded) $("monitors-window").textContent = state.window;
   }
 
-  function setWindow(windowName) {
-    if (!WINDOWS.includes(windowName) || windowName === state.window) return;
+  function applyWindow(windowName) {
     state.window = windowName;
     sessionStorage.setItem(WINDOW_KEY, windowName);
     renderWindow();
+  }
+
+  function setWindow(windowName) {
+    if (!WINDOWS.includes(windowName) || windowName === state.window) return;
+    applyWindow(windowName);
     $("monitors-table").dataset.stale = "true";
     refresh();
   }
@@ -1329,9 +1446,16 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     showTip(x, y, formatTime(run.started_at), OUTCOME_TONES[run.outcome] || "neutral", rows);
   }
 
-  // --- Heartbeat bar --------------------------------------------------------------------
+  // One check in words, for screen readers.
+  function runSummary(run) {
+    const parts = [formatTime(run.started_at), run.outcome];
+    if (run.status_code) parts.push(`HTTP ${run.status_code}`);
+    parts.push(millis(run.duration_ms));
+    if (run.error_type) parts.push(run.error_type);
+    return parts.join(", ");
+  }
 
-  const tickRuns = new WeakMap();
+  // --- Heartbeat bar --------------------------------------------------------------------
 
   function heartbeat(monitor) {
     const data = state.probeRuns.get(monitor.id);
@@ -1411,11 +1535,16 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     plot.append(guide, dot);
 
     const slowest = Math.max(...runs.map((run) => run.duration_ms));
+    // A slider over the checks: arrow keys reach it in a screen reader, which speaks the value
+    // text of each check (the tooltip itself is aria-hidden).
     const chart = el("div", {
-      class: "chart", tabindex: "0", role: "img", "data-active": "false",
+      class: "chart", tabindex: "0", role: "slider", "data-active": "false",
+      "data-chart": `${runs[0].id} ${runs[count - 1].id} ${count}`,
+      "aria-valuemin": 1, "aria-valuemax": count, "aria-valuenow": count, "aria-valuetext": runSummary(runs[count - 1]),
       "aria-label": `Response time of the last ${count} checks, up to ${millis(slowest)}. Use the arrow keys to inspect each check.`,
     }, plot);
     let active = -1;
+    let position = count - 1;
     const inspect = (index) => {
       const next = Math.min(Math.max(index, 0), count - 1);
       const point = points[next];
@@ -1427,10 +1556,15 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         dot.dataset.outcome = point.run.outcome;
       }
       active = next;
+      position = next;
+      chart.dataset.run = point.run.id;
+      chart.setAttribute("aria-valuenow", String(next + 1));
+      chart.setAttribute("aria-valuetext", runSummary(point.run));
       showRunTip(point.run, rect.left + (point.x / 100) * rect.width, rect.top + (point.y / 100) * rect.height);
     };
     const release = () => {
       active = -1;
+      delete chart.dataset.run;
       chart.dataset.active = "false";
       hideTip();
     };
@@ -1439,10 +1573,15 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       inspect(Math.round((rect.width ? (event.clientX - rect.left) / rect.width : 1) * (count - 1)));
     });
     plot.addEventListener("pointerleave", release);
+    chart.addEventListener("focus", () => {
+      const handedOver = runs.findIndex((run) => run.id === chart.dataset.run);
+      if (handedOver >= 0) inspect(handedOver);
+      else if (chart.matches(":focus-visible")) inspect(position);
+    });
     chart.addEventListener("blur", release);
     chart.addEventListener("keydown", (event) => {
       const moves = { ArrowLeft: -1, ArrowRight: 1 };
-      if (event.key in moves) inspect(active < 0 ? count - 1 : active + moves[event.key]);
+      if (event.key in moves) inspect(position + moves[event.key]);
       else if (event.key === "Home") inspect(0);
       else if (event.key === "End") inspect(count - 1);
       else if (event.key === "Escape") release();
@@ -1516,7 +1655,6 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   }
 
   function renderMonitors(monitors, uptimes) {
-    hideTip();
     const counts = { up: 0, down: 0, paused: 0 };
     const rows = [];
     monitors.forEach((monitor, index) => {
@@ -1533,7 +1671,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       checksToggle.setAttribute("aria-expanded", String(checksOpen));
       checksToggle.title = `Response-time chart and the latest ${RECENT_CHECKS} checks`;
       const latencyTitle = `over the last ${state.window}, successful scheduled checks`;
-      rows.push(el("tr", { "data-monitor-id": monitor.id },
+      rows.push(el("tr", { "data-key": `monitor:${monitor.id}`, "data-monitor-id": monitor.id },
         statusCell,
         el("td", { class: "monitor" }, el("div", { class: "m-name", text: monitor.name }), el("div", { class: "m-url" }, monitorLink(monitor))),
         el("td", {}, heartbeat(monitor)),
@@ -1556,7 +1694,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       ));
       if (checksOpen) rows.push(checksRow(monitor));
     });
-    $("monitors-body").replaceChildren(...rows);
+    patchRows("monitors-body", rows);
+    if (!$("monitors-body").querySelector('.chart[data-active="true"]')) hideTip();
     labelCells($("monitors-table"));
     $("monitors-empty").hidden = rows.length > 0;
     $("monitors-empty").textContent = "No monitors configured · use Add monitor";
@@ -1614,7 +1753,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
           el("th", { class: "num", text: "Attempts" }), el("th", { text: "Error" }))),
         el("tbody", {}, ...rows))));
     }
-    return el("tr", { class: "detail", "data-checks-for": monitor.id }, cell);
+    return el("tr", { class: "detail", "data-key": `checks:${monitor.id}`, "data-checks-for": monitor.id }, cell);
   }
 
   async function toggleChecks(monitorId) {
@@ -1661,7 +1800,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       const titleCell = el("td", {}, el("div", { class: "m-name", text: incident.title }));
       if (incident.last_error) titleCell.append(el("div", { class: "m-url", text: incident.last_error }));
       if (incident.reopen_count) titleCell.append(el("div", { class: "m-url", text: `reopened ${incident.reopen_count}×` }));
-      return el("tr", { "data-incident-id": incident.id },
+      return el("tr", { "data-key": `incident:${incident.id}`, "data-incident-id": incident.id },
         el("td", { class: "nowrap" }, badge(severity, tone, title)),
         statusCell,
         el("td", { text: monitorName(incident.monitor_id) }),
@@ -1672,7 +1811,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         actions,
       );
     });
-    $("incidents-body").replaceChildren(...rows);
+    patchRows("incidents-body", rows);
     labelCells($("incidents-table"));
     $("incidents-empty").hidden = rows.length > 0;
     $("incidents-empty").textContent = "No incidents recorded";
@@ -1774,7 +1913,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       const expanded = state.expanded.has(report.id);
       const toggle = actionButton(expanded ? "Hide ▾" : "Show ▸", () => toggleReport(report.id));
       toggle.setAttribute("aria-expanded", String(expanded));
-      rows.push(el("tr", { "data-report-id": report.id },
+      rows.push(el("tr", { "data-key": `report:${report.id}`, "data-report-id": report.id },
         el("td", { class: "nowrap" }, badge(report.max_severity.toUpperCase(), SEVERITY_TONES[report.max_severity] || "neutral")),
         el("td", { class: "nowrap", title: report.error_message || undefined },
           badge(report.status.toUpperCase(), AUDIT_STATUS_TONES[report.status] || "neutral")),
@@ -1787,7 +1926,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
       ));
       if (expanded) rows.push(reportDetailRow(report));
     }
-    $("audits-body").replaceChildren(...rows);
+    patchRows("audits-body", rows);
     labelCells($("audits-table"));
     $("audits-empty").hidden = rows.length > 0;
     $("audits-empty").textContent = page.items.length
@@ -1804,7 +1943,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     } else {
       cell.append(findingsView(report));
     }
-    return el("tr", { class: "detail" }, cell);
+    // The severity is part of the key: another filter shows other findings, all closed.
+    return el("tr", { class: "detail", "data-key": `findings:${summary.id}:${state.severity}` }, cell);
   }
 
   function findingsView(report) {
@@ -1838,14 +1978,18 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
 
   // --- Actions --------------------------------------------------------------------------
 
+  // Busy is aria-disabled, not disabled, so the button keeps focus; the row's next refresh
+  // keeps the same button (patchRows), so one request at a time holds until it ends.
   function actionButton(label, handler, tone) {
     const button = el("button", { type: "button", class: tone, text: label });
+    buttonHandlers.set(button, handler);
     button.addEventListener("click", async () => {
-      button.disabled = true;
+      if (button.getAttribute("aria-disabled") === "true") return;
+      button.setAttribute("aria-disabled", "true");
       try {
-        await handler();
+        await buttonHandlers.get(button)();
       } finally {
-        button.disabled = false;
+        button.removeAttribute("aria-disabled");
       }
     });
     return button;

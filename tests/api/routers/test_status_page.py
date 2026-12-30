@@ -274,3 +274,14 @@ def test_the_status_page_stacks_its_tables_on_narrow_screens(page: PageInspector
         assert f'<div class="table-wrap stack">\n      <table id="{table}-table">' in rendered
         assert f'labelCells($("{table}-table"));' in page.script
     assert "cell.dataset.label = labels[index];" in page.script
+
+
+def test_an_unavailable_status_never_reads_as_no_incidents(page: PageInspector):
+    script = page.script
+    unavailable = script.split("function showUnavailable(message) {", 1)[1].split("\n  }\n", 1)[0]
+
+    assert 'for (const id of ["services-empty", "incidents-empty"]) {' in unavailable
+    assert '$(id).textContent = "Unknown · the status could not be loaded";' in unavailable
+    # The next good load restores the ordinary empty lines.
+    assert '$("services-empty").textContent = "No services listed";' in script
+    assert '$("incidents-empty").textContent = "No open incidents";' in script

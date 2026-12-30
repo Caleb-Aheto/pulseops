@@ -1453,7 +1453,7 @@ dependency. The template is read once at import and shipped in the wheel.
   next reconcile (§8.4). Renaming a monitor named in `PULSEOPS_WATCH_PATHS` makes the next
   worker start fail with `monitor_not_found` until the setting is updated, as with
   `monitor update --rename`. The desktop table still fits without sideways scrolling from
-  1366 px up.
+  1280 px up.
 - **Contract.** Every call site passes its method and path template as literals
   (`api("POST", "api/v1/monitors/{monitor_id}/probe", ...)`), and a test checks each pair against
   the generated OpenAPI.
@@ -1491,6 +1491,18 @@ dropped, so an action's result always shows. One refresh costs five list request
 per 200 monitors, one uptime request per monitor (each at most three SQL statements, §8.5) and
 one probe-runs request (`limit=30`) per monitor, which feeds both its heartbeat bar and its
 drawer. Changing the time window triggers an immediate refresh.
+
+A refresh patches the Monitors, Incidents and Live audit reports rows in place, matched by
+`data-key` (`patchRows`), so keyboard focus, an open **Evidence** block and a busy row action
+survive it; a busy action ignores further presses until its request ends. When the focused control
+is gone (monitor deleted, incident acknowledged) focus moves to that panel's heading. The
+response-time chart is a `role="slider"` over its checks, whose `aria-valuetext` gives each check's
+time, outcome, HTTP status and latency.
+
+A failed refresh keeps the last good data and never looks current: the update line turns crimson
+and reads `Update failed · data from <time>`, and a time window that could not be loaded falls
+back to the one on screen. Before a first successful load the tables read `Could not load data ·
+press Refresh`; only a `401` or **Disconnect** asks for a token there.
 
 ### 10.3 Public status page (`GET /status`, `GET /api/v1/public/status`, v0.3)
 
@@ -1530,7 +1542,8 @@ third-party asset, read once at import.
 - **Page.** Title `PulseOps · Status`, the favicon, the dashboard's header mark and bold wordmark
   with a `STATUS` tag, the **Dark / Light** toggle (`pulseops.theme`, shared with the
   dashboard), an overall banner (`All systems operational`, `Degraded service`, `Major outage`,
-  or `Status unavailable` before a first successful load), four KPI cells (services,
+  or `Status unavailable` before a first successful load, when both tables read `Unknown · the
+  status could not be loaded`), four KPI cells (services,
   operational, down, open incidents), a **Services** table (status, name, 30-tick heartbeat,
   uptime 24 h and 7 d) and an **Incidents** table (status, service, title, opened, duration
   counted from `generated_at`, so a skewed visitor clock is harmless). Same design system as

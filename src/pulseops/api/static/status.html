@@ -465,6 +465,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     $("services-body").replaceChildren(...rows);
     labelCells($("services-table"));
     $("services-empty").hidden = rows.length > 0;
+    $("services-empty").textContent = "No services listed";
     $("services-count").textContent = `${rows.length} listed`;
     const down = data.monitors.some((monitor) => monitor.status === "down");
     $("services-panel").dataset.health = down ? "critical" : rows.length ? "good" : "";
@@ -481,6 +482,7 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     $("incidents-body").replaceChildren(...rows);
     labelCells($("incidents-table"));
     $("incidents-empty").hidden = rows.length > 0;
+    $("incidents-empty").textContent = "No open incidents";
     $("incidents-count").textContent = `${rows.length} open`;
     $("incidents-panel").dataset.health = rows.length ? "critical" : "good";
   }
@@ -515,8 +517,11 @@ footer.foot { display: flex; flex-wrap: wrap; justify-content: space-between; ga
     for (const id of ["card-services", "card-up", "card-down", "card-incidents"]) setCard(id, "–", "neutral");
     $("services-body").replaceChildren();
     $("incidents-body").replaceChildren();
-    $("services-empty").hidden = false;
-    $("incidents-empty").hidden = false;
+    // Nothing is known yet: an empty table must not read as "no incidents".
+    for (const id of ["services-empty", "incidents-empty"]) {
+      $(id).hidden = false;
+      $(id).textContent = "Unknown · the status could not be loaded";
+    }
   }
 
   // --- Loading --------------------------------------------------------------------------
