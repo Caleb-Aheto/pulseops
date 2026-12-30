@@ -2,15 +2,16 @@
 
 ``run_worker`` is the ``pulseops worker`` process: it owns the engine, the two probe HTTP clients
 and the scheduler, and stops on SIGINT/SIGTERM. Besides probing, the scheduler polls each log
-file listed in ``PULSEOPS_WATCH_PATHS`` (§12.5) and records a heartbeat every 15 s, which tells the
-API that the worker is alive (§8.7). ``start_embedded``/``stop_embedded`` run the
+file listed in ``PULSEOPS_WATCH_PATHS`` (§12.5), records a heartbeat every 15 s, which tells the
+API that the worker is alive (§8.7), prunes old history daily (§13) and ends interrupted audits every
+5 min (§12.1). ``start_embedded``/``stop_embedded`` run the
 same worker inside the API process on the API's session factory (``serve --embedded-worker``).
 
-Shutdown stops scheduling new runs, waits at most ``SHUTDOWN_GRACE_SECONDS`` for running jobs,
-cancels the rest, and only then closes the HTTP clients and the engine. The alert notifier
-(``PULSEOPS_ALERT_WEBHOOK_URL``, §8.6) is opened first and closed last, so alerts raised by the
-last jobs still get their short delivery grace; closing it wakes deliveries waiting between
-retries at once, so a backoff never delays the exit.
+Shutdown stops scheduling new runs, ends a running prune after its current batch, waits at most
+``SHUTDOWN_GRACE_SECONDS`` for running jobs, cancels the rest, and only then closes the HTTP
+clients and the engine. The alert notifier (``PULSEOPS_ALERT_WEBHOOK_URL``, §8.6) is opened first
+and closed last, so alerts raised by the last jobs still get their short delivery grace; closing it
+wakes deliveries waiting between retries at once, so a backoff never delays the exit.
 """
 
 import asyncio
@@ -55,14 +56,17 @@ SHUTDOWN_GRACE_SECONDS: Final = 10.0
 HEARTBEAT_JOB_ID: Final = "heartbeat"
 RECONCILE_JOB_ID: Final = "reconcile"
 RETENTION_JOB_ID: Final = "retention"
+AUDIT_RETENTION_JOB_ID: Final = "audit_retention"
+AUDIT_RECOVERY_JOB_ID: Final = "audit_recovery"
 RETENTION_INTERVAL: Final = timedelta(days=1)
+AUDIT_RECOVERY_INTERVAL: Final = timedelta(minutes=5)
 STOP_SIGNALS: Final = (signal.SIGINT, signal.SIGTERM)
 # The attribute of the API's ``app.state`` that holds the embedded worker.
 EMBEDDED_WORKER_ATTR: Final = "embedded_worker"
 
 
 class Worker:
-    """The scheduler of one process: heartbeat, probe, log-watch, reconcile and retention jobs."""
+    """The scheduler of one process: heartbeat, probe, log-watch, reconcile and upkeep jobs."""
 
     def __init__(
         self,
@@ -94,12 +98,15 @@ class Worker:
 
         The heartbeat job runs at startup and then every 15 s (§8.7); like any other job, a
         failed beat is logged and never stops the probes. The reconcile job repeats every
-        ``reconcile_interval_seconds``. Retention runs at startup and then daily. Each watched log file resumes from its saved offset when it is
-        still the same file and not shorter, restarts at byte 0 after a rotation or truncation,
-        and starts at its current end when no offset was saved yet (§12.5, ADR-15); it is
-        polled every ``watch_interval_seconds``. An unknown monitor in ``PULSEOPS_WATCH_PATHS``
-        raises ``NotFoundError`` before the scheduler starts. With ``paused=True`` no job runs
-        until the scheduler is resumed (tests fire jobs by hand).
+        ``reconcile_interval_seconds``. Probe and audit retention run at startup and then daily,
+        as two jobs, so that one failing never holds up the other (§13). Interrupted audits are
+        ended at startup and then every 5 min (§12.1). Each watched log file resumes from its
+        saved offset when it is still the same file and not shorter, restarts at byte 0 after a
+        rotation or truncation, and starts at its current end when no offset was saved yet
+        (§12.5, ADR-15); it is polled every ``watch_interval_seconds``. An unknown monitor in
+        ``PULSEOPS_WATCH_PATHS`` raises ``NotFoundError`` before the scheduler starts. With
+        ``paused=True`` no job runs until the scheduler is resumed (tests fire jobs by
+        hand).
         """
         targets = await resolve_watch_targets(self._watch_specs, self._monitors)
         for target in targets:
@@ -127,6 +134,20 @@ class Worker:
             RETENTION_JOB_ID,
             self.guard.wrap("retention", self.retention.prune),
             interval=RETENTION_INTERVAL,
+            first_run=now,
+        )
+        add_interval_job(
+            self.scheduler,
+            AUDIT_RETENTION_JOB_ID,
+            self.guard.wrap("audit_retention", self.retention.prune_audit_reports),
+            interval=RETENTION_INTERVAL,
+            first_run=now,
+        )
+        add_interval_job(
+            self.scheduler,
+            AUDIT_RECOVERY_JOB_ID,
+            self.guard.wrap("audit_recovery", self._audits.fail_interrupted),
+            interval=AUDIT_RECOVERY_INTERVAL,
             first_run=now,
         )
         watch_every = timedelta(seconds=self._settings.watch_interval_seconds)
@@ -158,10 +179,14 @@ class Worker:
         )
 
     async def stop(self, grace_seconds: float = SHUTDOWN_GRACE_SECONDS) -> None:
-        """Stop scheduling, wait up to ``grace_seconds`` for running jobs, cancel the rest."""
+        """Stop scheduling, wait up to ``grace_seconds`` for running jobs, cancel the rest.
+
+        A running prune ends after its current batch, so a long backlog never uses the grace up.
+        """
         if not self.scheduler.running:
             return
         self.scheduler.pause()
+        self.retention.stop()
         pending = await self.guard.drain(grace_seconds)
         for task in pending:
             task.cancel()

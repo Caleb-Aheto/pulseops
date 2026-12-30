@@ -59,6 +59,11 @@ class MonitorRepository:
         )
         return result.scalar_one_or_none()
 
+    async def ids(self) -> Sequence[uuid.UUID]:
+        """Return the id of every monitor, enabled or not, ordered by id."""
+        result = await self._session.execute(select(Monitor.id).order_by(Monitor.id))
+        return result.scalars().all()
+
     async def enabled_schedules(self) -> list[tuple[uuid.UUID, int]]:
         """Return ``(id, interval_seconds)`` for every enabled monitor, ordered by id."""
         result = await self._session.execute(

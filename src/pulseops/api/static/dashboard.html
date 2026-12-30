@@ -983,6 +983,9 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     uptimes: [],
     checksOpen: new Set(),
     entering: new Set(),
+    // The latest runs per monitor for the heartbeat bars, from the overview, newest first.
+    recentRuns: new Map(),
+    // The full runs of the open Checks drawers only, or { error }.
     probeRuns: new Map(),
     lastReports: null,
     // Critical, warning and failed totals over every stored report, read only when the list is capped.
@@ -1480,12 +1483,18 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
 
   // --- Loading --------------------------------------------------------------------------
 
-  async function fetchAllMonitors() {
-    const monitors = [];
+  // Every monitor with its uptime, latency and latest checks over one window, 200 per request.
+  // Each request signs with the current session, so a load that outlived its session must stop here:
+  // its next page would run as the new session. loadData drops what it returns.
+  async function fetchOverview(windowName) {
+    const session = state.session;
+    const items = new Map();
     for (let offset = 0; ; offset += PAGE_LIMIT) {
-      const page = await api("GET", "api/v1/monitors", { query: { limit: PAGE_LIMIT, offset } });
-      monitors.push(...page.items);
-      if (page.items.length === 0 || monitors.length >= page.total) return monitors;
+      const page = await api("GET", "api/v1/overview", { query: { window: windowName, limit: PAGE_LIMIT, offset } });
+      if (session !== state.session) return [];
+      // Keyed: a monitor added between two pages can push one it has seen onto the next.
+      for (const item of page.items) items.set(item.monitor.id, item);
+      if (page.items.length === 0 || offset + page.items.length >= page.total) return [...items.values()];
     }
   }
 
@@ -1529,17 +1538,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     return workerRunning() && !monitor.overdue;
   }
 
-  async function loadUptime(monitor) {
-    try {
-      return await api("GET", "api/v1/monitors/{monitor_id}/uptime", {
-        params: { monitor_id: monitor.id }, query: { window: state.window },
-      });
-    } catch (error) {
-      return { error: error.message };
-    }
-  }
-
-  // The heartbeat bar and the Checks drawer share one page of the latest runs per monitor.
+  // An open Checks drawer reads its monitor's runs itself: only these carry the error text.
   async function loadProbeRuns(monitorId) {
     try {
       return await api("GET", "api/v1/monitors/{monitor_id}/probe-runs", {
@@ -1567,30 +1566,34 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
 
   async function loadData() {
     const session = state.session;
-    const [monitors, incidents, openIncidents, reports, deliveries] = await Promise.all([
-      fetchAllMonitors(),
+    const loadedWindow = state.window;
+    const [overview, incidents, openIncidents, reports, deliveries] = await Promise.all([
+      fetchOverview(loadedWindow),
       api("GET", "api/v1/incidents", { query: { limit: INCIDENT_LIMIT } }),
       api("GET", "api/v1/incidents", { query: { status: "open", limit: 1 } }),
       api("GET", "api/v1/audit-reports", { query: { limit: AUDIT_LIMIT } }),
       api("GET", "api/v1/alerts/deliveries", { query: { limit: ALERT_LIMIT } }),
     ]);
     if (session !== state.session) return;
+    const monitors = overview.map((item) => item.monitor);
+    const uptimes = overview.map((item) => item.uptime);
     const ids = new Set(monitors.map((monitor) => monitor.id));
     for (const id of state.checksOpen) if (!ids.has(id)) state.checksOpen.delete(id);
-    const loadedWindow = state.window;
-    const [uptimes, runs, auditTotals] = await Promise.all([
-      Promise.all(monitors.map(loadUptime)),
-      Promise.all(monitors.map((monitor) => loadProbeRuns(monitor.id))),
+    const [drawers, auditTotals] = await Promise.all([
+      Promise.all([...state.checksOpen].map(async (id) => [id, await loadProbeRuns(id)])),
       reports.total > reports.items.length ? loadAuditTotals() : null,
       state.readinessLoad, // what the rows and cards may claim depends on the worker
     ]);
-    // Per-monitor errors are data here, so an aborted read ends up on this line, not in a throw.
+    // A drawer's error is data here, so an aborted read ends up on this line, not in a throw.
     if (session !== state.session) return;
     state.monitors = monitors;
     state.uptimes = uptimes;
     state.loadedWindow = loadedWindow;
     renderWindow();
-    state.probeRuns = new Map(monitors.map((monitor, index) => [monitor.id, runs[index]]));
+    state.recentRuns = new Map(overview.map((item) => [item.monitor.id, item.recent_runs]));
+    // Merged, not replaced: a drawer opened while this loaded has fetched its own runs.
+    for (const [id, runs] of drawers) if (state.checksOpen.has(id)) state.probeRuns.set(id, runs);
+    for (const id of state.probeRuns.keys()) if (!state.checksOpen.has(id)) state.probeRuns.delete(id);
     state.monitorNames = new Map(monitors.map((monitor) => [monitor.id, monitor.name]));
     state.auditTotals = auditTotals;
     // Rows rise in once, on the first load after the skeletons.
@@ -1654,6 +1657,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     state.uptimes = [];
     state.checksOpen.clear();
     state.entering.clear();
+    state.recentRuns.clear();
     state.probeRuns.clear();
     state.loaded = false;
     state.loadedWindow = null;
@@ -1862,12 +1866,11 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   // --- Heartbeat bar --------------------------------------------------------------------
 
   // One tab stop per monitor: a slider over its checks, like the chart, so the arrow keys give the
-  // same details as the pointer. Without checks it says why: none yet is not "could not load".
+  // same details as the pointer. Without checks it says why: none yet is not "not loaded".
   function heartbeat(monitor) {
-    const data = state.probeRuns.get(monitor.id);
-    if (!data) return el("div", { class: "beat-note", text: "Loading checks…" });
-    if (data.error) return el("div", { class: "beat-note", "data-tone": "warning", title: `Recent checks could not be loaded: ${data.error}`, text: "Checks not loaded" });
-    const runs = data.items.slice(0, HEARTBEAT_TICKS).reverse();
+    const recent = state.recentRuns.get(monitor.id);
+    if (!recent) return el("div", { class: "beat-note", "data-tone": "warning", text: "Checks not loaded" });
+    const runs = recent.slice(0, HEARTBEAT_TICKS).reverse();
     if (!runs.length) return el("div", { class: "beat-note", text: "No checks yet" });
     const inspected = state.beat && state.beat.monitorId === monitor.id ? runs.findIndex((run) => run.id === state.beat.runId) : -1;
     const current = inspected >= 0 ? inspected : runs.length - 1;
@@ -2078,7 +2081,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   // --- Rendering ------------------------------------------------------------------------
 
   function uptimeTone(uptime) {
-    if (uptime.error || uptime.uptime_pct === null || uptime.uptime_pct === undefined) return undefined;
+    if (uptime.uptime_pct === null || uptime.uptime_pct === undefined) return undefined;
     if (uptime.uptime_pct >= 99.9) return "good";
     return uptime.uptime_pct >= 99 ? "warning" : "critical";
   }
@@ -2143,8 +2146,7 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   // (ADR-5), succeeded.
   function latestCheck(monitor) {
     if (monitor.consecutive_failures > 0) return "failed";
-    const data = state.probeRuns.get(monitor.id);
-    const run = data && Array.isArray(data.items) ? data.items[0] : undefined;
+    const [run] = state.recentRuns.get(monitor.id) || [];
     if (run) return run.outcome === "success" ? "ok" : "failed";
     return monitor.consecutive_successes > 0 ? "ok" : "unknown";
   }
@@ -2211,8 +2213,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
         el("td", {}, heartbeat(monitor)),
         el("td", {
           class: "num", "data-tone": uptimeTone(uptime),
-          title: uptime.error || `${uptime.successful_probes ?? 0} / ${uptime.total_probes ?? 0} scheduled probes over ${shownWindow()}`,
-          text: uptime.error ? "error" : percent(uptime.uptime_pct, uptime.successful_probes === uptime.total_probes),
+          title: `${uptime.successful_probes ?? 0} / ${uptime.total_probes ?? 0} scheduled probes over ${shownWindow()}`,
+          text: percent(uptime.uptime_pct, uptime.successful_probes === uptime.total_probes),
         }),
         latencyCell("p50", latency && latency.p50),
         latencyCell("p95", latency && latency.p95),
@@ -2310,6 +2312,8 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
   async function toggleChecks(monitorId) {
     if (state.checksOpen.has(monitorId)) {
       state.checksOpen.delete(monitorId);
+      // Closed drawers are not refreshed, so opening one again reads its runs afresh.
+      state.probeRuns.delete(monitorId);
     } else {
       state.checksOpen.add(monitorId);
       state.entering.add(monitorId);
@@ -2542,6 +2546,11 @@ td.detail .d-error { margin-top: 2px; color: var(--critical); }
     renderCoverage(page);
     const ids = new Set(page.items.map((report) => report.id));
     for (const id of state.expanded) if (!ids.has(id)) state.expanded.delete(id);
+    // An audit marked interrupted can still finish (§12.1): never keep its old findings.
+    for (const report of page.items) {
+      const kept = state.reports.get(report.id);
+      if (kept && kept.status !== report.status) state.reports.delete(report.id);
+    }
     await Promise.all([...state.expanded].map((id) => loadReport(id).catch(() => null)));
     // Cleared or replaced by a newer list while the findings loaded.
     if (state.lastReports !== page) return;

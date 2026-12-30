@@ -20,6 +20,7 @@ from pulseops.services.alert_deliveries import AlertDeliveryService
 from pulseops.services.audits import AuditService
 from pulseops.services.incidents import IncidentService
 from pulseops.services.monitors import MonitorService
+from pulseops.services.overview import OverviewService
 from pulseops.services.probing import ProbeService, open_probe_service
 from pulseops.services.public_status import PublicStatusService
 from pulseops.services.uptime import UptimeService
@@ -74,6 +75,11 @@ def get_uptime_service(session_factory: SessionDep, clock: ClockDep) -> UptimeSe
     return UptimeService(session_factory, clock)
 
 
+def get_overview_service(session_factory: SessionDep, clock: ClockDep) -> OverviewService:
+    """An ``OverviewService`` on the app's session factory and clock."""
+    return OverviewService(session_factory, clock)
+
+
 def get_incident_service(session_factory: SessionDep, clock: ClockDep) -> IncidentService:
     """An ``IncidentService`` on the app's session factory and clock."""
     return IncidentService(session_factory, clock)
@@ -108,6 +114,7 @@ def get_worker_heartbeat_service(
 type MonitorServiceDep = Annotated[MonitorService, Depends(get_monitor_service)]
 type ProbeServiceDep = Annotated[ProbeService, Depends(get_probe_service)]
 type UptimeServiceDep = Annotated[UptimeService, Depends(get_uptime_service)]
+type OverviewServiceDep = Annotated[OverviewService, Depends(get_overview_service)]
 type IncidentServiceDep = Annotated[IncidentService, Depends(get_incident_service)]
 type AuditServiceDep = Annotated[AuditService, Depends(get_audit_service)]
 type AlertDeliveryServiceDep = Annotated[AlertDeliveryService, Depends(get_alert_delivery_service)]

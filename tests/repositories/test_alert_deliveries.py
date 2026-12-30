@@ -54,7 +54,7 @@ async def test_delete_created_before_keeps_the_cutoff(session: AsyncSession):
     for created_at in (FROZEN_START - timedelta(seconds=1), FROZEN_START, FROZEN_START):
         await repository.add(_delivery(created_at, AlertDeliveryStatus.DELIVERED))
 
-    assert await repository.delete_created_before(FROZEN_START) == 1
+    assert await repository.delete_created_before(FROZEN_START, limit=10) == 1
     assert (await repository.list(limit=10, offset=0))[1] == 2
 
 

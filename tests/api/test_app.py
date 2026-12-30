@@ -30,6 +30,7 @@ async def test_openapi_sets_the_title_version_and_tags(client: httpx.AsyncClient
     assert [tag["name"] for tag in spec["tags"]] == [
         "health",
         "monitors",
+        "overview",
         "incidents",
         "audits",
         "alerts",

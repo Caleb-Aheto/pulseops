@@ -2,13 +2,16 @@
 
 import uuid
 from collections.abc import Collection, Sequence
+from datetime import datetime
+from typing import Any, cast
 
-from sqlalchemy import ColumnElement, func, select
+from sqlalchemy import ColumnElement, CursorResult, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from pulseops.db.models import AuditReport
 from pulseops.domain.enums import AuditStatus, Severity
+from pulseops.repositories.batches import delete_batch
 
 
 class AuditReportRepository:
@@ -26,6 +29,36 @@ class AuditReportRepository:
         self._session.add(report)
         await self._session.flush()
         return report
+
+    async def fail_running_created_before(
+        self, cutoff: datetime, *, error_message: str, completed_at: datetime
+    ) -> int:
+        """Mark every report still ``running`` and created before ``cutoff`` ``failed``.
+
+        One conditional ``UPDATE``, so a report that finishes meanwhile is never overwritten.
+        Returns how many reports it changed.
+        """
+        result = await self._session.execute(
+            update(AuditReport)
+            .where(AuditReport.status == AuditStatus.RUNNING, AuditReport.created_at < cutoff)
+            .values(
+                status=AuditStatus.FAILED, error_message=error_message, completed_at=completed_at
+            )
+            .execution_options(synchronize_session=False)
+        )
+        # A bulk UPDATE always returns a cursor result, which carries the row count.
+        return cast(CursorResult[Any], result).rowcount
+
+    async def delete_created_before(self, cutoff: datetime, *, limit: int) -> int:
+        """Delete the ``limit`` oldest reports created before ``cutoff``; return how many."""
+        return await delete_batch(
+            self._session,
+            AuditReport,
+            AuditReport.id,
+            AuditReport.created_at < cutoff,
+            order_by=AuditReport.created_at,
+            limit=limit,
+        )
 
     async def list(
         self,

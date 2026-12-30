@@ -100,6 +100,8 @@ class Settings(BaseSettings):
     reconcile_interval_seconds: Annotated[int, Field(ge=5, le=300)] = 15
     manual_probe_cooldown_seconds: Annotated[int, Field(ge=0, le=3600)] = 30
     retention_days: Annotated[int, Field(ge=1, le=3650)] = 30
+    # Separate from `retention_days`: a report holds its whole analysis, so it is far larger.
+    audit_retention_days: Annotated[int, Field(ge=1, le=3650)] = 30
     audit_max_upload_bytes: Annotated[int, Field(gt=0)] = 52_428_800
     audit_max_reject_ratio: Annotated[float, Field(ge=0, le=1)] = 0.2
     audit_top_n: Annotated[int, Field(ge=1, le=100)] = 10
